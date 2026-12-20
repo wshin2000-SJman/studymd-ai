@@ -1,6 +1,6 @@
-# 지식의 전당 (HALL OF KNOWLEDGE)
+# My Tiny Library
 
-React(CodeMirror 6) + Python(FastAPI + LiteLLM) 기반의 로컬 마크다운 AI 학습 노트 앱입니다.
+React(CodeMirror 6) + Python(FastAPI + LiteLLM) 기반의 로컬 마크다운 AI 학습 도서관 앱입니다.
 
 ## 주요 기능
 - **멀티 LLM 라우터 (LiteLLM)**: 설정창에서 Gemini, OpenAI, Anthropic, OpenRouter, Ollama 등의 API 키와 모델을 입력하면 즉시 전환 가능

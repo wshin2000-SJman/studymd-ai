@@ -1,7 +1,7 @@
 {
-  "name": "지식의 전당 — HALL OF KNOWLEDGE",
-  "short_name": "지식의 전당",
-  "description": "AI 채팅과 함께 마크다운 학습 노트를 정리하는 개인 지식 아카이브",
+  "name": "My Tiny Library",
+  "short_name": "Tiny Library",
+  "description": "AI 사서와 함께 나만의 지식을 차곡차곡 쌓아가는 마크다운 도서관",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#141413",

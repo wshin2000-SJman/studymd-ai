@@ -1,4 +1,10 @@
-import type { AppSettings, NoteContent, NoteSummary, SearchMatch } from '../types';
+import type {
+  AppSettings,
+  LibraryStats,
+  NoteContent,
+  NoteSummary,
+  SearchMatch,
+} from '../types';
 
 const API_BASE_STORAGE_KEY = 'studymd_api_base_url';
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
@@ -105,6 +111,11 @@ async function handleJson<T>(res: Response): Promise<T> {
 export async function listNotes(): Promise<NoteSummary[]> {
   const res = await apiFetch('/api/notes');
   return handleJson<NoteSummary[]>(res);
+}
+
+export async function getLibraryStats(): Promise<LibraryStats> {
+  const res = await apiFetch('/api/notes/stats');
+  return handleJson<LibraryStats>(res);
 }
 
 export async function searchNotes(query: string): Promise<SearchMatch[]> {

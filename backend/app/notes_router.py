@@ -79,6 +79,15 @@ class SearchMatch(BaseModel):
     snippet: str
 
 
+class LibraryStats(BaseModel):
+    total_notes: int
+    total_folders: int
+    total_chars: int
+    total_chars_no_spaces: int
+    total_words: int
+    total_footnotes: int
+
+
 def _get_notes_root() -> Path:
     settings = load_settings()
     root = Path(settings.notes_dir).resolve()
@@ -250,6 +259,43 @@ def _delete_folder_sync(folder_path: str, recursive: bool = False) -> dict:
     else:
         target.rmdir()
     return {"deleted": True, "path": folder_path}
+
+
+_FOOTNOTE_DEF_RE = re.compile(r"^\[\^[^\]]+\]:", re.MULTILINE)
+
+
+def _compute_library_stats_sync() -> LibraryStats:
+    root = _get_notes_root()
+    notes = _scan_markdown_files(root)
+    folders = _scan_folders(root)
+    total_chars = 0
+    total_chars_no_spaces = 0
+    total_words = 0
+    total_footnotes = 0
+
+    for note in notes:
+        if note.size > MAX_NOTE_BYTES:
+            continue
+        target = root / note.path
+        try:
+            text = target.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        total_chars += len(text)
+        total_chars_no_spaces += len(re.sub(r"\s+", "", text))
+        stripped = text.strip()
+        if stripped:
+            total_words += len(stripped.split())
+        total_footnotes += len(_FOOTNOTE_DEF_RE.findall(text))
+
+    return LibraryStats(
+        total_notes=len(notes),
+        total_folders=len(folders),
+        total_chars=total_chars,
+        total_chars_no_spaces=total_chars_no_spaces,
+        total_words=total_words,
+        total_footnotes=total_footnotes,
+    )
 
 
 def _list_notes_sync() -> List[NoteSummary]:
@@ -432,6 +478,11 @@ def _delete_note_sync(note_path: str) -> dict:
 @router.get("", response_model=List[NoteSummary])
 async def list_notes():
     return await asyncio.to_thread(_list_notes_sync)
+
+
+@router.get("/stats", response_model=LibraryStats)
+async def get_library_stats():
+    return await asyncio.to_thread(_compute_library_stats_sync)
 
 
 @router.get("/search", response_model=List[SearchMatch])

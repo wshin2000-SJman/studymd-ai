@@ -44,6 +44,15 @@ export interface SearchMatch {
   snippet: string;
 }
 
+export interface LibraryStats {
+  total_notes: number;
+  total_folders: number;
+  total_chars: number;
+  total_chars_no_spaces: number;
+  total_words: number;
+  total_footnotes: number;
+}
+
 export interface FollowUpSelection {
   text: string;
   prefix?: string;

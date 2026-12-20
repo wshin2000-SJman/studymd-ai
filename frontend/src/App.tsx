@@ -21,6 +21,7 @@ import {
   createNote,
   deleteFolder,
   deleteNote,
+  getLibraryStats,
   getNote,
   getSettings,
   listFolders,
@@ -31,6 +32,7 @@ import {
 import { Sidebar } from './components/Sidebar';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { ChatPanel, migrateChatHistory } from './components/ChatPanel';
+import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
@@ -41,6 +43,7 @@ import type {
   AppSettings,
   FollowUpSelection,
   InsertMode,
+  LibraryStats,
   NoteSummary,
   SearchMatch,
   TocItem,
@@ -57,6 +60,7 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
+  const [libraryStats, setLibraryStats] = useState<LibraryStats | null>(null);
   const [activeNotePath, setActiveNotePath] = useState<string | null>(null);
   const [activeNoteName, setActiveNoteName] = useState<string>('');
   const [content, setContent] = useState<string>('');
@@ -126,11 +130,25 @@ export default function App() {
     [showToast]
   );
 
+  const refreshStats = useCallback(async () => {
+    try {
+      const s = await getLibraryStats();
+      setLibraryStats(s);
+    } catch {
+      // ignore non-critical stats refresh errors
+    }
+  }, []);
+
   const refreshNotes = useCallback(
     async (selectFirstIfEmpty = false) => {
-      const [list, folderList] = await Promise.all([listNotes(), listFolders()]);
+      const [list, folderList, statsData] = await Promise.all([
+        listNotes(),
+        listFolders(),
+        getLibraryStats().catch(() => null),
+      ]);
       setNotes(list);
       setFolders(folderList);
+      if (statsData) setLibraryStats(statsData);
       if (selectFirstIfEmpty && list.length > 0) {
         await loadNoteByPath(list[0].path);
       }
@@ -142,14 +160,16 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [cfg, list, folderList] = await Promise.all([
+        const [cfg, list, folderList, statsData] = await Promise.all([
           getSettings(),
           listNotes(),
           listFolders(),
+          getLibraryStats().catch(() => null),
         ]);
         setSettings(cfg);
         setNotes(list);
         setFolders(folderList);
+        if (statsData) setLibraryStats(statsData);
         if (list.length > 0) {
           await loadNoteByPath(list[0].path);
         }
@@ -179,13 +199,14 @@ export default function App() {
         if (activeNotePathRef.current === targetPath) {
           setSavedContent(body);
         }
+        void refreshStats();
       } catch (err) {
         showToast(`저장 실패: ${(err as Error).message}`);
       } finally {
         setIsSaving(false);
       }
     },
-    [clearAutoSaveTimer, showToast]
+    [clearAutoSaveTimer, refreshStats, showToast]
   );
 
   // Debounced auto-save
@@ -455,22 +476,18 @@ export default function App() {
           </button>
           <div className="flex items-center gap-2.5">
             <img
-              src="/icon-192.png?v=hk2"
-              alt="지식의 전당"
-              className="h-7 w-7 rounded-md shadow-sm ring-1 ring-slate-700/60"
+              src="/icon-192.png?v=mtl3"
+              alt="My Tiny Library"
+              className="h-7 w-7 rounded-md object-cover shadow-sm ring-1 ring-slate-700/60"
             />
-            <div className="flex items-baseline gap-2">
-              <span className="text-sm font-bold tracking-tight text-slate-100">
-                지식의 전당
-              </span>
-              <span className="hidden font-mono text-[10px] font-semibold tracking-widest text-indigo-400 sm:inline">
-                HALL OF KNOWLEDGE
-              </span>
-            </div>
+            <span className="text-sm font-bold tracking-tight text-slate-100">
+              My Tiny <span className="text-indigo-400">Library</span>
+            </span>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
+          <LibraryRankBadge stats={libraryStats} />
           <button
             type="button"
             onClick={handleOpenSettings}
