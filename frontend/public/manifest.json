@@ -4,8 +4,8 @@
   "description": "AI 사서와 함께 나만의 지식을 차곡차곡 쌓아가는 마크다운 도서관",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#141413",
-  "theme_color": "#141413",
+  "background_color": "#F5F1E8",
+  "theme_color": "#F5F1E8",
   "icons": [
     {
       "src": "/icon-192.png",

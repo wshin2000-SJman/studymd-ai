@@ -46,7 +46,7 @@ export function getSavedTheme(): ThemeId {
   } catch {
     // ignore storage errors
   }
-  return 'default-dark';
+  return 'warm-paper';
 }
 
 export function applyTheme(theme: ThemeId, persist = true): void {
