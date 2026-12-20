@@ -2,58 +2,303 @@ import React, { useMemo, useState } from 'react';
 import {
   FileText,
   ListTree,
-  Plus,
+  FilePlus,
+  FolderPlus,
+  Folder,
+  FolderOpen,
+  ChevronRight,
+  ChevronDown,
   Trash2,
   Search,
-  FolderOpen,
   RefreshCw,
 } from 'lucide-react';
 import type { NoteSummary, TocItem } from '../types';
 
 interface SidebarProps {
   notes: NoteSummary[];
+  folders: string[];
   activeNotePath: string | null;
   toc: TocItem[];
   notesDir: string;
   onSelectNote: (path: string) => void;
   onCreateNote: (name: string) => Promise<void>;
   onDeleteNote: (path: string) => Promise<void>;
+  onCreateFolder: (path: string) => Promise<void>;
+  onDeleteFolder: (path: string, hasChildren: boolean) => Promise<void>;
+  onMoveNote: (notePath: string, targetFolder: string) => Promise<void>;
   onRefreshNotes: () => void;
   onJumpToHeading: (item: TocItem) => void;
 }
 
+interface TreeNode {
+  name: string;
+  path: string;
+  folders: TreeNode[];
+  notes: NoteSummary[];
+}
+
+function buildTree(folders: string[], notes: NoteSummary[]): TreeNode {
+  const root: TreeNode = { name: '', path: '', folders: [], notes: [] };
+  const folderMap = new Map<string, TreeNode>([['', root]]);
+
+  const ensureFolder = (folderPath: string): TreeNode => {
+    if (folderMap.has(folderPath)) return folderMap.get(folderPath)!;
+    const parts = folderPath.split('/').filter(Boolean);
+    let currentPath = '';
+    let parent = root;
+    for (const part of parts) {
+      currentPath = currentPath ? `${currentPath}/${part}` : part;
+      let node = folderMap.get(currentPath);
+      if (!node) {
+        node = { name: part, path: currentPath, folders: [], notes: [] };
+        folderMap.set(currentPath, node);
+        parent.folders.push(node);
+      }
+      parent = node;
+    }
+    return parent;
+  };
+
+  for (const f of folders) {
+    ensureFolder(f);
+  }
+
+  for (const note of notes) {
+    const lastSlash = note.path.lastIndexOf('/');
+    const parentPath = lastSlash === -1 ? '' : note.path.slice(0, lastSlash);
+    const parent = ensureFolder(parentPath);
+    parent.notes.push(note);
+  }
+
+  const sortTree = (node: TreeNode) => {
+    node.folders.sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+    node.notes.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    node.folders.forEach(sortTree);
+  };
+  sortTree(root);
+
+  return root;
+}
+
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
   notes,
+  folders,
   activeNotePath,
   toc,
   notesDir,
   onSelectNote,
   onCreateNote,
   onDeleteNote,
+  onCreateFolder,
+  onDeleteFolder,
+  onMoveNote,
   onRefreshNotes,
   onJumpToHeading,
 }) => {
   const [tab, setTab] = useState<'toc' | 'files'>('toc');
   const [search, setSearch] = useState('');
-  const [creating, setCreating] = useState(false);
-  const [newNoteName, setNewNoteName] = useState('');
+  const [creatingMode, setCreatingMode] = useState<'none' | 'note' | 'folder'>('none');
+  const [targetFolderForNew, setTargetFolderForNew] = useState<string>('');
+  const [newItemName, setNewItemName] = useState('');
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const [draggingNotePath, setDraggingNotePath] = useState<string | null>(null);
+  const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
 
-  const filteredNotes = useMemo(
-    () =>
-      notes.filter((n) =>
-        n.name.toLowerCase().includes(search.toLowerCase())
-      ),
-    [notes, search]
-  );
+  const filteredNotes = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return notes;
+    return notes.filter(
+      (n) =>
+        n.name.toLowerCase().includes(q) || n.path.toLowerCase().includes(q)
+    );
+  }, [notes, search]);
+
+  const tree = useMemo(() => buildTree(folders, notes), [folders, notes]);
+
+  const toggleFolder = (folderPath: string) => {
+    setExpandedFolders((prev) => ({
+      ...prev,
+      [folderPath]: !(prev[folderPath] ?? true),
+    }));
+  };
+
+  const openCreateNote = (folderPath = '') => {
+    setCreatingMode('note');
+    setTargetFolderForNew(folderPath);
+    setNewItemName('');
+    if (folderPath) {
+      setExpandedFolders((prev) => ({ ...prev, [folderPath]: true }));
+    }
+  };
+
+  const openCreateFolder = (parentFolder = '') => {
+    setCreatingMode('folder');
+    setTargetFolderForNew(parentFolder);
+    setNewItemName('');
+  };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = newNoteName.trim();
+    const trimmed = newItemName.trim();
     if (!trimmed) return;
-    await onCreateNote(trimmed);
-    setNewNoteName('');
-    setCreating(false);
+    const fullPath = targetFolderForNew ? `${targetFolderForNew}/${trimmed}` : trimmed;
+    if (creatingMode === 'note') {
+      await onCreateNote(fullPath);
+    } else if (creatingMode === 'folder') {
+      await onCreateFolder(fullPath);
+      setExpandedFolders((prev) => ({ ...prev, [fullPath]: true }));
+    }
+    setNewItemName('');
+    setCreatingMode('none');
+    setTargetFolderForNew('');
     setTab('files');
+  };
+
+  const handleDropOnFolder = async (e: React.DragEvent, targetFolder: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const notePath = e.dataTransfer.getData('text/plain') || draggingNotePath;
+    setDragOverFolder(null);
+    setDraggingNotePath(null);
+    if (!notePath) return;
+
+    const currentParent = notePath.includes('/')
+      ? notePath.slice(0, notePath.lastIndexOf('/'))
+      : '';
+    if (currentParent === targetFolder) return;
+
+    await onMoveNote(notePath, targetFolder);
+    if (targetFolder) {
+      setExpandedFolders((prev) => ({ ...prev, [targetFolder]: true }));
+    }
+  };
+
+  const renderNoteItem = (note: NoteSummary, depth: number, showFolderHint = false) => {
+    const isActive = note.path === activeNotePath;
+    const folderLabel = note.path.includes('/')
+      ? note.path.slice(0, note.path.lastIndexOf('/'))
+      : '';
+
+    return (
+      <div
+        key={note.path}
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.setData('text/plain', note.path);
+          e.dataTransfer.effectAllowed = 'move';
+          setDraggingNotePath(note.path);
+        }}
+        onDragEnd={() => {
+          setDraggingNotePath(null);
+          setDragOverFolder(null);
+        }}
+        onClick={() => onSelectNote(note.path)}
+        style={{ paddingLeft: `${depth * 14 + 10}px` }}
+        className={`group flex cursor-pointer items-center justify-between rounded-md py-1.5 pr-2 text-xs transition ${
+          isActive
+            ? 'bg-indigo-600/20 text-indigo-200 ring-1 ring-indigo-500/40'
+            : 'text-slate-300 hover:bg-slate-800/70'
+        } ${draggingNotePath === note.path ? 'opacity-50' : ''}`}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <div className="min-w-0">
+            <div className="truncate font-medium">{note.name}</div>
+            {showFolderHint && folderLabel && (
+              <div className="truncate text-[10px] text-slate-500">{folderLabel}</div>
+            )}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
+              onDeleteNote(note.path);
+            }
+          }}
+          title="삭제"
+          className="hidden rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 group-hover:block"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
+      </div>
+    );
+  };
+
+  const renderFolderNode = (node: TreeNode, depth: number) => {
+    const isExpanded = expandedFolders[node.path] ?? true;
+    const isDragTarget = dragOverFolder === node.path;
+    const hasChildren = node.folders.length > 0 || node.notes.length > 0;
+
+    return (
+      <div key={node.path}>
+        <div
+          onClick={() => toggleFolder(node.path)}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            if (dragOverFolder !== node.path) setDragOverFolder(node.path);
+          }}
+          onDragLeave={() => {
+            if (dragOverFolder === node.path) setDragOverFolder(null);
+          }}
+          onDrop={(e) => handleDropOnFolder(e, node.path)}
+          style={{ paddingLeft: `${depth * 14 + 6}px` }}
+          className={`group flex cursor-pointer items-center justify-between rounded-md py-1.5 pr-1.5 text-xs transition ${
+            isDragTarget
+              ? 'bg-indigo-600/30 text-indigo-200 ring-1 ring-indigo-500'
+              : 'text-slate-300 hover:bg-slate-800/70'
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-1">
+            {isExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+            )}
+            {isExpanded ? (
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            ) : (
+              <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-400/80" />
+            )}
+            <span className="truncate font-medium">{node.name}</span>
+          </div>
+
+          <div className="hidden items-center gap-0.5 group-hover:flex">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                openCreateNote(node.path);
+              }}
+              title={`'${node.name}' 폴더 안에 새 노트`}
+              className="rounded p-1 text-slate-400 hover:bg-indigo-600/30 hover:text-indigo-200"
+            >
+              <FilePlus className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteFolder(node.path, hasChildren);
+              }}
+              title="폴더 삭제"
+              className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="space-y-0.5">
+            {node.folders.map((child) => renderFolderNode(child, depth + 1))}
+            {node.notes.map((n) => renderNoteItem(n, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -114,7 +359,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       ) : (
         <div className="flex flex-1 flex-col overflow-hidden">
           <div className="space-y-2 border-b border-slate-800 p-2.5">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <div className="relative flex-1">
                 <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
                 <input
@@ -127,11 +372,27 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               </div>
               <button
                 type="button"
-                onClick={() => setCreating((prev) => !prev)}
+                onClick={() =>
+                  creatingMode === 'note' && !targetFolderForNew
+                    ? setCreatingMode('none')
+                    : openCreateNote('')
+                }
                 title="새 마크다운 노트 만들기"
                 className="rounded-md bg-indigo-600 p-1.5 text-white hover:bg-indigo-500"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <FilePlus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  creatingMode === 'folder'
+                    ? setCreatingMode('none')
+                    : openCreateFolder('')
+                }
+                title="새 폴더 만들기"
+                className="rounded-md border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-indigo-300"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
@@ -143,64 +404,87 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               </button>
             </div>
 
-            {creating && (
-              <form onSubmit={handleCreateSubmit} className="flex items-center gap-1">
-                <input
-                  type="text"
-                  autoFocus
-                  value={newNoteName}
-                  onChange={(e) => setNewNoteName(e.target.value)}
-                  placeholder="새 노트 제목 (예: 운영체제_정리)"
-                  className="flex-1 rounded-md border border-indigo-500/60 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="rounded-md bg-indigo-600 px-2 py-1 text-xs font-medium text-white hover:bg-indigo-500"
-                >
-                  생성
-                </button>
+            {creatingMode !== 'none' && (
+              <form onSubmit={handleCreateSubmit} className="space-y-1">
+                {targetFolderForNew && (
+                  <div className="truncate text-[10px] text-indigo-300">
+                    위치: {targetFolderForNew}/
+                  </div>
+                )}
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newItemName}
+                    onChange={(e) => setNewItemName(e.target.value)}
+                    placeholder={
+                      creatingMode === 'folder'
+                        ? '새 폴더 이름 (예: 알고리즘)'
+                        : '새 노트 제목 (예: 운영체제_정리)'
+                    }
+                    className="flex-1 rounded-md border border-indigo-500/60 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-md bg-indigo-600 px-2 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+                  >
+                    생성
+                  </button>
+                </div>
               </form>
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {filteredNotes.length === 0 ? (
+          {/* Root drop zone while dragging */}
+          {draggingNotePath && draggingNotePath.includes('/') && (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                setDragOverFolder('');
+              }}
+              onDragLeave={() => {
+                if (dragOverFolder === '') setDragOverFolder(null);
+              }}
+              onDrop={(e) => handleDropOnFolder(e, '')}
+              className={`mx-2 mt-2 rounded-md border border-dashed px-2.5 py-1.5 text-center text-[11px] transition ${
+                dragOverFolder === ''
+                  ? 'border-indigo-400 bg-indigo-600/20 text-indigo-200'
+                  : 'border-slate-700 text-slate-400'
+              }`}
+            >
+              여기에 놓으면 최상위 폴더로 이동
+            </div>
+          )}
+
+          <div
+            className="flex-1 overflow-y-auto p-2 space-y-0.5"
+            onDragOver={(e) => {
+              if (draggingNotePath) e.preventDefault();
+            }}
+            onDrop={(e) => {
+              if (e.target === e.currentTarget) {
+                handleDropOnFolder(e, '');
+              }
+            }}
+          >
+            {search.trim() ? (
+              filteredNotes.length === 0 ? (
+                <div className="mt-6 text-center text-xs text-slate-500">
+                  검색 결과가 없습니다.
+                </div>
+              ) : (
+                filteredNotes.map((note) => renderNoteItem(note, 0, true))
+              )
+            ) : tree.folders.length === 0 && tree.notes.length === 0 ? (
               <div className="mt-6 text-center text-xs text-slate-500">
                 노트가 없습니다.
               </div>
             ) : (
-              filteredNotes.map((note) => {
-                const isActive = note.path === activeNotePath;
-                return (
-                  <div
-                    key={note.path}
-                    onClick={() => onSelectNote(note.path)}
-                    className={`group flex cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-xs transition ${
-                      isActive
-                        ? 'bg-indigo-600/20 text-indigo-200 ring-1 ring-indigo-500/40'
-                        : 'text-slate-300 hover:bg-slate-800/70'
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate font-medium">{note.name}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
-                          onDeleteNote(note.path);
-                        }
-                      }}
-                      title="삭제"
-                      className="hidden rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 group-hover:block"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
-                );
-              })
+              <>
+                {tree.folders.map((folderNode) => renderFolderNode(folderNode, 0))}
+                {tree.notes.map((note) => renderNoteItem(note, 0))}
+              </>
             )}
           </div>
         </div>
@@ -216,5 +500,3 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     </aside>
   );
 });
-
-Sidebar.displayName = 'Sidebar';

@@ -1,10 +1,11 @@
 import asyncio
 import os
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import List, Tuple
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .config import atomic_write_text, load_settings
@@ -54,6 +55,10 @@ class UpdateNoteRequest(BaseModel):
 
 class RenameNoteRequest(BaseModel):
     new_name: str = Field(..., min_length=1, max_length=200)
+
+
+class CreateFolderRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=200)
 
 
 def _get_notes_root() -> Path:
@@ -149,6 +154,86 @@ def _scan_markdown_files(root: Path) -> List[NoteSummary]:
     return notes
 
 
+def _resolve_safe_folder_path(folder_path: str, root: Path) -> Path:
+    parts = _validate_note_segments(folder_path)
+    if len(parts) > MAX_SCAN_DEPTH:
+        raise HTTPException(status_code=400, detail="폴더 깊이가 최대 허용치를 초과했습니다.")
+
+    probe = root
+    for seg in parts:
+        probe = probe / seg
+        if probe.is_symlink():
+            raise HTTPException(status_code=400, detail="심볼릭 링크 폴더는 지원하지 않습니다.")
+
+    target = probe.resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="잘못된 폴더 경로입니다.")
+    if target == root:
+        raise HTTPException(status_code=400, detail="루트 폴더는 변경할 수 없습니다.")
+    return target
+
+
+def _scan_folders(root: Path) -> List[str]:
+    folders: List[str] = []
+    stack: List[Tuple[str, int]] = [(str(root), 0)]
+    root_str = str(root)
+
+    while stack and len(folders) < MAX_NOTES_COUNT:
+        current_dir, depth = stack.pop()
+        if depth >= MAX_SCAN_DEPTH:
+            continue
+        try:
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False) and entry.name not in _IGNORED_DIRS:
+                            rel = os.path.relpath(entry.path, root_str).replace("\\", "/")
+                            folders.append(rel)
+                            stack.append((entry.path, depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    folders.sort(key=lambda p: p.lower())
+    return folders
+
+
+def _list_folders_sync() -> List[str]:
+    root = _get_notes_root()
+    return _scan_folders(root)
+
+
+def _create_folder_sync(req: CreateFolderRequest) -> dict:
+    root = _get_notes_root()
+    target = _resolve_safe_folder_path(req.path, root)
+    if target.exists() and not target.is_dir():
+        raise HTTPException(status_code=409, detail="같은 이름의 파일이 이미 존재합니다.")
+    target.mkdir(parents=True, exist_ok=True)
+    rel = target.relative_to(root).as_posix()
+    return {"path": rel, "created": True}
+
+
+def _delete_folder_sync(folder_path: str, recursive: bool = False) -> dict:
+    root = _get_notes_root()
+    target = _resolve_safe_folder_path(folder_path, root)
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail="폴더를 찾을 수 없습니다.")
+    has_children = any(target.iterdir())
+    if has_children and not recursive:
+        raise HTTPException(
+            status_code=409,
+            detail="폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.",
+        )
+    if recursive:
+        shutil.rmtree(target)
+    else:
+        target.rmdir()
+    return {"deleted": True, "path": folder_path}
+
+
 def _list_notes_sync() -> List[NoteSummary]:
     root = _get_notes_root()
     return _scan_markdown_files(root)
@@ -239,6 +324,21 @@ def _delete_note_sync(note_path: str) -> dict:
 @router.get("", response_model=List[NoteSummary])
 async def list_notes():
     return await asyncio.to_thread(_list_notes_sync)
+
+
+@router.get("/folders", response_model=List[str])
+async def list_folders():
+    return await asyncio.to_thread(_list_folders_sync)
+
+
+@router.post("/folders")
+async def create_folder(req: CreateFolderRequest):
+    return await asyncio.to_thread(_create_folder_sync, req)
+
+
+@router.delete("/folders/{folder_path:path}")
+async def delete_folder(folder_path: str, recursive: bool = Query(default=False)):
+    return await asyncio.to_thread(_delete_folder_sync, folder_path, recursive)
 
 
 @router.get("/{note_path:path}", response_model=NoteContent)

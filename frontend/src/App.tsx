@@ -18,11 +18,15 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import {
+  createFolder,
   createNote,
+  deleteFolder,
   deleteNote,
   getNote,
   getSettings,
+  listFolders,
   listNotes,
+  renameNote,
   saveNote,
 } from './api/client';
 import { Sidebar } from './components/Sidebar';
@@ -46,6 +50,7 @@ const SettingsModal = lazy(() =>
 export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
   const [activeNotePath, setActiveNotePath] = useState<string | null>(null);
   const [activeNoteName, setActiveNoteName] = useState<string>('');
   const [content, setContent] = useState<string>('');
@@ -117,8 +122,9 @@ export default function App() {
 
   const refreshNotes = useCallback(
     async (selectFirstIfEmpty = false) => {
-      const list = await listNotes();
+      const [list, folderList] = await Promise.all([listNotes(), listFolders()]);
       setNotes(list);
+      setFolders(folderList);
       if (selectFirstIfEmpty && list.length > 0) {
         await loadNoteByPath(list[0].path);
       }
@@ -130,9 +136,14 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [cfg, list] = await Promise.all([getSettings(), listNotes()]);
+        const [cfg, list, folderList] = await Promise.all([
+          getSettings(),
+          listNotes(),
+          listFolders(),
+        ]);
         setSettings(cfg);
         setNotes(list);
+        setFolders(folderList);
         if (list.length > 0) {
           await loadNoteByPath(list[0].path);
         }
@@ -258,6 +269,82 @@ export default function App() {
     [clearAutoSaveTimer, loadNoteByPath, showToast]
   );
 
+  const handleCreateFolder = useCallback(
+    async (folderPath: string) => {
+      try {
+        await createFolder(folderPath);
+        await refreshNotes(false);
+        showToast(`'${folderPath}' 폴더를 생성했습니다.`);
+      } catch (err) {
+        showToast(`폴더 생성 실패: ${(err as Error).message}`);
+      }
+    },
+    [refreshNotes, showToast]
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderPath: string, hasChildren: boolean) => {
+      const msg = hasChildren
+        ? `'${folderPath}' 폴더와 안의 모든 노트를 함께 삭제할까요?`
+        : `'${folderPath}' 폴더를 삭제할까요?`;
+      if (!window.confirm(msg)) return;
+      try {
+        await deleteFolder(folderPath, hasChildren);
+        const [nextNotes, nextFolders] = await Promise.all([listNotes(), listFolders()]);
+        setNotes(nextNotes);
+        setFolders(nextFolders);
+        if (
+          activeNotePathRef.current &&
+          (activeNotePathRef.current === folderPath ||
+            activeNotePathRef.current.startsWith(`${folderPath}/`))
+        ) {
+          if (nextNotes.length > 0) {
+            await loadNoteByPath(nextNotes[0].path);
+          } else {
+            setActiveNotePath(null);
+            setActiveNoteName('');
+            setContent('');
+            setSavedContent('');
+          }
+        }
+        showToast(`'${folderPath}' 폴더를 삭제했습니다.`);
+      } catch (err) {
+        showToast(`폴더 삭제 실패: ${(err as Error).message}`);
+      }
+    },
+    [loadNoteByPath, showToast]
+  );
+
+  const handleMoveNote = useCallback(
+    async (notePath: string, targetFolder: string) => {
+      const fileName = notePath.includes('/')
+        ? notePath.slice(notePath.lastIndexOf('/') + 1)
+        : notePath;
+      const newPath = targetFolder ? `${targetFolder}/${fileName}` : fileName;
+      if (newPath === notePath) return;
+
+      try {
+        if (activeNotePathRef.current === notePath && isDirtyRef.current) {
+          await handleSaveNote();
+        }
+        const moved = await renameNote(notePath, newPath);
+        await refreshNotes(false);
+        if (activeNotePathRef.current === notePath) {
+          setActiveNotePath(moved.path);
+          setActiveNoteName(moved.name);
+        }
+        showToast(
+          targetFolder
+            ? `'${moved.name}' 노트를 '${targetFolder}' 폴더로 이동했습니다.`
+            : `'${moved.name}' 노트를 최상위 폴더로 이동했습니다.`
+        );
+      } catch (err) {
+        showToast(`이동 실패: ${(err as Error).message}`);
+      }
+    },
+    [handleSaveNote, refreshNotes, showToast]
+  );
+
   const handleAppendToNote = useCallback(
     async (snippet: string) => {
       if (!activeNotePathRef.current) {
@@ -370,12 +457,16 @@ export default function App() {
         >
           <Sidebar
             notes={notes}
+            folders={folders}
             activeNotePath={activeNotePath}
             toc={toc}
             notesDir={settings?.notes_dir || ''}
             onSelectNote={handleSelectNote}
             onCreateNote={handleCreateNote}
             onDeleteNote={handleDeleteNote}
+            onCreateFolder={handleCreateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onMoveNote={handleMoveNote}
             onRefreshNotes={handleRefreshNotes}
             onJumpToHeading={handleJumpToHeading}
           />

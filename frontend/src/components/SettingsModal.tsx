@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw, Palette } from 'lucide-react';
 import { fetchLiveModels, getApiBaseUrl, setApiBaseUrl, updateSettings } from '../api/client';
+import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
 
 interface SettingsModalProps {
@@ -23,6 +24,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
 }) => {
+  const initialThemeRef = useRef<ThemeId>(getSavedTheme());
+  const [theme, setTheme] = useState<ThemeId>(initialThemeRef.current);
   const [provider, setProvider] = useState(settings.provider);
   const [model, setModel] = useState(settings.model);
   const [apiKeys, setApiKeys] = useState<Record<string, string>>({
@@ -77,12 +80,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleSelectTheme = (nextTheme: ThemeId) => {
+    setTheme(nextTheme);
+    applyTheme(nextTheme, false);
+  };
+
+  const handleCancel = () => {
+    applyTheme(initialThemeRef.current, false);
+    onClose();
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setError(null);
     try {
       setApiBaseUrl(remoteBackendUrl);
+      applyTheme(theme, true);
 
       const keysToSend: Record<string, string> = {};
       for (const [k, v] of Object.entries(apiKeys)) {
@@ -123,7 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCancel}
             className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
           >
             <X className="h-4 w-4" />
@@ -131,6 +145,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+          {/* Eye-care Theme selector */}
+          <div>
+            <label className="mb-2 flex items-center gap-1.5 font-medium text-slate-300">
+              <Palette className="h-3.5 w-3.5 text-indigo-400" />
+              화면 테마 (눈 보호 팔레트 — 클릭 시 실시간 미리보기)
+            </label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {THEME_OPTIONS.map((opt) => {
+                const selected = theme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectTheme(opt.id)}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
+                      selected
+                        ? 'border-indigo-500 bg-indigo-600/20 text-slate-100'
+                        : 'border-slate-700 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium">{opt.label}</div>
+                      <div className="truncate text-[10px] text-slate-400">
+                        {opt.description}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {opt.swatches.map((hex, i) => (
+                        <span
+                          key={i}
+                          style={{ backgroundColor: hex }}
+                          className="h-3.5 w-3.5 rounded-full border border-black/25 shadow-sm"
+                        />
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           {/* Provider selection */}
           <div>
             <label className="mb-2 block font-medium text-slate-300">
@@ -312,7 +366,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex items-center justify-end gap-2 border-t border-slate-800 px-5 py-3">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCancel}
             className="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
           >
             취소

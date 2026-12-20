@@ -2,10 +2,103 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Default Dark (Slate & Indigo) */
+:root,
+[data-theme='default-dark'] {
+  --c-slate-100: 241 245 249;
+  --c-slate-200: 226 232 240;
+  --c-slate-300: 203 213 225;
+  --c-slate-400: 148 163 184;
+  --c-slate-500: 100 116 139;
+  --c-slate-600: 71 85 105;
+  --c-slate-700: 51 65 85;
+  --c-slate-800: 30 41 59;
+  --c-slate-900: 15 23 42;
+  --c-slate-950: 2 6 23;
+
+  --c-accent-200: 199 210 254;
+  --c-accent-300: 165 180 252;
+  --c-accent-400: 129 140 248;
+  --c-accent-500: 99 102 241;
+  --c-accent-600: 79 70 229;
+  --c-accent-950: 30 27 75;
+
+  --c-scrollbar: #334155;
+}
+
+/* Warm Dark (Warm Charcoal & Ivory — Night study) */
+[data-theme='warm-dark'] {
+  --c-slate-100: 235 230 219;
+  --c-slate-200: 216 211 200;
+  --c-slate-300: 191 184 170;
+  --c-slate-400: 154 146 132;
+  --c-slate-500: 120 113 102;
+  --c-slate-600: 87 82 74;
+  --c-slate-700: 66 62 56;
+  --c-slate-800: 49 46 41;
+  --c-slate-900: 36 35 32;
+  --c-slate-950: 28 27 25;
+
+  --c-accent-200: 240 214 185;
+  --c-accent-300: 224 186 146;
+  --c-accent-400: 212 163 115;
+  --c-accent-500: 196 142 90;
+  --c-accent-600: 162 108 58;
+  --c-accent-950: 54 39 25;
+
+  --c-scrollbar: #46423b;
+}
+
+/* Everforest Dark (Soft Sage Green — Balanced long-session reading) */
+[data-theme='everforest'] {
+  --c-slate-100: 226 216 195;
+  --c-slate-200: 211 198 170;
+  --c-slate-300: 187 177 154;
+  --c-slate-400: 147 159 145;
+  --c-slate-500: 122 132 120;
+  --c-slate-600: 92 106 114;
+  --c-slate-700: 71 82 88;
+  --c-slate-800: 56 66 72;
+  --c-slate-900: 45 53 59;
+  --c-slate-950: 35 42 46;
+
+  --c-accent-200: 205 224 182;
+  --c-accent-300: 184 209 156;
+  --c-accent-400: 167 192 128;
+  --c-accent-500: 138 168 102;
+  --c-accent-600: 96 128 70;
+  --c-accent-950: 40 53 38;
+
+  --c-scrollbar: #475258;
+}
+
+/* Warm Paper / Sepia (Daylight / Bright room reading) */
+[data-theme='warm-paper'] {
+  --c-slate-100: 40 37 32;
+  --c-slate-200: 54 50 43;
+  --c-slate-300: 74 69 60;
+  --c-slate-400: 108 101 89;
+  --c-slate-500: 136 128 114;
+  --c-slate-600: 168 159 143;
+  --c-slate-700: 202 193 176;
+  --c-slate-800: 221 214 198;
+  --c-slate-900: 235 229 216;
+  --c-slate-950: 245 241 232;
+
+  --c-accent-200: 34 74 60;
+  --c-accent-300: 45 92 75;
+  --c-accent-400: 55 108 89;
+  --c-accent-500: 59 110 92;
+  --c-accent-600: 47 94 78;
+  --c-accent-950: 226 236 229;
+
+  --c-scrollbar: #c6bca9;
+}
+
 @layer base {
   * {
     scrollbar-width: thin;
-    scrollbar-color: #334155 transparent;
+    scrollbar-color: var(--c-scrollbar) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -18,9 +111,43 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: #334155;
+    background-color: var(--c-scrollbar);
     border-radius: 9999px;
   }
+}
+
+/* Ensure typography prose colors harmonize with custom themes */
+[data-theme='warm-dark'] .prose-invert,
+[data-theme='everforest'] .prose-invert {
+  --tw-prose-invert-body: rgb(var(--c-slate-200));
+  --tw-prose-invert-headings: rgb(var(--c-slate-100));
+  --tw-prose-invert-bold: rgb(var(--c-slate-100));
+  --tw-prose-invert-links: rgb(var(--c-accent-400));
+  --tw-prose-invert-code: rgb(var(--c-accent-300));
+  --tw-prose-invert-quotes: rgb(var(--c-slate-300));
+  --tw-prose-invert-quote-borders: rgb(var(--c-slate-700));
+  --tw-prose-invert-hr: rgb(var(--c-slate-800));
+  --tw-prose-invert-th-borders: rgb(var(--c-slate-700));
+  --tw-prose-invert-td-borders: rgb(var(--c-slate-800));
+}
+
+[data-theme='warm-paper'] .prose-invert {
+  --tw-prose-invert-body: #2e2b26;
+  --tw-prose-invert-headings: #1f1c18;
+  --tw-prose-invert-lead: #4a453c;
+  --tw-prose-invert-links: #2f5e4e;
+  --tw-prose-invert-bold: #1f1c18;
+  --tw-prose-invert-counters: #6c6559;
+  --tw-prose-invert-bullets: #888072;
+  --tw-prose-invert-hr: #ddd6c6;
+  --tw-prose-invert-quotes: #3d3932;
+  --tw-prose-invert-quote-borders: #b9ae98;
+  --tw-prose-invert-captions: #6c6559;
+  --tw-prose-invert-code: #2b5748;
+  --tw-prose-invert-pre-code: #2e2b26;
+  --tw-prose-invert-pre-bg: #ebe5d8;
+  --tw-prose-invert-th-borders: #cac1b0;
+  --tw-prose-invert-td-borders: #ddd6c6;
 }
 
 .markdown-body details {

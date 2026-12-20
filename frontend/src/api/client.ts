@@ -107,6 +107,29 @@ export async function listNotes(): Promise<NoteSummary[]> {
   return handleJson<NoteSummary[]>(res);
 }
 
+export async function listFolders(): Promise<string[]> {
+  const res = await apiFetch('/api/notes/folders');
+  return handleJson<string[]>(res);
+}
+
+export async function createFolder(path: string): Promise<{ path: string; created: boolean }> {
+  const res = await apiFetch('/api/notes/folders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  return handleJson<{ path: string; created: boolean }>(res);
+}
+
+export async function deleteFolder(folderPath: string, recursive = false): Promise<void> {
+  const encoded = encodeURIComponent(folderPath).replace(/%2F/g, '/');
+  const qs = recursive ? '?recursive=true' : '';
+  const res = await apiFetch(`/api/notes/folders/${encoded}${qs}`, {
+    method: 'DELETE',
+  });
+  await handleJson(res);
+}
+
 export async function getNote(notePath: string, signal?: AbortSignal): Promise<NoteContent> {
   const res = await apiFetch(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
