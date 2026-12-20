@@ -16,18 +16,9 @@ use crate::AppState;
 
 const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_SCAN_DEPTH: usize = 6;
-const MAX_NOTES_COUNT: usize = 2000;
-
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    ".venv",
-    "__pycache__",
-    ".obsidian",
-    ".trash",
-    "assets",
-];
+const MAX_SCAN_DEPTH: usize = 20;
+const MAX_NOTES_COUNT: usize = 20_000;
+const TRASH_DIR: &str = ".trash";
 const RESERVED_TOP: &[&str] = &[
     ".git",
     "node_modules",
@@ -59,6 +50,8 @@ pub struct NoteContent {
     pub name: String,
     pub content: String,
     pub updated_at: String,
+    /// Last modified time in ms since epoch (send back as `base_mtime` when saving).
+    pub mtime: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +64,11 @@ pub struct CreateNoteRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateNoteRequest {
     pub content: String,
+    /// `mtime` the client loaded; a different current mtime means someone else changed the file.
+    #[serde(default)]
+    pub base_mtime: Option<i64>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +134,22 @@ fn format_mtime(meta: &fs::Metadata) -> String {
     dt.to_rfc3339()
 }
 
+fn mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Folders never shown in the library: dot folders (`.git`, `.trash`, ...), tool folders,
+/// and the top-level `assets` image folder.
+fn is_hidden_dir(name: &str, depth: usize) -> bool {
+    name.starts_with('.')
+        || matches!(name, "node_modules" | "__pycache__")
+        || (depth == 0 && name.eq_ignore_ascii_case("assets"))
+}
+
 fn mtime_ns(meta: &fs::Metadata) -> u128 {
     meta.modified()
         .ok()
@@ -173,6 +187,12 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
     for seg in &parts {
         if seg == "." || seg == ".." {
             return Err(err_resp(StatusCode::BAD_REQUEST, "잘못된 파일 경로입니다."));
+        }
+        if seg.starts_with('.') {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "파일 또는 폴더 이름은 마침표(.)로 시작할 수 없습니다.",
+            ));
         }
         if seg
             .chars()
@@ -245,20 +265,16 @@ fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, R
     Ok(probe)
 }
 
-fn scan_markdown_files(root: &Path) -> Vec<NoteSummary> {
+/// Returns the notes and whether the scan stopped early (too many notes or folders too deep).
+fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
     let mut notes = Vec::new();
+    let mut truncated = false;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        if notes.len() >= MAX_NOTES_COUNT {
-            break;
-        }
+    'outer: while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if notes.len() >= MAX_NOTES_COUNT {
-                break;
-            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -269,10 +285,22 @@ fn scan_markdown_files(root: &Path) -> Vec<NoteSummary> {
             let name_os = entry.file_name();
             let name_str = name_os.to_string_lossy();
             if meta.is_dir() {
-                if depth < MAX_SCAN_DEPTH && !IGNORED_DIRS.contains(&name_str.as_ref()) {
-                    stack.push((path, depth + 1));
+                if is_hidden_dir(&name_str, depth) {
+                    continue;
                 }
-            } else if meta.is_file() && name_str.to_lowercase().ends_with(".md") {
+                if depth < MAX_SCAN_DEPTH {
+                    stack.push((path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+            } else if meta.is_file()
+                && !name_str.starts_with('.')
+                && name_str.to_lowercase().ends_with(".md")
+            {
+                if notes.len() >= MAX_NOTES_COUNT {
+                    truncated = true;
+                    break 'outer;
+                }
                 if let Ok(rel) = path.strip_prefix(root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     let stem = path
@@ -290,7 +318,7 @@ fn scan_markdown_files(root: &Path) -> Vec<NoteSummary> {
         }
     }
     notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    notes
+    (notes, truncated)
 }
 
 fn scan_folders(root: &Path) -> Vec<String> {
@@ -313,7 +341,7 @@ fn scan_folders(root: &Path) -> Vec<String> {
             }
             let name_os = entry.file_name();
             let name_str = name_os.to_string_lossy();
-            if IGNORED_DIRS.contains(&name_str.as_ref()) {
+            if is_hidden_dir(&name_str, depth) {
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(root) {
@@ -340,17 +368,22 @@ fn count_footnotes(text: &str) -> usize {
 
 pub async fn list_notes(State(state): State<Arc<AppState>>) -> Response {
     let root = get_notes_root(&state);
-    let notes = tokio::task::spawn_blocking(move || scan_markdown_files(&root))
+    let (notes, truncated) = tokio::task::spawn_blocking(move || scan_markdown_files(&root))
         .await
         .unwrap_or_default();
-    Json(notes).into_response()
+    let mut resp = Json(notes).into_response();
+    if truncated {
+        resp.headers_mut()
+            .insert("x-notes-truncated", header::HeaderValue::from_static("true"));
+    }
+    resp
 }
 
 pub async fn get_library_stats(State(state): State<Arc<AppState>>) -> Response {
     let root = get_notes_root(&state);
     let cache = Arc::clone(&state.stats_cache);
     let stats = tokio::task::spawn_blocking(move || {
-        let notes = scan_markdown_files(&root);
+        let (notes, _) = scan_markdown_files(&root);
         let folders = scan_folders(&root);
         let mut total_chars = 0usize;
         let mut total_chars_no_spaces = 0usize;
@@ -446,7 +479,7 @@ pub async fn search_notes(
     let root = get_notes_root(&state);
     let matches = tokio::task::spawn_blocking(move || {
         let q_lower = q.to_lowercase();
-        let notes = scan_markdown_files(&root);
+        let (notes, _) = scan_markdown_files(&root);
         let mut results = Vec::new();
         for note in notes {
             if results.len() >= 50 {
@@ -511,6 +544,39 @@ pub async fn create_folder(
     Json(serde_json::json!({ "path": rel, "created": true })).into_response()
 }
 
+/// Moves a note or folder into `<notes>/.trash/<timestamp>-<name>` instead of deleting it.
+fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    let trash = root.join(TRASH_DIR);
+    if let Ok(m) = fs::symlink_metadata(&trash) {
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "휴지통(.trash) 폴더를 사용할 수 없습니다.",
+            ));
+        }
+    }
+    fs::create_dir_all(&trash)?;
+    let name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "item".into());
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut dest = trash.join(format!("{stamp}-{name}"));
+    let mut n = 1;
+    while fs::symlink_metadata(&dest).is_ok() {
+        if n > 1000 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "휴지통에 같은 이름이 너무 많습니다.",
+            ));
+        }
+        dest = trash.join(format!("{stamp}-{n}-{name}"));
+        n += 1;
+    }
+    retry_win_io(|| fs::rename(target, &dest))?;
+    Ok(dest)
+}
+
 pub async fn delete_folder(
     State(state): State<Arc<AppState>>,
     AxumPath(folder_path): AxumPath<String>,
@@ -533,15 +599,16 @@ pub async fn delete_folder(
             "폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.",
         );
     }
-    let res = if q.recursive {
-        retry_win_io(|| fs::remove_dir_all(&target))
+    let res = if has_children {
+        move_to_trash(&root, &target).map(|_| ())
     } else {
         retry_win_io(|| fs::remove_dir(&target))
     };
     if let Err(e) = res {
         return err_resp(StatusCode::CONFLICT, format!("폴더 삭제 실패: {e}"));
     }
-    Json(serde_json::json!({ "deleted": true, "path": folder_path })).into_response()
+    Json(serde_json::json!({ "deleted": true, "path": folder_path, "moved_to_trash": has_children }))
+        .into_response()
 }
 
 fn detect_image_ext(data: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -669,6 +736,51 @@ pub async fn get_asset(
     }
 }
 
+fn rel_path(target: &Path, root: &Path, fallback: String) -> String {
+    target
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or(fallback)
+}
+
+fn stem_of(target: &Path) -> String {
+    target
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn note_response(target: &Path, root: &Path, fallback: String, content: String) -> Response {
+    let (updated_at, mtime) = match fs::metadata(target) {
+        Ok(m) => (format_mtime(&m), mtime_ms(&m)),
+        Err(_) => (Local::now().to_rfc3339(), 0),
+    };
+    Json(NoteContent {
+        path: rel_path(target, root, fallback),
+        name: stem_of(target),
+        content,
+        updated_at,
+        mtime,
+    })
+    .into_response()
+}
+
+/// Same file on disk (e.g. `a.md` vs `A.md` on a case-insensitive file system).
+#[cfg(unix)]
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    fs::metadata(b).is_ok()
+        && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
 pub async fn read_note(
     State(state): State<Arc<AppState>>,
     AxumPath(note_path): AxumPath<String>,
@@ -694,19 +806,12 @@ pub async fn read_note(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "노트 읽기에 실패했습니다.");
     };
     let content = raw.trim_start_matches('\u{feff}').to_string();
-    let rel = target
-        .strip_prefix(&root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or(note_path);
-    let name = target
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
     Json(NoteContent {
-        path: rel,
-        name,
+        path: rel_path(&target, &root, note_path),
+        name: stem_of(&target),
         content,
         updated_at: format_mtime(&meta),
+        mtime: mtime_ms(&meta),
     })
     .into_response()
 }
@@ -720,9 +825,6 @@ pub async fn create_note(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if target.exists() {
-        return err_resp(StatusCode::CONFLICT, "같은 이름의 노트가 이미 존재합니다.");
-    }
     let stem = target
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -735,23 +837,26 @@ pub async fn create_note(
     if initial.len() > MAX_NOTE_BYTES {
         return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "노트 크기가 5MB를 초과할 수 없습니다.");
     }
+    if let Some(parent) = target.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
+        }
+    }
+    // Claim the name exclusively so two creations can never overwrite each other.
+    match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return err_resp(StatusCode::CONFLICT, "같은 이름의 노트가 이미 존재합니다.");
+        }
+        Err(e) => {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
+        }
+    }
     if let Err(e) = atomic_write_bytes(&target, initial.as_bytes(), false) {
+        let _ = fs::remove_file(&target);
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
     }
-    let rel = target
-        .strip_prefix(&root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or(req.name);
-    let updated_at = fs::metadata(&target)
-        .map(|m| format_mtime(&m))
-        .unwrap_or_else(|_| Local::now().to_rfc3339());
-    Json(NoteContent {
-        path: rel,
-        name: stem,
-        content: initial,
-        updated_at,
-    })
-    .into_response()
+    note_response(&target, &root, req.name, initial)
 }
 
 pub async fn update_note(
@@ -767,27 +872,35 @@ pub async fn update_note(
     if req.content.len() > MAX_NOTE_BYTES {
         return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "노트 크기가 5MB를 초과할 수 없습니다.");
     }
+    // Saving never creates files (creation is POST /api/notes only).
+    let meta = match fs::metadata(&target) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "노트를 찾을 수 없습니다. 다른 곳에서 지워졌거나 이름이 바뀌었을 수 있습니다.",
+            )
+        }
+    };
+    if !req.force {
+        if let Some(base) = req.base_mtime {
+            let current = mtime_ms(&meta);
+            if current != base {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "detail": "다른 프로그램에서 이 노트가 바뀌었습니다.",
+                        "current_mtime": current,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     if let Err(e) = atomic_write_bytes(&target, req.content.as_bytes(), false) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 저장 실패: {e}"));
     }
-    let rel = target
-        .strip_prefix(&root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or(note_path);
-    let stem = target
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let updated_at = fs::metadata(&target)
-        .map(|m| format_mtime(&m))
-        .unwrap_or_else(|_| Local::now().to_rfc3339());
-    Json(NoteContent {
-        path: rel,
-        name: stem,
-        content: req.content,
-        updated_at,
-    })
-    .into_response()
+    note_response(&target, &root, note_path, req.content)
 }
 
 pub async fn rename_note(
@@ -801,44 +914,50 @@ pub async fn rename_note(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if !src.exists() {
+    if !src.is_file() {
         return err_resp(StatusCode::NOT_FOUND, "원본 노트를 찾을 수 없습니다.");
     }
     let dst = match resolve_safe_note_path(&req.new_name, &root) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if dst.exists() && dst != src {
-        return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
+
+    if dst != src {
+        // On case-insensitive file systems `dst` "exists" when only the letter case changes.
+        let case_only = dst.exists() && is_same_file(&src, &dst);
+        if dst.exists() && !case_only {
+            return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let res = if case_only {
+            // Two steps through a temporary name so the file system records the new case.
+            let tmp = src.with_file_name(format!(".rename-{}.tmp", rand::random::<u32>()));
+            retry_win_io(|| fs::rename(&src, &tmp)).and_then(|_| {
+                retry_win_io(|| fs::rename(&tmp, &dst)).map_err(|e| {
+                    let _ = fs::rename(&tmp, &src);
+                    e
+                })
+            })
+        } else {
+            // std has no portable "rename without overwrite"; check again right before
+            // renaming to keep the window as small as possible.
+            if dst.exists() {
+                return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
+            }
+            retry_win_io(|| fs::rename(&src, &dst))
+        };
+        if let Err(e) = res {
+            return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {e}"));
+        }
     }
-    if let Some(parent) = dst.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(e) = retry_win_io(|| fs::rename(&src, &dst)) {
-        return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {e}"));
-    }
+
     let content = fs::read_to_string(&dst)
         .unwrap_or_default()
         .trim_start_matches('\u{feff}')
         .to_string();
-    let rel = dst
-        .strip_prefix(&root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or(req.new_name);
-    let stem = dst
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let updated_at = fs::metadata(&dst)
-        .map(|m| format_mtime(&m))
-        .unwrap_or_else(|_| Local::now().to_rfc3339());
-    Json(NoteContent {
-        path: rel,
-        name: stem,
-        content,
-        updated_at,
-    })
-    .into_response()
+    note_response(&dst, &root, req.new_name, content)
 }
 
 pub async fn delete_note(
@@ -850,11 +969,77 @@ pub async fn delete_note(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if !target.exists() {
+    if !target.is_file() {
         return err_resp(StatusCode::NOT_FOUND, "노트를 찾을 수 없습니다.");
     }
-    if let Err(e) = retry_win_io(|| fs::remove_file(&target)) {
+    if let Err(e) = move_to_trash(&root, &target) {
         return err_resp(StatusCode::CONFLICT, format!("노트 삭제 실패: {e}"));
     }
-    Json(serde_json::json!({ "deleted": true, "path": note_path })).into_response()
+    Json(serde_json::json!({ "deleted": true, "path": note_path, "moved_to_trash": true })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mtl-test-{tag}-{}", rand::random::<u32>()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn hidden_dirs() {
+        assert!(is_hidden_dir(".trash", 3));
+        assert!(is_hidden_dir(".git", 0));
+        assert!(is_hidden_dir("assets", 0));
+        assert!(!is_hidden_dir("assets", 1));
+        assert!(!is_hidden_dir("수학", 0));
+    }
+
+    #[test]
+    fn segments_reject_bad_names() {
+        assert!(validate_segments("a/b/c").is_ok());
+        assert!(validate_segments("../x").is_err());
+        assert!(validate_segments(".hidden/x").is_err());
+        assert!(validate_segments(".trash").is_err());
+        assert!(validate_segments("assets/x").is_err());
+        assert!(validate_segments("a:b").is_err());
+        assert!(validate_segments("CON").is_err());
+        let deep = vec!["d"; MAX_SCAN_DEPTH + 2].join("/");
+        assert!(validate_segments(&deep).is_err());
+    }
+
+    #[test]
+    fn scan_skips_hidden_and_reports_files() {
+        let root = temp_root("scan");
+        fs::create_dir_all(root.join("sub/assets")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join(".trash")).unwrap();
+        fs::write(root.join("a.md"), "x").unwrap();
+        fs::write(root.join("sub/b.md"), "x").unwrap();
+        fs::write(root.join("sub/assets/c.md"), "x").unwrap();
+        fs::write(root.join("assets/hidden.md"), "x").unwrap();
+        fs::write(root.join(".trash/old.md"), "x").unwrap();
+        let (notes, truncated) = scan_markdown_files(&root);
+        let mut paths: Vec<_> = notes.iter().map(|n| n.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["a.md", "sub/assets/c.md", "sub/b.md"]);
+        assert!(!truncated);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_moves_instead_of_deleting() {
+        let root = temp_root("trash");
+        fs::write(root.join("n.md"), "keep me").unwrap();
+        let dest = move_to_trash(&root, &root.join("n.md")).unwrap();
+        assert!(!root.join("n.md").exists());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "keep me");
+        assert!(dest.starts_with(root.join(TRASH_DIR)));
+        fs::write(root.join("n.md"), "again").unwrap();
+        let dest2 = move_to_trash(&root, &root.join("n.md")).unwrap();
+        assert_ne!(dest, dest2);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -7,14 +7,32 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use url::Url;
+use url::{Host, Url};
 
-use crate::config::{mask_key, resolve_provider_from_model, ConfigManager, SettingsUpdate};
+use crate::config::{looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS};
 use crate::AppState;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Model list requests are short; the shared client has no total timeout (streams can be long).
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time allowed until the AI server starts answering (headers).
+const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Time allowed between two chunks of a running answer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Local models may need minutes to load into memory.
+const OLLAMA_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_MESSAGE_BYTES: usize = 50_000;
+const MAX_HISTORY: usize = 100;
+const DEFAULT_OLLAMA_BASE: &str = "http://localhost:11434";
+
+const TRUNCATED_NOTICE: &str = "\n\n> ⚠️ 답변이 길이 제한으로 잘렸습니다.";
+const SAFETY_NOTICE: &str = "\n\n> ⚠️ AI 안전 정책 때문에 답변이 중간에 멈췄습니다.";
+const CUSTOM_BASE_REQUIRED: &str = "Custom 주소(Base URL)를 먼저 입력해 주세요.";
 
 #[derive(Debug, Deserialize)]
 pub struct ChatMessage {
@@ -57,67 +75,208 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "detail": msg.into() }))).into_response()
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+fn short_text(s: &str, max_chars: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Base URL validation (SSRF guard)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpClass {
+    /// Normal internet address.
+    Public,
+    /// Loopback / LAN / CGNAT / ULA: allowed only for providers the user points at themselves.
+    Private,
+    /// Never allowed (link-local incl. cloud metadata, multicast, reserved, documentation...).
+    Forbidden,
+}
+
+fn classify_v4(v4: Ipv4Addr) -> IpClass {
+    let o = v4.octets();
+    if v4.is_unspecified()
+        || o[0] == 0
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || o[0] >= 240
+        || v4.is_documentation()
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+    {
+        return IpClass::Forbidden;
+    }
+    if v4.is_loopback() || v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64) {
+        return IpClass::Private;
+    }
+    IpClass::Public
+}
+
+fn classify_v6(v6: Ipv6Addr) -> IpClass {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return classify_v4(v4);
+    }
+    let s = v6.segments();
+    if v6.is_loopback() {
+        return IpClass::Private;
+    }
+    if v6.is_unspecified() || v6.is_multicast() {
+        return IpClass::Forbidden;
+    }
+    // link-local fe80::/10, deprecated site-local fec0::/10
+    if (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 {
+        return IpClass::Forbidden;
+    }
+    // documentation 2001:db8::/32, Teredo 2001::/32
+    if s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0) {
+        return IpClass::Forbidden;
+    }
+    // NAT64 64:ff9b::/96 embeds an IPv4 address
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+        let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+        return classify_v4(v4);
+    }
+    // 6to4 2002::/16 embeds an IPv4 address
+    if s[0] == 0x2002 {
+        let v4 = Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+        return classify_v4(v4);
+    }
+    // deprecated IPv4-compatible ::a.b.c.d
+    if s[0..6].iter().all(|&x| x == 0) {
+        return IpClass::Forbidden;
+    }
+    // unique local fc00::/7
+    if (s[0] & 0xfe00) == 0xfc00 {
+        return IpClass::Private;
+    }
+    IpClass::Public
+}
+
+pub(crate) fn classify_ip(ip: IpAddr) -> IpClass {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => classify_v6(v6),
     }
 }
 
-pub fn validate_api_base(raw: &str, allow_local: bool) -> Result<String, String> {
-    let cleaned = raw.trim().trim_end_matches('/').to_string();
-    if cleaned.is_empty() {
-        return Ok(String::new());
+/// Pure policy: every resolved address must be allowed; plain http only to local/private targets.
+pub(crate) fn check_base_policy(
+    is_https: bool,
+    ips: &[IpAddr],
+    allow_private: bool,
+) -> Result<(), String> {
+    if ips.is_empty() {
+        return Err("API Base URL 호스트를 찾을 수 없습니다.".into());
     }
-    let parsed = Url::parse(&cleaned)
-        .map_err(|_| "유효한 http/https Base URL을 입력해 주세요.".to_string())?;
-    let scheme = parsed.scheme().to_lowercase();
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .to_lowercase();
-    if (scheme != "http" && scheme != "https") || host.is_empty() {
-        return Err("유효한 http/https Base URL을 입력해 주세요.".into());
-    }
-    let is_local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
-    if is_local {
-        if !allow_local {
-            return Err("로컬 주소(localhost/127.0.0.1)는 Ollama 제공자에서만 사용할 수 있습니다.".into());
+    let mut all_private = true;
+    for ip in ips {
+        match classify_ip(*ip) {
+            IpClass::Forbidden => {
+                return Err("예약된 IP 대역(링크-로컬·메타데이터 등)은 Base URL로 사용할 수 없습니다.".into())
+            }
+            IpClass::Private => {
+                if !allow_private {
+                    return Err("내부망·로컬 주소는 Ollama 또는 Custom 제공자에서만 사용할 수 있습니다.".into());
+                }
+            }
+            IpClass::Public => all_private = false,
         }
-        return Ok(cleaned);
     }
-    if scheme != "https" {
+    if !is_https && !all_private {
         return Err("외부 API Base URL은 보안을 위해 https:// 만 허용됩니다.".into());
     }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| "API Base URL 호스트를 찾을 수 없습니다.".to_string())?;
-    for sock in addrs {
-        if is_blocked_ip(sock.ip()) {
-            return Err("내부망 또는 예약된 IP 대역은 API Base URL로 사용할 수 없습니다.".into());
-        }
-    }
-    Ok(cleaned)
+    Ok(())
 }
+
+#[derive(Debug, Clone)]
+pub struct ValidatedBase {
+    pub url: String,
+    /// Host name to pin to `addrs` (None for IP literals).
+    domain: Option<String>,
+    addrs: Vec<SocketAddr>,
+}
+
+fn provider_allows_private(provider: &str) -> bool {
+    BASE_URL_PROVIDERS.contains(&provider)
+}
+
+/// Blocking (DNS). Call through `spawn_blocking`.
+pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase, String> {
+    let cleaned = raw.trim().trim_end_matches('/').to_string();
+    let invalid = || "유효한 http/https Base URL을 입력해 주세요.".to_string();
+    if cleaned.is_empty() {
+        return Err(invalid());
+    }
+    let parsed = Url::parse(&cleaned).map_err(|_| invalid())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(invalid());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL에 아이디·비밀번호를 넣을 수 없습니다.".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL에는 ?나 # 뒤의 내용을 넣을 수 없습니다.".into());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let (domain, ips): (Option<String>, Vec<IpAddr>) = match parsed.host() {
+        Some(Host::Ipv4(ip)) => (None, vec![IpAddr::V4(ip)]),
+        Some(Host::Ipv6(ip)) => (None, vec![IpAddr::V6(ip)]),
+        Some(Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            let ips: Vec<IpAddr> = (d.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|_| "API Base URL 호스트를 찾을 수 없습니다.".to_string())?
+                .map(|sa| sa.ip())
+                .collect();
+            (Some(d), ips)
+        }
+        None => return Err(invalid()),
+    };
+    check_base_policy(scheme == "https", &ips, allow_private)?;
+    Ok(ValidatedBase {
+        url: cleaned,
+        domain,
+        addrs: ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect(),
+    })
+}
+
+async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
+    tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_private))
+        .await
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "주소 검증 중 오류가 발생했습니다."))?
+        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))
+}
+
+/// HTTP client that can only connect to the addresses checked during validation
+/// (prevents DNS rebinding between the check and the request).
+fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .no_proxy();
+    if let Some(domain) = &base.domain {
+        builder = builder.resolve_to_addrs(domain, &base.addrs);
+    }
+    builder
+        .build()
+        .map_err(|_| "HTTP 연결을 준비하지 못했습니다.".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
 
 pub async fn read_settings(State(state): State<Arc<AppState>>) -> Response {
     let settings = state.config.load();
-    Json(ConfigManager::to_public(&settings)).into_response()
+    Json(state.config.to_public(&settings)).into_response()
 }
 
 pub async fn update_settings(
@@ -125,32 +284,57 @@ pub async fn update_settings(
     Json(req): Json<SettingsUpdate>,
 ) -> Response {
     let mut settings = state.config.load();
-    let next_provider = req
-        .provider
-        .as_deref()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| settings.provider.clone());
-    if req.provider.is_some() {
-        settings.provider = next_provider.clone();
+    if let Some(p) = req.provider {
+        let p = p.trim().to_lowercase();
+        if !KNOWN_PROVIDERS.contains(&p.as_str()) {
+            return err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다.");
+        }
+        settings.provider = p;
     }
     if let Some(m) = req.model {
         settings.model = m.trim().to_string();
     }
-    if next_provider != "ollama" && next_provider != "custom" {
-        settings.api_base.clear();
-    } else if let Some(base) = req.api_base {
-        let trimmed = base.trim().to_string();
-        if trimmed.is_empty() {
-            settings.api_base.clear();
-        } else {
-            let allow_local = next_provider == "ollama";
-            match tokio::task::spawn_blocking(move || validate_api_base(&trimmed, allow_local)).await {
-                Ok(Ok(valid)) => settings.api_base = valid,
-                Ok(Err(msg)) => return err_resp(StatusCode::BAD_REQUEST, msg),
-                Err(_) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "URL 검증 오류"),
+
+    // (provider, raw value, came from legacy `api_base`)
+    let mut base_changes: Vec<(String, String, bool)> = Vec::new();
+    if let Some(map) = req.provider_bases {
+        for (k, v) in map {
+            base_changes.push((k.trim().to_lowercase(), v, false));
+        }
+    } else if let Some(b) = req.api_base {
+        base_changes.push((settings.provider.clone(), b, true));
+    }
+
+    let mut custom_base_changed = false;
+    for (prov, raw, legacy) in base_changes {
+        let trimmed = raw.trim().trim_end_matches('/').to_string();
+        if !BASE_URL_PROVIDERS.contains(&prov.as_str()) {
+            if trimmed.is_empty() || legacy {
+                continue;
             }
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "이 제공자는 서버 주소(Base URL)를 바꿀 수 없습니다.",
+            );
+        }
+        let new_val = if trimmed.is_empty() {
+            String::new()
+        } else {
+            match validate_base_async(trimmed, provider_allows_private(&prov)).await {
+                Ok(v) => v.url,
+                Err(r) => return r,
+            }
+        };
+        if prov == "custom" && new_val != settings.base_for("custom") {
+            custom_base_changed = true;
+        }
+        if new_val.is_empty() {
+            settings.provider_bases.remove(&prov);
+        } else {
+            settings.provider_bases.insert(prov, new_val);
         }
     }
+
     if let Some(dir) = req.notes_dir {
         if !dir.trim().is_empty() {
             settings.notes_dir = dir.trim().to_string();
@@ -159,20 +343,149 @@ pub async fn update_settings(
     if let Some(prompt) = req.system_prompt {
         settings.system_prompt = prompt;
     }
+
+    let mut new_custom_key = false;
     if let Some(keys) = req.api_keys {
         for (k, v) in keys {
-            let existing = settings.api_keys.get(&k).cloned().unwrap_or_default();
-            if !existing.is_empty() && v == mask_key(&existing) {
+            let k = k.trim().to_lowercase();
+            if !KNOWN_PROVIDERS.contains(&k.as_str()) {
                 continue;
             }
-            settings.api_keys.insert(k, v.trim().to_string());
+            let existing = settings.api_keys.get(&k).cloned().unwrap_or_default();
+            if looks_masked(&v, &existing) {
+                continue;
+            }
+            let v = v.trim().to_string();
+            if k == "custom" && !v.is_empty() {
+                new_custom_key = true;
+            }
+            settings.api_keys.insert(k, v);
         }
+    }
+    // Never send an old custom key to a new, different server.
+    if custom_base_changed && !new_custom_key {
+        settings.api_keys.insert("custom".into(), String::new());
     }
 
     match state.config.save(&settings) {
-        Ok(saved) => Json(ConfigManager::to_public(&saved)).into_response(),
+        Ok(saved) => Json(state.config.to_public(&saved)).into_response(),
         Err(msg) => err_resp(StatusCode::BAD_REQUEST, msg),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Provider error helpers
+// ---------------------------------------------------------------------------
+
+/// `{"error": "..."}` or `{"error": {"message": "..."}}` (OpenAI, Anthropic, Gemini, Ollama, OpenRouter).
+fn stream_error_message(v: &Value) -> Option<String> {
+    match v.get("error")? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Object(obj) => obj
+            .get("message")
+            .and_then(|m| m.as_str())
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| m.to_string())
+            .or_else(|| Some("알 수 없는 오류".into())),
+        _ => None,
+    }
+}
+
+fn extract_error_detail(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        // Gemini sometimes wraps errors in an array.
+        let v = match v.as_array().and_then(|a| a.first()) {
+            Some(first) => first.clone(),
+            None => v,
+        };
+        return stream_error_message(&v)
+            .or_else(|| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            .or_else(|| v.get("detail").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            .map(|m| short_text(&m, 300));
+    }
+    if t.starts_with('<') {
+        return None; // HTML error page
+    }
+    Some(short_text(t, 200))
+}
+
+fn map_http_error(status: u16) -> String {
+    match status {
+        401 => "API 키가 유효하지 않거나 인증에 실패했습니다. 설정에서 API 키를 확인해 주세요.".into(),
+        403 => "해당 모델 또는 API에 접근할 권한이 없습니다. 계정 권한과 요금제를 확인해 주세요.".into(),
+        404 => "요청한 모델을 찾을 수 없습니다. 설정에서 모델 이름이 올바른지 확인해 주세요.".into(),
+        429 => "요청 한도(Rate Limit)를 초과했습니다. 잠시 후 다시 시도하거나 할당량을 확인해 주세요.".into(),
+        500..=599 => format!("AI 서버 일시적 오류가 발생했습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."),
+        _ => format!("AI 요청이 거부되었습니다 (HTTP {status}). 모델 이름과 설정을 확인해 주세요."),
+    }
+}
+
+async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < limit {
+        match resp.chunk().await {
+            Ok(Some(c)) => out.extend_from_slice(&c),
+            _ => break,
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
+/// Friendly Korean message plus a short excerpt of what the provider said.
+async fn http_error_message(resp: reqwest::Response) -> String {
+    let status = resp.status().as_u16();
+    let base = map_http_error(status);
+    let body = tokio::time::timeout(Duration::from_secs(10), read_body_limited(resp, 16 * 1024))
+        .await
+        .unwrap_or_default();
+    match extract_error_detail(&body) {
+        Some(detail) => format!("{base}\n(AI 서버 메시지: {detail})"),
+        None => base,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model listing
+// ---------------------------------------------------------------------------
+
+async fn get_json(builder: reqwest::RequestBuilder, label: &str) -> Result<Value, Response> {
+    let resp = builder
+        .timeout(LIST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            let msg = if e.is_timeout() {
+                format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")
+            } else {
+                format!("{label} 서버에 연결할 수 없습니다.")
+            };
+            err_resp(StatusCode::BAD_GATEWAY, msg)
+        })?;
+    if !resp.status().is_success() {
+        let detail = http_error_message(resp).await;
+        return Err(err_resp(StatusCode::BAD_GATEWAY, format!("모델 목록 조회 실패: {detail}")));
+    }
+    resp.json()
+        .await
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))
+}
+
+fn ids_from(data: &Value, list_key: &str, id_key: &str) -> Vec<String> {
+    data.get(list_key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get(id_key).and_then(|v| v.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub async fn fetch_live_models(
@@ -181,6 +494,9 @@ pub async fn fetch_live_models(
 ) -> Response {
     let settings = state.config.load();
     let provider = req.provider.trim().to_lowercase();
+    if !KNOWN_PROVIDERS.contains(&provider.as_str()) {
+        return err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다.");
+    }
     let raw_key = req.api_key.unwrap_or_default().trim().to_string();
     let saved_key = settings
         .api_keys
@@ -189,24 +505,30 @@ pub async fn fetch_live_models(
         .unwrap_or_default()
         .trim()
         .to_string();
-
-    let req_base = req.api_base.unwrap_or_default().trim().trim_end_matches('/').to_string();
-    let saved_base = settings.api_base.trim().trim_end_matches('/').to_string();
-
-    if provider == "custom" && !req_base.is_empty() && req_base != saved_base && raw_key.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "새 Base URL로 조회할 때는 API 키를 직접 입력해 주세요.",
-        );
-    }
-
-    let api_key = if !raw_key.is_empty() && raw_key != mask_key(&saved_key) {
-        raw_key
+    // A masked placeholder is never a real key.
+    let typed_key = if raw_key.is_empty() || looks_masked(&raw_key, &saved_key) {
+        None
     } else {
-        saved_key
+        Some(raw_key)
     };
 
-    if provider != "ollama" && api_key.is_empty() {
+    let req_base = req
+        .api_base
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let saved_base = settings.base_for(&provider);
+    let base_changed = !req_base.is_empty() && req_base != saved_base;
+
+    // The saved custom key belongs to the saved custom server only.
+    let api_key = match typed_key {
+        Some(k) => k,
+        None if provider == "custom" && base_changed => String::new(),
+        None => saved_key,
+    };
+
+    if !BASE_URL_PROVIDERS.contains(&provider.as_str()) && api_key.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
             format!("'{}' API 키를 먼저 입력한 뒤 목록을 불러와 주세요.", provider),
@@ -219,27 +541,13 @@ pub async fn fetch_live_models(
     let result: Result<(), Response> = async {
         match provider.as_str() {
             "gemini" => {
-                let resp = client
-                    .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
-                    .header("x-goog-api-key", &api_key)
-                    .send()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "Gemini 모델 목록 조회 실패"))?;
-                if !resp.status().is_success() {
-                    let code = resp.status().as_u16();
-                    return Err(err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        if code == 401 || code == 403 {
-                            "API 키 인증에 실패했습니다. 키를 확인해 주세요.".into()
-                        } else {
-                            format!("모델 목록 조회 실패 (HTTP {code}).")
-                        },
-                    ));
-                }
-                let data: Value = resp
-                    .json()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))?;
+                let data = get_json(
+                    client
+                        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                        .header("x-goog-api-key", &api_key),
+                    "Gemini",
+                )
+                .await?;
                 if let Some(arr) = data.get("models").and_then(|v| v.as_array()) {
                     for item in arr {
                         let supports = item
@@ -261,156 +569,66 @@ pub async fn fetch_live_models(
                 models.sort_by(|a, b| b.cmp(a));
             }
             "openai" => {
-                let resp = client
-                    .get("https://api.openai.com/v1/models")
-                    .bearer_auth(&api_key)
-                    .send()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "OpenAI 모델 목록 조회 실패"))?;
-                if !resp.status().is_success() {
-                    return Err(err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        format!("모델 목록 조회 실패 (HTTP {}).", resp.status().as_u16()),
-                    ));
-                }
-                let data: Value = resp
-                    .json()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))?;
-                if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            if !["embedding", "whisper", "tts", "dall-e", "moderation"]
-                                .iter()
-                                .any(|s| id.contains(s))
-                            {
-                                models.push(format!("openai/{id}"));
-                            }
-                        }
+                let data = get_json(
+                    client.get("https://api.openai.com/v1/models").bearer_auth(&api_key),
+                    "OpenAI",
+                )
+                .await?;
+                for id in ids_from(&data, "data", "id") {
+                    if !["embedding", "whisper", "tts", "dall-e", "moderation"]
+                        .iter()
+                        .any(|s| id.contains(s))
+                    {
+                        models.push(format!("openai/{id}"));
                     }
                 }
                 models.sort_by(|a, b| b.cmp(a));
             }
             "anthropic" => {
-                let resp = client
-                    .get("https://api.anthropic.com/v1/models")
-                    .header("x-api-key", &api_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .send()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "Anthropic 모델 목록 조회 실패"))?;
-                if !resp.status().is_success() {
-                    return Err(err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        format!("모델 목록 조회 실패 (HTTP {}).", resp.status().as_u16()),
-                    ));
-                }
-                let data: Value = resp
-                    .json()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))?;
-                if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            models.push(format!("anthropic/{id}"));
-                        }
-                    }
-                }
+                let data = get_json(
+                    client
+                        .get("https://api.anthropic.com/v1/models")
+                        .header("x-api-key", &api_key)
+                        .header("anthropic-version", "2023-06-01"),
+                    "Anthropic",
+                )
+                .await?;
+                models.extend(ids_from(&data, "data", "id").into_iter().map(|id| format!("anthropic/{id}")));
             }
             "openrouter" => {
-                let resp = client
-                    .get("https://openrouter.ai/api/v1/models")
-                    .bearer_auth(&api_key)
-                    .send()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "OpenRouter 모델 목록 조회 실패"))?;
-                if !resp.status().is_success() {
-                    return Err(err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        format!("모델 목록 조회 실패 (HTTP {}).", resp.status().as_u16()),
-                    ));
-                }
-                let data: Value = resp
-                    .json()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))?;
-                if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            models.push(format!("openrouter/{id}"));
-                        }
-                    }
-                }
+                let data = get_json(
+                    client.get("https://openrouter.ai/api/v1/models").bearer_auth(&api_key),
+                    "OpenRouter",
+                )
+                .await?;
+                models.extend(ids_from(&data, "data", "id").into_iter().map(|id| format!("openrouter/{id}")));
             }
             "ollama" => {
                 let raw = if !req_base.is_empty() {
-                    req_base
+                    req_base.clone()
                 } else if !saved_base.is_empty() {
-                    saved_base
+                    saved_base.clone()
                 } else {
-                    "http://localhost:11434".into()
+                    DEFAULT_OLLAMA_BASE.to_string()
                 };
-                let base = tokio::task::spawn_blocking(move || validate_api_base(&raw, true))
-                    .await
-                    .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "검증 오류"))?
-                    .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
-                let resp = client
-                    .get(format!("{base}/api/tags"))
-                    .send()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "Ollama 서버에 연결할 수 없습니다."))?;
-                if !resp.status().is_success() {
-                    return Err(err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        format!("Ollama 조회 실패 (HTTP {}).", resp.status().as_u16()),
-                    ));
-                }
-                let data: Value = resp
-                    .json()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))?;
-                if let Some(arr) = data.get("models").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                            models.push(format!("ollama/{name}"));
-                        }
-                    }
-                }
+                let base = validate_base_async(raw, true).await?;
+                let pinned = pinned_client(&base).map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
+                let data = get_json(pinned.get(format!("{}/api/tags", base.url)), "Ollama").await?;
+                models.extend(ids_from(&data, "models", "name").into_iter().map(|n| format!("ollama/{n}")));
             }
             "custom" => {
-                let raw = if !req_base.is_empty() { req_base } else { saved_base };
+                let raw = if !req_base.is_empty() { req_base.clone() } else { saved_base.clone() };
                 if raw.is_empty() {
-                    return Err(err_resp(StatusCode::BAD_REQUEST, "Custom 제공자는 Base URL이 필요합니다."));
+                    return Err(err_resp(StatusCode::BAD_REQUEST, CUSTOM_BASE_REQUIRED));
                 }
-                let base = tokio::task::spawn_blocking(move || validate_api_base(&raw, false))
-                    .await
-                    .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "검증 오류"))?
-                    .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
-                let mut builder = client.get(format!("{base}/models"));
+                let base = validate_base_async(raw, true).await?;
+                let pinned = pinned_client(&base).map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
+                let mut builder = pinned.get(format!("{}/models", base.url));
                 if !api_key.is_empty() {
                     builder = builder.bearer_auth(&api_key);
                 }
-                let resp = builder
-                    .send()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "Custom 서버에 연결할 수 없습니다."))?;
-                if !resp.status().is_success() {
-                    return Err(err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        format!("모델 목록 조회 실패 (HTTP {}).", resp.status().as_u16()),
-                    ));
-                }
-                let data: Value = resp
-                    .json()
-                    .await
-                    .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))?;
-                if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            models.push(id.to_string());
-                        }
-                    }
-                }
+                let data = get_json(builder, "Custom").await?;
+                models.extend(ids_from(&data, "data", "id"));
             }
             _ => return Err(err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다.")),
         }
@@ -425,11 +643,73 @@ pub async fn fetch_live_models(
     Json(json!({ "provider": provider, "models": models })).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Model routing
+// ---------------------------------------------------------------------------
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Explicit prefixes that select a provider. Bare names never re-route.
+const ROUTING_PREFIXES: &[(&str, &str)] = &[
+    ("gemini/", "gemini"),
+    ("vertex_ai/", "gemini"),
+    ("openai/", "openai"),
+    ("anthropic/", "anthropic"),
+    ("openrouter/", "openrouter"),
+    ("ollama/", "ollama"),
+    ("ollama_chat/", "ollama"),
+];
+
+/// Returns (provider, model id sent to the provider).
+/// The selected provider is used unless the model carries an explicit provider prefix.
+/// OpenRouter/Custom model ids naturally contain slashes (`openai/gpt-4o`), so for them
+/// only their own prefix is stripped.
+pub(crate) fn route_model(model: &str, selected: &str) -> (String, String) {
+    let model = model.trim();
+    let selected = selected.trim().to_lowercase();
+
+    let own_prefix = format!("{selected}/");
+    if let Some(rest) = strip_prefix_ci(model, &own_prefix) {
+        return (selected, rest.to_string());
+    }
+    if selected == "openrouter" || selected == "custom" {
+        return (selected, model.to_string());
+    }
+    for (prefix, provider) in ROUTING_PREFIXES {
+        if let Some(rest) = strip_prefix_ci(model, prefix) {
+            return ((*provider).to_string(), rest.to_string());
+        }
+    }
+    (selected, model.to_string())
+}
+
+/// Gemini model ids go into the URL path, so only plain characters are accepted.
+pub(crate) fn normalize_gemini_model(id: &str) -> Option<String> {
+    let id = id.trim();
+    let id = id.strip_prefix("models/").unwrap_or(id);
+    if !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
 struct LlmTarget {
     provider: String,
     model_id: String,
     api_key: String,
-    api_base: String,
+    base: Option<ValidatedBase>,
 }
 
 async fn resolve_target(
@@ -438,13 +718,26 @@ async fn resolve_target(
 ) -> Result<LlmTarget, Response> {
     let settings = state.config.load();
     let full_model = model_override
+        .filter(|m| !m.trim().is_empty())
         .unwrap_or(&settings.model)
         .trim()
         .to_string();
     if full_model.is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "설정에서 사용할 모델을 지정해 주세요."));
     }
-    let provider = resolve_provider_from_model(&full_model, &settings.provider);
+    let (provider, mut model_id) = route_model(&full_model, &settings.provider);
+    if !KNOWN_PROVIDERS.contains(&provider.as_str()) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다. 설정을 확인해 주세요."));
+    }
+    if model_id.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "설정에서 사용할 모델을 지정해 주세요."));
+    }
+    if provider == "gemini" {
+        model_id = normalize_gemini_model(&model_id).ok_or_else(|| {
+            err_resp(StatusCode::BAD_REQUEST, "Gemini 모델 이름에 사용할 수 없는 문자가 있습니다.")
+        })?;
+    }
+
     let api_key = settings
         .api_keys
         .get(&provider)
@@ -452,50 +745,207 @@ async fn resolve_target(
         .unwrap_or_default()
         .trim()
         .to_string();
-    if provider != "ollama" && api_key.is_empty() {
+    if !BASE_URL_PROVIDERS.contains(&provider.as_str()) && api_key.is_empty() {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
             format!("설정창에서 '{}' API 키를 먼저 입력해 주세요.", provider),
         ));
     }
 
-    let prefix = format!("{provider}/");
-    let model_id = full_model
-        .strip_prefix(&prefix)
-        .unwrap_or(&full_model)
-        .to_string();
-
-    let api_base = if (provider == "ollama" || provider == "custom")
-        && !settings.api_base.trim().is_empty()
-    {
-        let raw = settings.api_base.trim().to_string();
-        let allow_local = provider == "ollama";
-        tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_local))
-            .await
-            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "검증 오류"))?
-            .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?
-    } else {
-        String::new()
+    let base = match provider.as_str() {
+        "ollama" => {
+            let raw = settings.base_for("ollama");
+            let raw = if raw.is_empty() { DEFAULT_OLLAMA_BASE.to_string() } else { raw };
+            Some(validate_base_async(raw, true).await?)
+        }
+        "custom" => {
+            let raw = settings.base_for("custom");
+            if raw.is_empty() {
+                return Err(err_resp(StatusCode::BAD_REQUEST, CUSTOM_BASE_REQUIRED));
+            }
+            Some(validate_base_async(raw, true).await?)
+        }
+        _ => None,
     };
 
     Ok(LlmTarget {
         provider,
         model_id,
         api_key,
-        api_base,
+        base,
     })
 }
 
-fn map_http_error(status: u16) -> String {
-    match status {
-        401 => "API 키가 유효하지 않거나 인증에 실패했습니다. 설정에서 API 키를 확인해 주세요.".into(),
-        403 => "해당 모델 또는 API에 접근할 권한이 없습니다. 계정 권한과 요금제를 확인해 주세요.".into(),
-        404 => "요청한 모델을 찾을 수 없습니다. 설정에서 모델 이름이 올바른지 확인해 주세요.".into(),
-        429 => "요청 한도(Rate Limit)를 초과했습니다. 잠시 후 다시 시도하거나 할당량을 확인해 주세요.".into(),
-        500..=599 => format!("AI 서버 일시적 오류가 발생했습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."),
-        _ => format!("AI 요청이 거부되었습니다 (HTTP {status}). 모델 이름과 설정을 확인해 주세요."),
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Collects raw bytes and yields only complete lines, so a UTF-8 character split
+/// across two network chunks is never broken.
+#[derive(Default)]
+pub(crate) struct LineBuffer {
+    buf: Vec<u8>,
+}
+
+impl LineBuffer {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, &'static str> {
+        let mut out = Vec::new();
+        let mut search_from = self.buf.len();
+        self.buf.extend_from_slice(chunk);
+        let mut consumed = 0;
+        while let Some(rel) = self.buf[search_from..].iter().position(|&b| b == b'\n') {
+            let end = search_from + rel;
+            out.push(decode_line(&self.buf[consumed..end]));
+            consumed = end + 1;
+            search_from = consumed;
+        }
+        self.buf.drain(..consumed);
+        if self.buf.len() > MAX_LINE_BYTES {
+            self.buf.clear();
+            return Err("AI 서버 응답 형식이 올바르지 않습니다.");
+        }
+        Ok(out)
+    }
+
+    /// Remaining text without a trailing newline (end of stream).
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.buf);
+        let line = decode_line(&rest);
+        if line.trim().is_empty() {
+            None
+        } else {
+            Some(line)
+        }
     }
 }
+
+fn decode_line(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    s.strip_suffix('\r').unwrap_or(&s).to_string()
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum StreamEvent {
+    Delta(String),
+    /// Shown to the user as text, but does not count as an answer.
+    Notice(&'static str),
+    Error(String),
+}
+
+fn sse_data(line: &str) -> Option<Value> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str(data).ok()
+}
+
+fn mid_stream_error(msg: &str) -> StreamEvent {
+    StreamEvent::Error(format!(
+        "AI 서버가 답변 중 오류를 보냈습니다: {}",
+        short_text(msg, 300)
+    ))
+}
+
+pub(crate) fn parse_gemini_line(line: &str, out: &mut Vec<StreamEvent>) {
+    let Some(v) = sse_data(line) else { return };
+    if let Some(msg) = stream_error_message(&v) {
+        out.push(mid_stream_error(&msg));
+        return;
+    }
+    if let Some(reason) = v.pointer("/promptFeedback/blockReason").and_then(|r| r.as_str()) {
+        out.push(StreamEvent::Error(format!(
+            "질문이 AI 안전 정책에 의해 차단되었습니다 (사유: {reason}). 질문을 바꿔 다시 시도해 주세요."
+        )));
+        return;
+    }
+    if let Some(parts) = v.pointer("/candidates/0/content/parts").and_then(|p| p.as_array()) {
+        for part in parts {
+            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                continue;
+            }
+            if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                if !t.is_empty() {
+                    out.push(StreamEvent::Delta(t.to_string()));
+                }
+            }
+        }
+    }
+    match v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
+        Some("MAX_TOKENS") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
+        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY") => {
+            out.push(StreamEvent::Notice(SAFETY_NOTICE))
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_anthropic_line(line: &str, out: &mut Vec<StreamEvent>) {
+    let Some(v) = sse_data(line) else { return };
+    if let Some(msg) = stream_error_message(&v) {
+        out.push(mid_stream_error(&msg));
+        return;
+    }
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("content_block_delta") => {
+            if let Some(t) = v.pointer("/delta/text").and_then(|x| x.as_str()) {
+                if !t.is_empty() {
+                    out.push(StreamEvent::Delta(t.to_string()));
+                }
+            }
+        }
+        Some("message_delta") => match v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
+            Some("max_tokens") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
+            Some("refusal") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_openai_line(line: &str, out: &mut Vec<StreamEvent>) {
+    let Some(v) = sse_data(line) else { return };
+    if let Some(msg) = stream_error_message(&v) {
+        out.push(mid_stream_error(&msg));
+        return;
+    }
+    if let Some(t) = v.pointer("/choices/0/delta/content").and_then(|x| x.as_str()) {
+        if !t.is_empty() {
+            out.push(StreamEvent::Delta(t.to_string()));
+        }
+    }
+    match v.pointer("/choices/0/finish_reason").and_then(|x| x.as_str()) {
+        Some("length") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
+        Some("content_filter") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_ollama_line(line: &str, out: &mut Vec<StreamEvent>) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+    if let Some(msg) = stream_error_message(&v) {
+        out.push(mid_stream_error(&msg));
+        return;
+    }
+    if let Some(t) = v.pointer("/message/content").and_then(|x| x.as_str()) {
+        if !t.is_empty() {
+            out.push(StreamEvent::Delta(t.to_string()));
+        }
+    }
+    if v.get("done").and_then(|d| d.as_bool()) == Some(true)
+        && v.get("done_reason").and_then(|d| d.as_str()) == Some("length")
+    {
+        out.push(StreamEvent::Notice(TRUNCATED_NOTICE));
+    }
+}
+
+type SseSender = mpsc::Sender<Result<Event, Infallible>>;
 
 fn spawn_sse_stream(
     state: Arc<AppState>,
@@ -506,9 +956,12 @@ fn spawn_sse_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
 
     tokio::spawn(async move {
-        let _permit = match state.sse_semaphore.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
+        let _permit = tokio::select! {
+            _ = tx.closed() => return,
+            p = state.sse_semaphore.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            },
         };
 
         let res = run_provider_stream(&state.http_client, &target, &system_prompt, &messages, &tx).await;
@@ -524,25 +977,126 @@ fn spawn_sse_stream(
         .into_response()
 }
 
+/// Sends the request, waiting at most `wait` for the first response.
+/// `Ok(None)` means the user closed the answer (client disconnected).
+async fn send_request(
+    builder: reqwest::RequestBuilder,
+    wait: Duration,
+    label: &str,
+    tx: &SseSender,
+) -> Result<Option<reqwest::Response>, String> {
+    let sent = tokio::select! {
+        _ = tx.closed() => return Ok(None),
+        r = tokio::time::timeout(wait, builder.send()) => r,
+    };
+    let resp = match sent {
+        Err(_) => return Err(format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")),
+        Ok(Err(e)) if e.is_connect() => return Err(format!("{label} 서버에 연결할 수 없습니다.")),
+        Ok(Err(_)) => return Err(format!("{label} 서버와 통신하지 못했습니다.")),
+        Ok(Ok(r)) => r,
+    };
+    if !resp.status().is_success() {
+        return Err(http_error_message(resp).await);
+    }
+    Ok(Some(resp))
+}
+
+/// Emits parsed events. Returns `Ok(false)` when the client went away.
+async fn emit_events(
+    events: &mut Vec<StreamEvent>,
+    tx: &SseSender,
+    got_answer: &mut bool,
+    sent_notice: &mut bool,
+) -> Result<bool, String> {
+    for ev in events.drain(..) {
+        let text = match ev {
+            StreamEvent::Error(msg) => return Err(msg),
+            StreamEvent::Delta(t) => {
+                *got_answer = true;
+                t
+            }
+            StreamEvent::Notice(n) => {
+                if *sent_notice {
+                    continue;
+                }
+                *sent_notice = true;
+                n.to_string()
+            }
+        };
+        let payload = json!({ "type": "delta", "content": text }).to_string();
+        if tx.send(Ok(Event::default().data(payload))).await.is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn pump_stream(
+    resp: reqwest::Response,
+    idle: Duration,
+    tx: &SseSender,
+    parse: fn(&str, &mut Vec<StreamEvent>),
+) -> Result<(), String> {
+    let mut stream = resp.bytes_stream();
+    let mut lines = LineBuffer::default();
+    let mut events = Vec::new();
+    let mut got_answer = false;
+    let mut sent_notice = false;
+    loop {
+        let next = tokio::select! {
+            _ = tx.closed() => return Ok(()),
+            r = tokio::time::timeout(idle, stream.next()) => r,
+        };
+        let chunk = match next {
+            Err(_) => {
+                return Err("AI 서버의 응답이 너무 오래 멈춰 있어 연결을 끊었습니다. 잠시 후 다시 시도해 주세요.".into())
+            }
+            Ok(None) => break,
+            Ok(Some(Err(_))) => return Err("스트림 수신 중 연결이 끊겼습니다.".into()),
+            Ok(Some(Ok(b))) => b,
+        };
+        for line in lines.push(&chunk)? {
+            parse(&line, &mut events);
+        }
+        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice).await? {
+            return Ok(());
+        }
+    }
+    if let Some(rest) = lines.finish() {
+        parse(&rest, &mut events);
+        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice).await? {
+            return Ok(());
+        }
+    }
+    if !got_answer && !sent_notice {
+        return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
+    }
+    Ok(())
+}
+
 async fn run_provider_stream(
-    client: &reqwest::Client,
+    shared_client: &reqwest::Client,
     target: &LlmTarget,
     system_prompt: &str,
     messages: &[(String, String)],
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    tx: &SseSender,
 ) -> Result<(), String> {
-    let emit_delta = |text: String| {
-        let tx = tx.clone();
-        async move {
-            if text.is_empty() {
-                return true;
-            }
-            let payload = json!({ "type": "delta", "content": text }).to_string();
-            tx.send(Ok(Event::default().data(payload))).await.is_ok()
+    let pinned;
+    let client = match &target.base {
+        Some(base) => {
+            pinned = pinned_client(base)?;
+            &pinned
         }
+        None => shared_client,
     };
 
-    match target.provider.as_str() {
+    let (builder, label, wait, idle, parse): (
+        reqwest::RequestBuilder,
+        &str,
+        Duration,
+        Duration,
+        fn(&str, &mut Vec<StreamEvent>),
+    ) = match target.provider.as_str() {
         "gemini" => {
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
@@ -559,48 +1113,11 @@ async fn run_provider_stream(
                 "system_instruction": { "parts": [{ "text": system_prompt }] },
                 "contents": contents
             });
-            let resp = client
-                .post(&url)
+            let b = client
+                .post(url)
                 .header("x-goog-api-key", &target.api_key)
-                .json(&body)
-                .timeout(std::time::Duration::from_secs(60))
-                .send()
-                .await
-                .map_err(|_| "Gemini 서버에 연결할 수 없습니다.".to_string())?;
-            if !resp.status().is_success() {
-                return Err(map_http_error(resp.status().as_u16()));
-            }
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|_| "스트림 수신 중 연결이 끊겼습니다.".to_string())?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if let Some(json_str) = line.strip_prefix("data:") {
-                        let json_str = json_str.trim();
-                        if json_str.is_empty() || json_str == "[DONE]" {
-                            continue;
-                        }
-                        if let Ok(v) = serde_json::from_str::<Value>(json_str) {
-                            if let Some(parts) = v
-                                .pointer("/candidates/0/content/parts")
-                                .and_then(|p| p.as_array())
-                            {
-                                for part in parts {
-                                    if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
-                                        if !emit_delta(t.to_string()).await {
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
+                .json(&body);
+            (b, "Gemini", FIRST_RESPONSE_TIMEOUT, IDLE_TIMEOUT, parse_gemini_line)
         }
         "anthropic" => {
             let msgs: Vec<Value> = messages
@@ -614,48 +1131,19 @@ async fn run_provider_stream(
                 "messages": msgs,
                 "stream": true
             });
-            let resp = client
+            let b = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", &target.api_key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .timeout(std::time::Duration::from_secs(60))
-                .send()
-                .await
-                .map_err(|_| "Anthropic 서버에 연결할 수 없습니다.".to_string())?;
-            if !resp.status().is_success() {
-                return Err(map_http_error(resp.status().as_u16()));
-            }
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|_| "스트림 수신 중 연결이 끊겼습니다.".to_string())?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if let Some(json_str) = line.strip_prefix("data:") {
-                        if let Ok(v) = serde_json::from_str::<Value>(json_str.trim()) {
-                            if v.get("type").and_then(|t| t.as_str()) == Some("content_block_delta")
-                            {
-                                if let Some(t) = v.pointer("/delta/text").and_then(|x| x.as_str()) {
-                                    if !emit_delta(t.to_string()).await {
-                                        return Ok(());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
+                .json(&body);
+            (b, "Anthropic", FIRST_RESPONSE_TIMEOUT, IDLE_TIMEOUT, parse_anthropic_line)
         }
         "ollama" => {
-            let base = if target.api_base.is_empty() {
-                "http://localhost:11434"
-            } else {
-                &target.api_base
-            };
+            let base = target
+                .base
+                .as_ref()
+                .map(|b| b.url.as_str())
+                .unwrap_or(DEFAULT_OLLAMA_BASE);
             let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
             for (r, c) in messages {
                 msgs.push(json!({ "role": r, "content": c }));
@@ -665,45 +1153,17 @@ async fn run_provider_stream(
                 "messages": msgs,
                 "stream": true
             });
-            let resp = client
-                .post(format!("{base}/api/chat"))
-                .json(&body)
-                .timeout(std::time::Duration::from_secs(120))
-                .send()
-                .await
-                .map_err(|_| "Ollama 로컬 서버에 연결할 수 없습니다.".to_string())?;
-            if !resp.status().is_success() {
-                return Err(map_http_error(resp.status().as_u16()));
-            }
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|_| "Ollama 스트림 연결이 끊겼습니다.".to_string())?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                        if let Some(t) = v.pointer("/message/content").and_then(|x| x.as_str()) {
-                            if !emit_delta(t.to_string()).await {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
+            let b = client.post(format!("{base}/api/chat")).json(&body);
+            (b, "Ollama", OLLAMA_TIMEOUT, OLLAMA_TIMEOUT, parse_ollama_line)
         }
         // OpenAI, OpenRouter, Custom (OpenAI-compatible)
-        _ => {
-            let url = match target.provider.as_str() {
+        provider => {
+            let url = match provider {
                 "openrouter" => "https://openrouter.ai/api/v1/chat/completions".to_string(),
-                "custom" if !target.api_base.is_empty() => {
-                    format!("{}/chat/completions", target.api_base)
-                }
+                "custom" => match &target.base {
+                    Some(base) => format!("{}/chat/completions", base.url),
+                    None => return Err(CUSTOM_BASE_REQUIRED.into()),
+                },
                 _ => "https://api.openai.com/v1/chat/completions".to_string(),
             };
             let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
@@ -715,68 +1175,70 @@ async fn run_provider_stream(
                 "messages": msgs,
                 "stream": true
             });
-            let mut builder = client
-                .post(&url)
-                .json(&body)
-                .timeout(std::time::Duration::from_secs(60));
+            let mut b = client.post(url).json(&body);
             if !target.api_key.is_empty() {
-                builder = builder.bearer_auth(&target.api_key);
+                b = b.bearer_auth(&target.api_key);
             }
-            let resp = builder
-                .send()
-                .await
-                .map_err(|_| "AI 서버에 연결할 수 없습니다.".to_string())?;
-            if !resp.status().is_success() {
-                return Err(map_http_error(resp.status().as_u16()));
+            let label = match provider {
+                "openrouter" => "OpenRouter",
+                "custom" => "Custom",
+                _ => "OpenAI",
+            };
+            (b, label, FIRST_RESPONSE_TIMEOUT, IDLE_TIMEOUT, parse_openai_line)
+        }
+    };
+
+    let Some(resp) = send_request(builder, wait, label, tx).await? else {
+        return Ok(());
+    };
+    pump_stream(resp, idle, tx, parse).await
+}
+
+/// Validates chat history: drops empty assistant turns (e.g. a failed answer),
+/// merges same-role neighbours and keeps the last `MAX_HISTORY` messages starting with a user turn.
+pub(crate) fn normalize_messages(msgs: &[ChatMessage]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        if m.role != "user" && m.role != "assistant" {
+            return Err("허용되지 않은 메시지 역할입니다.".into());
+        }
+        if m.content.trim().is_empty() {
+            if m.role == "assistant" {
+                continue;
             }
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|_| "스트림 수신 중 연결이 끊겼습니다.".to_string())?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if let Some(json_str) = line.strip_prefix("data:") {
-                        let json_str = json_str.trim();
-                        if json_str.is_empty() || json_str == "[DONE]" {
-                            continue;
-                        }
-                        if let Ok(v) = serde_json::from_str::<Value>(json_str) {
-                            if let Some(t) = v
-                                .pointer("/choices/0/delta/content")
-                                .and_then(|x| x.as_str())
-                            {
-                                if !emit_delta(t.to_string()).await {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                }
+            return Err("메시지를 입력해 주세요.".into());
+        }
+        if m.content.len() > MAX_MESSAGE_BYTES {
+            return Err("메시지 길이가 허용 범위를 초과했습니다.".into());
+        }
+        match out.last_mut() {
+            Some((role, content)) if *role == m.role => {
+                content.push_str("\n\n");
+                content.push_str(&m.content);
             }
-            Ok(())
+            _ => out.push((m.role.clone(), m.content.clone())),
         }
     }
+    if out.len() > MAX_HISTORY {
+        out.drain(..out.len() - MAX_HISTORY);
+    }
+    while out.first().map(|(r, _)| r != "user").unwrap_or(false) {
+        out.remove(0);
+    }
+    if out.is_empty() {
+        return Err("메시지를 입력해 주세요.".into());
+    }
+    Ok(out)
 }
 
 pub async fn chat_stream(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatStreamRequest>,
 ) -> Response {
-    if req.messages.is_empty() || req.messages.len() > 100 {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "유효한 메시지를 입력해 주세요.");
-    }
-    let mut clean_msgs = Vec::with_capacity(req.messages.len());
-    for m in &req.messages {
-        if m.role != "user" && m.role != "assistant" {
-            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "허용되지 않은 메시지 역할입니다.");
-        }
-        if m.content.is_empty() || m.content.len() > 50_000 {
-            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "메시지 길이가 허용 범위를 초과했습니다.");
-        }
-        clean_msgs.push((m.role.clone(), m.content.clone()));
-    }
+    let clean_msgs = match normalize_messages(&req.messages) {
+        Ok(m) => m,
+        Err(msg) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, msg),
+    };
 
     let target = match resolve_target(&state, req.model.as_deref()).await {
         Ok(t) => t,
@@ -805,6 +1267,9 @@ pub async fn followup_stream(
     if req.selected_text.trim().is_empty() || req.question.trim().is_empty() {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "질문과 선택 구절이 필요합니다.");
     }
+    if req.selected_text.len() > MAX_MESSAGE_BYTES || req.question.len() > MAX_MESSAGE_BYTES {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "메시지 길이가 허용 범위를 초과했습니다.");
+    }
     let target = match resolve_target(&state, req.model.as_deref()).await {
         Ok(t) => t,
         Err(r) => return r,
@@ -829,4 +1294,246 @@ pub async fn followup_stream(
     );
 
     spawn_sse_stream(state, target, system_prompt, vec![("user".into(), user_prompt)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_buffer_keeps_utf8_split_across_chunks() {
+        let text = "data: {\"t\":\"안녕하세요\"}\n";
+        let bytes = text.as_bytes();
+        // Split inside the 3-byte encoding of '안'
+        let split = text.find('안').unwrap() + 1;
+        let mut lb = LineBuffer::default();
+        assert!(lb.push(&bytes[..split]).unwrap().is_empty());
+        let lines = lb.push(&bytes[split..]).unwrap();
+        assert_eq!(lines, vec!["data: {\"t\":\"안녕하세요\"}".to_string()]);
+        assert!(!lines[0].contains('\u{FFFD}'));
+        assert_eq!(lb.finish(), None);
+    }
+
+    #[test]
+    fn line_buffer_byte_by_byte_and_crlf_and_leftover() {
+        let text = "첫 줄\r\n둘째 줄\n마지막";
+        let mut lb = LineBuffer::default();
+        let mut lines = Vec::new();
+        for b in text.as_bytes() {
+            lines.extend(lb.push(std::slice::from_ref(b)).unwrap());
+        }
+        assert_eq!(lines, vec!["첫 줄".to_string(), "둘째 줄".to_string()]);
+        assert_eq!(lb.finish(), Some("마지막".to_string()));
+        assert_eq!(lb.finish(), None);
+    }
+
+    #[test]
+    fn line_buffer_multiple_lines_in_one_chunk() {
+        let mut lb = LineBuffer::default();
+        let lines = lb.push(b"a\nb\n\nc").unwrap();
+        assert_eq!(lines, vec!["a", "b", ""]);
+        assert_eq!(lb.finish(), Some("c".into()));
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn ip_classification() {
+        use IpClass::*;
+        for (addr, want) in [
+            ("8.8.8.8", Public),
+            ("1.1.1.1", Public),
+            ("127.0.0.1", Private),
+            ("10.1.2.3", Private),
+            ("172.16.0.1", Private),
+            ("192.168.1.10", Private),
+            ("100.64.0.1", Private),
+            ("100.127.255.255", Private),
+            ("100.128.0.1", Public),
+            ("169.254.169.254", Forbidden),
+            ("0.0.0.0", Forbidden),
+            ("0.1.2.3", Forbidden),
+            ("198.18.0.1", Forbidden),
+            ("198.19.255.255", Forbidden),
+            ("198.20.0.1", Public),
+            ("240.0.0.1", Forbidden),
+            ("255.255.255.255", Forbidden),
+            ("224.0.0.1", Forbidden),
+            ("192.0.2.1", Forbidden),
+            ("::1", Private),
+            ("::", Forbidden),
+            ("fe80::1", Forbidden),
+            ("fd00::1", Private),
+            ("ff02::1", Forbidden),
+            ("::ffff:169.254.169.254", Forbidden),
+            ("::ffff:127.0.0.1", Private),
+            ("::ffff:8.8.8.8", Public),
+            ("64:ff9b::a9fe:a9fe", Forbidden),
+            ("2002:a9fe:a9fe::1", Forbidden),
+            ("2001:db8::1", Forbidden),
+            ("2606:4700:4700::1111", Public),
+        ] {
+            assert_eq!(classify_ip(ip(addr)), want, "{addr}");
+        }
+    }
+
+    #[test]
+    fn base_policy() {
+        // public https ok for everyone
+        assert!(check_base_policy(true, &[ip("8.8.8.8")], false).is_ok());
+        // public over http never
+        assert!(check_base_policy(false, &[ip("8.8.8.8")], true).is_err());
+        // LAN only when allowed, http ok there
+        assert!(check_base_policy(false, &[ip("192.168.0.5")], true).is_ok());
+        assert!(check_base_policy(true, &[ip("192.168.0.5")], false).is_err());
+        // mixed answers: one forbidden address poisons the host
+        assert!(check_base_policy(true, &[ip("8.8.8.8"), ip("169.254.169.254")], true).is_err());
+        // metadata never
+        assert!(check_base_policy(false, &[ip("169.254.169.254")], true).is_err());
+        assert!(check_base_policy(false, &[ip("fe80::1")], true).is_err());
+        assert!(check_base_policy(true, &[], true).is_err());
+    }
+
+    #[test]
+    fn validate_ip_literal_bases() {
+        assert!(validate_api_base("http://127.0.0.1:11434/", true).is_ok());
+        assert_eq!(
+            validate_api_base("http://[::1]:11434", true).unwrap().url,
+            "http://[::1]:11434"
+        );
+        assert!(validate_api_base("http://169.254.169.254", true).is_err());
+        assert!(validate_api_base("http://[::ffff:a9fe:a9fe]", true).is_err());
+        assert!(validate_api_base("ftp://127.0.0.1", true).is_err());
+        assert!(validate_api_base("http://user:pw@127.0.0.1", true).is_err());
+        assert!(validate_api_base("http://127.0.0.1/?x=1", true).is_err());
+        assert!(validate_api_base("", true).is_err());
+    }
+
+    #[test]
+    fn model_routing() {
+        let r = |m: &str, p: &str| route_model(m, p);
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(r("gemini/gemini-2.5-flash", "gemini"), pair("gemini", "gemini-2.5-flash"));
+        // bare names never re-route
+        assert_eq!(r("gpt-4o", "custom"), pair("custom", "gpt-4o"));
+        assert_eq!(r("claude-3-haiku", "openrouter"), pair("openrouter", "claude-3-haiku"));
+        assert_eq!(r("o1-mini", "ollama"), pair("ollama", "o1-mini"));
+        assert_eq!(r("gpt-4o", "openai"), pair("openai", "gpt-4o"));
+        // explicit prefix selects provider
+        assert_eq!(r("anthropic/claude-x", "gemini"), pair("anthropic", "claude-x"));
+        assert_eq!(r("ollama/qwen2.5:7b", "openai"), pair("ollama", "qwen2.5:7b"));
+        // openrouter/custom ids contain slashes; only own prefix stripped
+        assert_eq!(
+            r("openrouter/openai/gpt-4o", "openrouter"),
+            pair("openrouter", "openai/gpt-4o")
+        );
+        assert_eq!(r("openai/gpt-4o", "openrouter"), pair("openrouter", "openai/gpt-4o"));
+        assert_eq!(r("openai/gpt-4o", "custom"), pair("custom", "openai/gpt-4o"));
+        // case-insensitive prefix, and odd unicode does not panic
+        assert_eq!(r("Gemini/Gemini-Pro", "openai"), pair("gemini", "Gemini-Pro"));
+        assert_eq!(r("\u{212A}x/y", "openai"), pair("openai", "\u{212A}x/y"));
+        assert_eq!(r("가/나", "gemini"), pair("gemini", "가/나"));
+    }
+
+    #[test]
+    fn gemini_model_validation() {
+        assert_eq!(normalize_gemini_model("gemini-2.5-flash").as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(normalize_gemini_model("models/gemini-pro").as_deref(), Some("gemini-pro"));
+        assert!(normalize_gemini_model("../../v1/files").is_none());
+        assert!(normalize_gemini_model("a?b").is_none());
+        assert!(normalize_gemini_model("a b").is_none());
+        assert!(normalize_gemini_model("").is_none());
+    }
+
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        ChatMessage { role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn messages_normalization() {
+        let out = normalize_messages(&[msg("user", "안녕"), msg("assistant", "  "), msg("user", "다시")])
+            .unwrap();
+        assert_eq!(out, vec![("user".to_string(), "안녕\n\n다시".to_string())]);
+
+        assert_eq!(
+            normalize_messages(&[msg("user", "  ")]).unwrap_err(),
+            "메시지를 입력해 주세요."
+        );
+        let long = "가".repeat(20_000);
+        assert_eq!(
+            normalize_messages(&[msg("user", &long)]).unwrap_err(),
+            "메시지 길이가 허용 범위를 초과했습니다."
+        );
+        assert!(normalize_messages(&[msg("system", "x")]).is_err());
+        assert!(normalize_messages(&[]).is_err());
+
+        // leading assistant dropped
+        let out = normalize_messages(&[msg("assistant", "hi"), msg("user", "q")]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "user");
+
+        // long history trimmed
+        let many: Vec<ChatMessage> = (0..150)
+            .map(|i| msg(if i % 2 == 0 { "user" } else { "assistant" }, "x"))
+            .collect();
+        let out = normalize_messages(&many).unwrap();
+        assert!(out.len() <= MAX_HISTORY);
+        assert_eq!(out[0].0, "user");
+    }
+
+    #[test]
+    fn parse_provider_events() {
+        let mut ev = Vec::new();
+        parse_openai_line(r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#, &mut ev);
+        parse_openai_line(r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#, &mut ev);
+        parse_openai_line("data: [DONE]", &mut ev);
+        parse_openai_line(r#"data: {"error":{"message":"quota"}}"#, &mut ev);
+        assert_eq!(ev[0], StreamEvent::Delta("hi".into()));
+        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("quota")));
+        assert_eq!(ev.len(), 3);
+
+        let mut ev = Vec::new();
+        parse_anthropic_line(r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}"#, &mut ev);
+        parse_anthropic_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#, &mut ev);
+        parse_anthropic_line(r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#, &mut ev);
+        parse_anthropic_line("event: ping", &mut ev);
+        assert_eq!(ev[0], StreamEvent::Delta("a".into()));
+        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("Overloaded")));
+
+        let mut ev = Vec::new();
+        parse_gemini_line(r#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"MAX_TOKENS"}]}"#, &mut ev);
+        parse_gemini_line(r#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#, &mut ev);
+        parse_gemini_line(r#"data: {"candidates":[{"finishReason":"SAFETY"}]}"#, &mut ev);
+        assert_eq!(ev[0], StreamEvent::Delta("x".into()));
+        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("SAFETY")));
+        assert_eq!(ev[3], StreamEvent::Notice(SAFETY_NOTICE));
+
+        let mut ev = Vec::new();
+        parse_ollama_line(r#"{"message":{"role":"assistant","content":"o"},"done":false}"#, &mut ev);
+        parse_ollama_line(r#"{"done":true,"done_reason":"length","message":{"content":""}}"#, &mut ev);
+        parse_ollama_line(r#"{"error":"model not found"}"#, &mut ev);
+        assert_eq!(ev[0], StreamEvent::Delta("o".into()));
+        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("model not found")));
+    }
+
+    #[test]
+    fn error_body_extraction() {
+        assert_eq!(
+            extract_error_detail(br#"{"error":{"message":"Invalid model"}}"#).as_deref(),
+            Some("Invalid model")
+        );
+        assert_eq!(
+            extract_error_detail(br#"[{"error":{"code":400,"message":"bad"}}]"#).as_deref(),
+            Some("bad")
+        );
+        assert_eq!(extract_error_detail(br#"{"error":"nope"}"#).as_deref(), Some("nope"));
+        assert_eq!(extract_error_detail(b"<html>502</html>"), None);
+        assert_eq!(extract_error_detail(b""), None);
+    }
 }

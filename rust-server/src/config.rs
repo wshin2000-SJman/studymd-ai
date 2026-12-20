@@ -56,16 +56,33 @@ const FORBIDDEN_WIN_ROOT_DIRS: &[&str] = &[
 const FORBIDDEN_UNIX_ROOT_DIRS: &[&str] = &[
     "system",
     "library",
+    "applications",
     "etc",
     "usr",
     "bin",
     "sbin",
+    "lib",
+    "lib64",
+    "boot",
+    "opt",
+    "root",
+    "run",
+    "snap",
+    "cores",
     "var",
     "private",
     "dev",
     "proc",
     "sys",
 ];
+
+/// Folders that only group user profiles or mounted drives (e.g. `/Users`, `C:\Users`).
+const PROFILE_ROOT_DIRS: &[&str] = &["users", "home", "volumes", "media", "mnt"];
+
+/// Providers whose server address (Base URL) can be changed by the user.
+pub const BASE_URL_PROVIDERS: &[&str] = &["ollama", "custom"];
+
+pub const KNOWN_PROVIDERS: &[&str] = &["gemini", "openai", "anthropic", "openrouter", "ollama", "custom"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -75,7 +92,11 @@ pub struct AppSettings {
     pub model: String,
     #[serde(default = "default_api_keys")]
     pub api_keys: HashMap<String, String>,
+    /// Per-provider server address (only `ollama` and `custom` are used).
     #[serde(default)]
+    pub provider_bases: HashMap<String, String>,
+    /// Legacy single base URL (read for migration only, never written again).
+    #[serde(default, skip_serializing)]
     pub api_base: String,
     #[serde(default)]
     pub notes_dir: String,
@@ -106,10 +127,33 @@ impl AppSettings {
             provider: default_provider(),
             model: default_model(),
             api_keys: default_api_keys(),
+            provider_bases: HashMap::new(),
             api_base: String::new(),
             notes_dir: notes_dir.to_string_lossy().to_string(),
             system_prompt: default_system_prompt(),
         }
+    }
+
+    /// Moves an old single `api_base` into `provider_bases[provider]` and drops empty entries.
+    fn migrate_legacy_base(&mut self) {
+        let legacy = std::mem::take(&mut self.api_base);
+        let legacy = legacy.trim().trim_end_matches('/');
+        if !legacy.is_empty()
+            && BASE_URL_PROVIDERS.contains(&self.provider.as_str())
+            && !self.provider_bases.contains_key(&self.provider)
+        {
+            self.provider_bases
+                .insert(self.provider.clone(), legacy.to_string());
+        }
+        self.provider_bases
+            .retain(|k, v| BASE_URL_PROVIDERS.contains(&k.as_str()) && !v.trim().is_empty());
+    }
+
+    pub fn base_for(&self, provider: &str) -> String {
+        self.provider_bases
+            .get(provider)
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .unwrap_or_default()
     }
 }
 
@@ -118,7 +162,9 @@ pub struct SettingsUpdate {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api_keys: Option<HashMap<String, String>>,
+    /// Legacy: base URL of the (next) current provider. Ignored when `provider_bases` is sent.
     pub api_base: Option<String>,
+    pub provider_bases: Option<HashMap<String, String>>,
     pub notes_dir: Option<String>,
     pub system_prompt: Option<String>,
 }
@@ -129,8 +175,11 @@ pub struct PublicSettings {
     pub model: String,
     pub api_keys_masked: HashMap<String, String>,
     pub has_api_keys: HashMap<String, bool>,
+    /// Base URL of the current provider (kept for older clients).
     pub api_base: String,
+    pub provider_bases: HashMap<String, String>,
     pub notes_dir: String,
+    pub settings_file: String,
     pub system_prompt: String,
     pub presets: HashMap<String, Vec<String>>,
 }
@@ -193,63 +242,49 @@ pub fn model_presets() -> HashMap<String, Vec<String>> {
     m
 }
 
+const MASK_PREFIX: &str = "••••";
+
+/// Shows only the last 4 characters. Short keys (8 chars or less) reveal nothing.
 pub fn mask_key(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
+    let chars: Vec<char> = key.trim().chars().collect();
     if chars.is_empty() {
         return String::new();
     }
     if chars.len() <= 8 {
-        return "*".repeat(chars.len());
+        return MASK_PREFIX.to_string();
     }
-    let head: String = chars[..4].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{}{}{}", head, "*".repeat(chars.len() - 8), tail)
+    format!("{MASK_PREFIX}{tail}")
 }
 
-pub fn resolve_provider_from_model(model: &str, fallback: &str) -> String {
-    let lower = model.to_lowercase();
-    if lower.starts_with("gemini/") || lower.starts_with("vertex_ai/") {
-        return "gemini".into();
+/// True when a submitted key is (or looks like) a masked placeholder rather than a real key.
+pub fn looks_masked(submitted: &str, saved: &str) -> bool {
+    let s = submitted.trim();
+    if s.is_empty() {
+        return false;
     }
-    if lower.starts_with("openai/")
-        || lower.starts_with("gpt-")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-    {
-        return "openai".into();
-    }
-    if lower.starts_with("anthropic/") || lower.starts_with("claude") {
-        return "anthropic".into();
-    }
-    if lower.starts_with("openrouter/") {
-        return "openrouter".into();
-    }
-    if lower.starts_with("ollama/") || lower.starts_with("ollama_chat/") {
-        return "ollama".into();
-    }
-    fallback.to_string()
+    s.contains('•') || s.contains("**") || (!saved.trim().is_empty() && s == mask_key(saved))
 }
 
 pub fn retry_win_io<T, F>(mut f: F) -> std::io::Result<T>
 where
     F: FnMut() -> std::io::Result<T>,
 {
-    let mut last_err = None;
-    for attempt in 0..3 {
+    let mut attempt = 0u64;
+    loop {
         match f() {
             Ok(v) => return Ok(v),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                last_err = Some(e);
-                if attempt < 2 {
-                    thread::sleep(Duration::from_millis(60 * (attempt as u64 + 1)));
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(60 * attempt));
             }
             Err(e) => return Err(e),
         }
     }
-    Err(last_err.unwrap())
 }
 
+/// Writes `data` to a temp file next to `path`, then renames it over `path`.
+/// With `restrict_acl`, the temp file is created owner-only *before* any data is written.
 pub fn atomic_write_bytes(path: &Path, data: &[u8], restrict_acl: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -260,44 +295,279 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], restrict_acl: bool) -> std::
         rand::random::<u32>()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if restrict_acl {
+                opts.mode(0o600);
+            }
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            // Keep the permissions of the file being replaced (e.g. a note the user shared).
+            if !restrict_acl {
+                if let Ok(existing) = fs::metadata(path) {
+                    let _ = f.set_permissions(existing.permissions());
+                }
+            }
+        }
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
+
+    #[cfg(windows)]
+    {
+        if restrict_acl {
+            apply_owner_only_acl(&tmp_path);
+        }
+    }
+
     if let Err(e) = retry_win_io(|| fs::rename(&tmp_path, path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if restrict_acl {
-        apply_owner_only_acl(path);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_owner_only_acl(path: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let user = user.trim();
+    if user.is_empty() {
+        eprintln!("[경고] 사용자 이름을 알 수 없어 설정 파일 권한을 제한하지 못했습니다.");
+        return;
+    }
+    let principal = match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.trim().is_empty() => format!("{}\\{}", domain.trim(), user),
+        _ => user.to_string(),
+    };
+    let grant = format!("{principal}:F");
+    let result = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", grant.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("[경고] 설정 파일 권한 제한(icacls)에 실패했습니다: {status}"),
+        Err(e) => eprintln!("[경고] 설정 파일 권한 제한(icacls)을 실행하지 못했습니다: {e}"),
+    }
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let raw = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME");
+    raw.filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// Removes the Windows `\\?\` prefix that `canonicalize` adds.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+/// Canonicalizes the nearest existing ancestor and re-appends the missing tail,
+/// so paths that do not exist yet still compare correctly (e.g. `/var` -> `/private/var`).
+fn canonicalize_lenient(p: &Path) -> PathBuf {
+    let mut existing = p.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&existing) {
+            let mut out = strip_verbatim(canon);
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.file_name().map(|s| s.to_os_string()), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Path components for comparison (case-insensitive on Windows/macOS file systems).
+fn comparable_parts(p: &Path) -> Vec<String> {
+    p.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().to_string();
+            if cfg!(any(windows, target_os = "macos")) {
+                s.to_lowercase()
+            } else {
+                s
+            }
+        })
+        .collect()
+}
+
+/// True if `ancestor` is `p` itself or one of its parent folders.
+fn is_same_or_ancestor(ancestor: &Path, p: &Path) -> bool {
+    let a = comparable_parts(ancestor);
+    let b = comparable_parts(p);
+    !a.is_empty() && b.len() >= a.len() && b[..a.len()] == a[..]
+}
+
+/// Pure policy check for a (normalized, absolute) notes folder path.
+pub(crate) fn check_notes_dir_policy(
+    path: &Path,
+    home: Option<&Path>,
+    data_dir: &Path,
+) -> Result<(), String> {
+    if path.parent().is_none() {
+        return Err("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.".into());
+    }
+    let normal_parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some(first) = normal_parts.first() else {
+        return Err("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.".into());
+    };
+    if FORBIDDEN_WIN_ROOT_DIRS.contains(&first.as_str()) {
+        return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
+    }
+    #[cfg(unix)]
+    {
+        if FORBIDDEN_UNIX_ROOT_DIRS.contains(&first.as_str()) {
+            return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
+        }
+    }
+    if normal_parts.len() == 1 && PROFILE_ROOT_DIRS.contains(&first.as_str()) {
+        return Err("사용자 폴더 전체(또는 드라이브 목록 폴더)는 노트 폴더로 지정할 수 없습니다.".into());
+    }
+    if let Some(home) = home {
+        if is_same_or_ancestor(path, home) {
+            return Err(
+                "홈 폴더 전체는 노트 폴더로 지정할 수 없습니다. 그 안에 폴더를 하나 만들어 지정해 주세요."
+                    .into(),
+            );
+        }
+    }
+    if is_same_or_ancestor(path, data_dir) || is_same_or_ancestor(data_dir, path) {
+        return Err("앱 설정 폴더(또는 그 상위·하위 폴더)는 노트 폴더로 지정할 수 없습니다.".into());
     }
     Ok(())
 }
 
-fn apply_owner_only_acl(path: &Path) {
-    #[cfg(windows)]
-    {
-        if let Ok(username) = std::env::var("USERNAME") {
-            if !username.trim().is_empty() {
-                let _ = Command::new("icacls")
-                    .args([
-                        path.to_string_lossy().as_ref(),
-                        "/inheritance:r",
-                        "/grant:r",
-                        &format!("{}:F", username.trim()),
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+fn dir_has_entries(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false)
+}
+
+/// Platform data/notes locations. `None` falls back to the folder next to the executable.
+#[cfg(target_os = "macos")]
+fn platform_dirs(exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !exe_dir.ends_with("Contents/MacOS") {
+        return None;
+    }
+    let home = home_dir()?;
+    Some((
+        home.join("Library")
+            .join("Application Support")
+            .join("MyTinyLibrary")
+            .join("data"),
+        home.join("Documents").join("MyTinyLibrary"),
+    ))
+}
+
+#[cfg(windows)]
+fn platform_dirs(_exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)?;
+    let home = home_dir()?;
+    Some((
+        appdata.join("MyTinyLibrary").join("data"),
+        home.join("Documents").join("MyTinyLibrary"),
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_dirs(_exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let home = home_dir()?;
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    Some((
+        config_root.join("MyTinyLibrary"),
+        home.join("Documents").join("MyTinyLibrary"),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn platform_dirs(_exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    None
+}
+
+/// Copies settings from the old "next to the executable" layout into the new data folder,
+/// keeping the old notes folder in use if that is where the notes are.
+fn migrate_legacy_settings(exe_dir: &Path, new_settings: &Path) {
+    if new_settings.exists() {
+        return;
+    }
+    let old_settings = exe_dir.join("data").join("settings.json");
+    let old_notes = exe_dir.join("notes");
+    let old_notes_used = dir_has_entries(&old_notes);
+
+    let mut value = if old_settings.is_file() {
+        let parsed = fs::read_to_string(&old_settings)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{feff}')).ok());
+        match parsed {
+            Some(v @ serde_json::Value::Object(_)) => v,
+            _ => return,
+        }
+    } else if old_notes_used {
+        serde_json::json!({})
+    } else {
+        return;
+    };
+
+    let notes_dir_empty = value
+        .get("notes_dir")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    if notes_dir_empty && old_notes_used {
+        value["notes_dir"] = serde_json::Value::String(old_notes.to_string_lossy().to_string());
+    }
+    match serde_json::to_string_pretty(&value) {
+        Ok(text) => {
+            if let Err(e) = atomic_write_bytes(new_settings, text.as_bytes(), true) {
+                eprintln!("[경고] 이전 설정을 새 위치로 옮기지 못했습니다: {e}");
+            } else {
+                println!("이전 설정을 새 위치로 옮겼습니다: {}", new_settings.display());
             }
         }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        Err(e) => eprintln!("[경고] 이전 설정을 읽지 못했습니다: {e}"),
     }
 }
 
@@ -315,45 +585,34 @@ impl ConfigManager {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        #[cfg(target_os = "macos")]
-        let (data_dir, default_notes_dir) = {
-            let in_app_bundle = exe_dir.ends_with("Contents/MacOS");
-            if in_app_bundle {
-                if let Ok(home) = std::env::var("HOME") {
-                    let home_path = PathBuf::from(home);
-                    (
-                        home_path
-                            .join("Library")
-                            .join("Application Support")
-                            .join("MyTinyLibrary")
-                            .join("data"),
-                        home_path.join("Documents").join("MyTinyLibrary"),
-                    )
-                } else {
-                    (exe_dir.join("data"), exe_dir.join("notes"))
-                }
-            } else {
-                (exe_dir.join("data"), exe_dir.join("notes"))
-            }
+        let portable = exe_dir.join("portable.txt").is_file();
+        let (data_dir, default_notes_dir) = if portable {
+            (exe_dir.join("data"), exe_dir.join("notes"))
+        } else {
+            platform_dirs(&exe_dir).unwrap_or_else(|| (exe_dir.join("data"), exe_dir.join("notes")))
         };
 
-        #[cfg(not(target_os = "macos"))]
-        let (data_dir, default_notes_dir) = (exe_dir.join("data"), exe_dir.join("notes"));
-
         let settings_file = data_dir.join("settings.json");
-
         let _ = fs::create_dir_all(&data_dir);
-        let _ = fs::create_dir_all(&default_notes_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700));
+        }
 
-        // Create welcome note if notes folder is completely empty on first run
-        if let Ok(mut entries) = fs::read_dir(&default_notes_dir) {
-            if entries.next().is_none() {
-                let _ = atomic_write_bytes(
-                    &default_notes_dir.join("시작하기.md"),
-                    WELCOME_NOTE.as_bytes(),
-                    false,
-                );
-            }
+        if data_dir != exe_dir.join("data") {
+            migrate_legacy_settings(&exe_dir, &settings_file);
+        }
+        let first_run = !settings_file.exists();
+
+        let _ = fs::create_dir_all(&default_notes_dir);
+        // Create welcome note on first run if the notes folder is completely empty
+        if first_run && !dir_has_entries(&default_notes_dir) {
+            let _ = atomic_write_bytes(
+                &default_notes_dir.join("시작하기.md"),
+                WELCOME_NOTE.as_bytes(),
+                false,
+            );
         }
 
         Self {
@@ -372,53 +631,34 @@ impl ConfigManager {
         if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
             return Err("네트워크(UNC) 경로는 노트 폴더로 지정할 수 없습니다.".into());
         }
-        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-            if let Ok(home) = std::env::var("HOME") {
-                PathBuf::from(home).join(rest)
-            } else {
-                PathBuf::from(trimmed)
+        let home = home_dir();
+        let expanded = if trimmed == "~" {
+            home.clone().unwrap_or_else(|| PathBuf::from(trimmed))
+        } else if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            match &home {
+                Some(h) => h.join(rest),
+                None => PathBuf::from(trimmed),
             }
         } else {
             PathBuf::from(trimmed)
         };
-        let resolved = if expanded.exists() {
-            fs::canonicalize(&expanded).unwrap_or(expanded)
-        } else {
-            expanded
-        };
-        let clean_str = resolved.to_string_lossy();
-        let stripped_prefix = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
-        let clean_path = PathBuf::from(stripped_prefix);
-
-        if clean_path.parent().is_none() {
-            return Err("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.".into());
-        }
-
-        let normal_parts: Vec<String> = clean_path
+        if expanded
             .components()
-            .filter_map(|c| match c {
-                Component::Normal(os) => Some(os.to_string_lossy().to_lowercase()),
-                _ => None,
-            })
-            .collect();
-        if let Some(first) = normal_parts.first() {
-            if FORBIDDEN_WIN_ROOT_DIRS.contains(&first.as_str()) {
-                return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
-            }
-            #[cfg(unix)]
-            if FORBIDDEN_UNIX_ROOT_DIRS.contains(&first.as_str()) {
-                return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
-            }
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err("노트 폴더 경로에 '..'는 쓸 수 없습니다.".into());
+        }
+        if !expanded.is_absolute() {
+            return Err("노트 폴더는 전체 경로로 입력해 주세요.".into());
         }
 
-        if let Ok(data_canon) = fs::canonicalize(&self.data_dir) {
-            if let Ok(target_canon) = fs::canonicalize(&clean_path) {
-                if target_canon.starts_with(&data_canon) {
-                    return Err("앱 내부 설정 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
-                }
-            }
-        }
-
+        let clean_path = canonicalize_lenient(&expanded);
+        let home_canon = home.map(|h| canonicalize_lenient(&h));
+        let data_canon = canonicalize_lenient(&self.data_dir);
+        check_notes_dir_policy(&clean_path, home_canon.as_deref(), &data_canon)?;
         Ok(clean_path)
     }
 
@@ -452,6 +692,7 @@ impl ConfigManager {
                 return defaults;
             }
         };
+        settings.migrate_legacy_base();
 
         if settings.notes_dir.trim().is_empty()
             || self.validate_notes_dir(&settings.notes_dir).is_err()
@@ -472,6 +713,7 @@ impl ConfigManager {
 
         let mut to_save = settings.clone();
         to_save.notes_dir = valid_dir.to_string_lossy().to_string();
+        to_save.migrate_legacy_base();
         let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
         atomic_write_bytes(&self.settings_file, json.as_bytes(), true)
             .map_err(|e| format!("설정 저장 실패: {e}"))?;
@@ -485,7 +727,7 @@ impl ConfigManager {
         Ok(to_save)
     }
 
-    pub fn to_public(settings: &AppSettings) -> PublicSettings {
+    pub fn to_public(&self, settings: &AppSettings) -> PublicSettings {
         let mut masked = HashMap::new();
         let mut has = HashMap::new();
         for (k, v) in &settings.api_keys {
@@ -497,10 +739,87 @@ impl ConfigManager {
             model: settings.model.clone(),
             api_keys_masked: masked,
             has_api_keys: has,
-            api_base: settings.api_base.clone(),
+            api_base: settings.base_for(&settings.provider),
+            provider_bases: settings.provider_bases.clone(),
             notes_dir: settings.notes_dir.clone(),
+            settings_file: self.settings_file.to_string_lossy().to_string(),
             system_prompt: settings.system_prompt.clone(),
             presets: model_presets(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_key_shows_only_last_four() {
+        assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("short"), "••••");
+        assert_eq!(mask_key("12345678"), "••••");
+        assert_eq!(mask_key("sk-abcdefghijkl1234"), "••••1234");
+        assert!(!mask_key("sk-abcdefghijkl1234").contains("sk-"));
+        assert_eq!(mask_key("가나다라마바사아자차"), "••••사아자차");
+    }
+
+    #[test]
+    fn masked_input_detection() {
+        let saved = "sk-abcdefghijkl1234";
+        assert!(looks_masked("••••1234", saved));
+        assert!(looks_masked("sk-a***********1234", saved));
+        assert!(looks_masked("••••", ""));
+        assert!(!looks_masked("sk-newkey-999999", saved));
+        assert!(!looks_masked("", saved));
+    }
+
+    #[test]
+    fn legacy_api_base_migrates_to_current_provider() {
+        let mut s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        s.provider = "ollama".into();
+        s.api_base = "http://192.168.0.5:11434/".into();
+        s.migrate_legacy_base();
+        assert_eq!(s.base_for("ollama"), "http://192.168.0.5:11434");
+        assert_eq!(s.api_base, "");
+        // Serialized form no longer carries api_base
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(json.get("api_base").is_none());
+        assert!(json.get("provider_bases").is_some());
+
+        let mut g = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        g.provider = "gemini".into();
+        g.api_base = "https://example.com".into();
+        g.migrate_legacy_base();
+        assert!(g.provider_bases.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notes_dir_policy_unix() {
+        let home = Path::new("/home/alice");
+        let data = Path::new("/home/alice/.config/MyTinyLibrary");
+        let ok = |p: &str| check_notes_dir_policy(Path::new(p), Some(home), data);
+        assert!(ok("/home/alice/Documents/MyTinyLibrary").is_ok());
+        assert!(ok("/home/alice/notes").is_ok());
+        assert!(ok("/mnt/usb/notes").is_ok());
+        assert!(ok("/").is_err());
+        assert!(ok("/etc").is_err());
+        assert!(ok("/usr/local/notes").is_err());
+        assert!(ok("/home").is_err());
+        assert!(ok("/Users").is_err());
+        assert!(ok("/Volumes").is_err());
+        assert!(ok("/home/alice").is_err());
+        assert!(ok("/home/alice/.config").is_err());
+        assert!(ok("/home/alice/.config/MyTinyLibrary").is_err());
+        assert!(ok("/home/alice/.config/MyTinyLibrary/notes").is_err());
+        assert!(ok("/Windows/System32").is_err());
+    }
+
+    #[test]
+    fn ancestor_check_is_component_based() {
+        assert!(is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/b/c")));
+        assert!(is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(!is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/bc")));
+        assert!(!is_same_or_ancestor(Path::new("/a/b/c"), Path::new("/a/b")));
     }
 }
