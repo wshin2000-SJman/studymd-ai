@@ -94,9 +94,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     setSaving(true);
     setError(null);
+    const prevRemoteUrl = getApiBaseUrl();
     try {
       setApiBaseUrl(remoteBackendUrl);
-      applyTheme(theme, true);
 
       const keysToSend: Record<string, string> = {};
       for (const [k, v] of Object.entries(apiKeys)) {
@@ -105,17 +105,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
+      const effectiveApiBase =
+        provider === 'ollama' || provider === 'custom' ? apiBase : '';
+
       const updated = await updateSettings({
         provider,
         model,
         api_keys: Object.keys(keysToSend).length > 0 ? keysToSend : undefined,
-        api_base: apiBase,
+        api_base: effectiveApiBase,
         notes_dir: notesDir,
         system_prompt: systemPrompt,
       });
+      applyTheme(theme, true);
       onSaved(updated);
       onClose();
     } catch (err) {
+      // Revert remote URL if save failed
+      try {
+        setApiBaseUrl(prevRemoteUrl);
+      } catch {
+        // ignore
+      }
       setError((err as Error).message || '설정 저장에 실패했습니다.');
     } finally {
       setSaving(false);

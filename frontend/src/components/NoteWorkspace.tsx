@@ -35,6 +35,7 @@ import { RichMarkdown } from './RichMarkdown';
 import type { FollowUpSelection, TocItem } from '../types';
 
 interface NoteWorkspaceProps {
+  notePath: string | null;
   noteName: string;
   content: string;
   isDirty: boolean;
@@ -43,12 +44,14 @@ interface NoteWorkspaceProps {
   onChangeContent: (next: string) => void;
   onSave: () => void;
   onAskFollowUp: (selection: FollowUpSelection) => void;
+  onCreateFirstNote?: () => void;
   onNotify?: (message: string) => void;
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
 
 export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
+  notePath,
   noteName,
   content,
   isDirty,
@@ -57,9 +60,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onChangeContent,
   onSave,
   onAskFollowUp,
+  onCreateFirstNote,
   onNotify,
 }) => {
-  const [viewMode, setViewMode] = useState<ViewMode>('split');
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 'preview' : 'split'
+  );
   const [selectionPopup, setSelectionPopup] = useState<{
     selection: FollowUpSelection;
     x: number;
@@ -82,7 +88,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     selectedChars: 0,
   });
   const [docSearch, setDocSearch] = useState('');
-  const [docSearchIndex, setDocSearchIndex] = useState(0);
+  const [docSearchIndex, setDocSearchIndex] = useState(-1);
 
   const previewRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MarkdownEditorHandle | null>(null);
@@ -90,8 +96,19 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   const tablePickerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contentRef = useRef(content);
+  const viewModeRef = useRef<ViewMode>(viewMode);
   const syncingPreviewScrollRef = useRef(false);
   contentRef.current = content;
+  viewModeRef.current = viewMode;
+
+  // Reset transient note UI state whenever switching notes
+  useEffect(() => {
+    setSelectionPopup(null);
+    setActiveFootnote(null);
+    setShowTablePicker(false);
+    setDocSearch('');
+    setDocSearchIndex(-1);
+  }, [notePath]);
 
   const deferredContent = useDeferredValue(content);
   const footnotesMap = useMemo(() => extractFootnotes(deferredContent), [deferredContent]);
@@ -124,7 +141,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   // Sync top search input with CodeMirror 6 highlight query
   useEffect(() => {
     editorRef.current?.setSearchTerm(docSearch.trim());
-    setDocSearchIndex(0);
+    setDocSearchIndex(-1);
   }, [docSearch, viewMode]);
 
   const scrollPreviewToMatch = useCallback((term: string, matchIdx: number) => {
@@ -163,7 +180,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     (direction: 1 | -1) => {
       const total = docSearchMatches.length;
       if (total === 0) return;
-      const nextIdx = (docSearchIndex + direction + total) % total;
+      const nextIdx =
+        docSearchIndex === -1
+          ? direction === 1
+            ? 0
+            : total - 1
+          : (docSearchIndex + direction + total) % total;
       setDocSearchIndex(nextIdx);
 
       if (viewMode === 'edit' || viewMode === 'split') {
@@ -188,9 +210,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
         onSave();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
         e.preventDefault();
-        setViewMode((prev) =>
-          prev === 'preview' ? 'split' : prev === 'split' ? 'edit' : 'preview'
-        );
+        const isNarrow = window.innerWidth < 640;
+        setViewMode((prev) => {
+          if (isNarrow) return prev === 'preview' ? 'edit' : 'preview';
+          return prev === 'preview' ? 'split' : prev === 'split' ? 'edit' : 'preview';
+        });
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && viewMode === 'preview') {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -217,22 +241,26 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [showTablePicker]);
 
-  // Jump to TOC heading or search result line
+  // Jump to TOC heading or search result line (runs only when jumpTarget changes)
   useEffect(() => {
     if (!jumpTarget) return;
-    if (viewMode === 'preview' || viewMode === 'split') {
+    const mode = viewModeRef.current;
+    if (mode === 'preview' || mode === 'split') {
       const container = previewRef.current;
       if (container && jumpTarget.id) {
         const el = container.querySelector(`[data-heading-id="${CSS.escape(jumpTarget.id)}"]`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
+      } else if (jumpTarget.text) {
+        const snippet = jumpTarget.text.replace(/^\.\.\.|\.\.\.$/g, '').trim().slice(0, 32);
+        if (snippet) scrollPreviewToMatch(snippet, 0);
       }
     }
-    if (viewMode === 'edit' || viewMode === 'split') {
+    if (mode === 'edit' || mode === 'split') {
       editorRef.current?.scrollToLine(jumpTarget.line);
     }
-  }, [jumpTarget, viewMode]);
+  }, [jumpTarget, scrollPreviewToMatch]);
 
   // Split-view bidirectional scroll sync
   const handleEditorScrollFraction = useCallback(
@@ -443,7 +471,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <>
                 <span className="shrink-0 font-mono text-[10px] text-slate-400">
                   {docSearchMatches.length > 0
-                    ? `${Math.min(docSearchIndex + 1, docSearchMatches.length)}/${docSearchMatches.length}`
+                    ? `${docSearchIndex >= 0 ? Math.min(docSearchIndex + 1, docSearchMatches.length) : 1}/${docSearchMatches.length}`
                     : '0/0'}
                 </span>
                 <button
@@ -576,6 +604,25 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       />
 
       {/* Workspace panes */}
+      {!notePath ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+          <p className="text-sm font-medium text-slate-300">
+            열려 있는 노트가 없습니다.
+          </p>
+          <p className="text-xs text-slate-500">
+            왼쪽 서가에서 노트를 선택하거나 새 노트를 만들어 공부를 시작해 보세요.
+          </p>
+          {onCreateFirstNote && (
+            <button
+              type="button"
+              onClick={onCreateFirstNote}
+              className="mt-1 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
+            >
+              + 새 노트 만들기
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* CodeMirror 6 Markdown Editor */}
         {(viewMode === 'edit' || viewMode === 'split') && (
@@ -797,6 +844,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
 
             <div className="min-h-0 flex-1">
               <MarkdownEditor
+                key={notePath ?? '__empty__'}
                 ref={editorRef}
                 value={content}
                 onChange={onChangeContent}
@@ -840,6 +888,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           </div>
         )}
       </div>
+      )}
 
       {/* Bottom Status Bar */}
       <footer className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900/60 px-4 py-1 text-[11px] text-slate-500">

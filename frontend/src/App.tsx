@@ -278,8 +278,12 @@ export default function App() {
           clearAutoSaveTimer();
         }
         await deleteNote(notePath);
-        const nextList = await listNotes();
+        const [nextList, statsData] = await Promise.all([
+          listNotes(),
+          getLibraryStats().catch(() => null),
+        ]);
         setNotes(nextList);
+        if (statsData) setLibraryStats(statsData);
         if (activeNotePathRef.current === notePath) {
           if (nextList.length > 0) {
             await loadNoteByPath(nextList[0].path);
@@ -317,16 +321,25 @@ export default function App() {
         ? `'${folderPath}' 폴더와 안의 모든 노트를 함께 삭제할까요?`
         : `'${folderPath}' 폴더를 삭제할까요?`;
       if (!window.confirm(msg)) return;
-      try {
-        await deleteFolder(folderPath, hasChildren);
-        const [nextNotes, nextFolders] = await Promise.all([listNotes(), listFolders()]);
-        setNotes(nextNotes);
-        setFolders(nextFolders);
-        if (
-          activeNotePathRef.current &&
+      const affectsActive = Boolean(
+        activeNotePathRef.current &&
           (activeNotePathRef.current === folderPath ||
             activeNotePathRef.current.startsWith(`${folderPath}/`))
-        ) {
+      );
+      if (affectsActive) {
+        clearAutoSaveTimer();
+      }
+      try {
+        await deleteFolder(folderPath, hasChildren);
+        const [nextNotes, nextFolders, statsData] = await Promise.all([
+          listNotes(),
+          listFolders(),
+          getLibraryStats().catch(() => null),
+        ]);
+        setNotes(nextNotes);
+        setFolders(nextFolders);
+        if (statsData) setLibraryStats(statsData);
+        if (affectsActive) {
           if (nextNotes.length > 0) {
             await loadNoteByPath(nextNotes[0].path);
           } else {
@@ -341,7 +354,7 @@ export default function App() {
         showToast(`폴더 삭제 실패: ${(err as Error).message}`);
       }
     },
-    [loadNoteByPath, showToast]
+    [clearAutoSaveTimer, loadNoteByPath, showToast]
   );
 
   const handleRenameNote = useCallback(
@@ -553,6 +566,7 @@ export default function App() {
             resetKey={activeNotePath}
           >
             <NoteWorkspace
+              notePath={activeNotePath}
               noteName={activeNoteName}
               content={content}
               isDirty={isDirty}
@@ -561,6 +575,7 @@ export default function App() {
               onChangeContent={setContent}
               onSave={handleSaveCurrent}
               onAskFollowUp={handleAskFollowUp}
+              onCreateFirstNote={() => void handleCreateNote('새 노트')}
               onNotify={showToast}
             />
           </ErrorBoundary>
@@ -641,8 +656,18 @@ export default function App() {
             settings={settings}
             onClose={() => setShowSettings(false)}
             onSaved={async (updated) => {
+              const dirChanged = settings?.notes_dir !== updated.notes_dir;
               setSettings(updated);
-              await refreshNotes(!activeNotePath);
+              if (dirChanged) {
+                clearAutoSaveTimer();
+                setActiveNotePath(null);
+                setActiveNoteName('');
+                setContent('');
+                setSavedContent('');
+                await refreshNotes(true);
+              } else {
+                await refreshNotes(!activeNotePath);
+              }
               showToast(`설정이 저장되었습니다 (${updated.model})`);
             }}
           />

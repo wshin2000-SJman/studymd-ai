@@ -58,17 +58,7 @@ function apiUrl(path: string): string {
   return `${base}${path}`;
 }
 
-async function getSessionToken(): Promise<string> {
-  if (cachedSessionToken) return cachedSessionToken;
-
-  const meta = document.querySelector('meta[name="studymd-token"]');
-  const metaToken = meta?.getAttribute('content')?.trim() || '';
-  if (metaToken) {
-    cachedSessionToken = metaToken;
-    return metaToken;
-  }
-
-  // Fallback for Vite dev server mode (proxies /api/session to local FastAPI)
+async function fetchFreshSessionToken(): Promise<string> {
   if (!sessionTokenPromise) {
     sessionTokenPromise = fetch(apiUrl('/api/session'))
       .then((res) => (res.ok ? res.json() : { token: '' }))
@@ -85,13 +75,38 @@ async function getSessionToken(): Promise<string> {
   return sessionTokenPromise;
 }
 
+async function getSessionToken(): Promise<string> {
+  if (cachedSessionToken) return cachedSessionToken;
+
+  const meta = document.querySelector('meta[name="studymd-token"]');
+  const metaToken = meta?.getAttribute('content')?.trim() || '';
+  if (metaToken) {
+    cachedSessionToken = metaToken;
+    return metaToken;
+  }
+
+  return fetchFreshSessionToken();
+}
+
 async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const token = await getSessionToken();
   const headers = new Headers(init.headers);
   if (token) {
     headers.set('X-StudyMD-Token', token);
   }
-  return fetch(apiUrl(path), { ...init, headers });
+  let res = await fetch(apiUrl(path), { ...init, headers });
+
+  // Auto-recover once on 401 (e.g., local backend restarted with a fresh session token)
+  if (res.status === 401 && !init.signal?.aborted) {
+    cachedSessionToken = null;
+    const freshToken = await fetchFreshSessionToken();
+    if (freshToken) {
+      const retryHeaders = new Headers(init.headers);
+      retryHeaders.set('X-StudyMD-Token', freshToken);
+      res = await fetch(apiUrl(path), { ...init, headers: retryHeaders });
+    }
+  }
+  return res;
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -328,13 +343,21 @@ export async function streamChat(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await apiFetch('/api/chat/stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-    signal,
-  });
-  await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError);
+  try {
+    const res = await apiFetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal,
+    });
+    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError);
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') {
+      callbacks.onDone();
+      return;
+    }
+    callbacks.onError((err as Error).message || '서버에 연결할 수 없습니다.');
+  }
 }
 
 export async function streamFollowUp(
@@ -353,11 +376,19 @@ export async function streamFollowUp(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await apiFetch('/api/chat/followup/stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-    signal,
-  });
-  await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError);
+  try {
+    const res = await apiFetch('/api/chat/followup/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal,
+    });
+    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError);
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') {
+      callbacks.onDone();
+      return;
+    }
+    callbacks.onError((err as Error).message || '서버에 연결할 수 없습니다.');
+  }
 }

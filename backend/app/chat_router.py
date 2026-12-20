@@ -136,7 +136,7 @@ def _sse_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def _build_litellm_kwargs(model_override: Optional[str] = None) -> dict:
+async def _build_litellm_kwargs(model_override: Optional[str] = None) -> dict:
     settings = load_settings()
     model = (model_override or settings.model).strip()
     if not model:
@@ -155,8 +155,8 @@ def _build_litellm_kwargs(model_override: Optional[str] = None) -> dict:
     if api_key:
         kwargs["api_key"] = api_key
     if settings.api_base.strip() and provider in ("ollama", "custom"):
-        validated_base = _validate_api_base(
-            settings.api_base.strip(), allow_local=(provider == "ollama")
+        validated_base = await asyncio.to_thread(
+            _validate_api_base, settings.api_base.strip(), provider == "ollama"
         )
         if validated_base:
             kwargs["api_base"] = validated_base
@@ -277,18 +277,20 @@ def read_settings():
 
 
 @router.put("/settings")
-def update_settings(req: SettingsUpdate):
+async def update_settings(req: SettingsUpdate):
     settings = load_settings()
     next_provider = req.provider.strip() if req.provider is not None else settings.provider
     if req.provider is not None:
         settings.provider = next_provider
     if req.model is not None:
         settings.model = req.model.strip()
-    if req.api_base is not None:
+    if next_provider not in ("ollama", "custom"):
+        settings.api_base = ""
+    elif req.api_base is not None:
         cleaned_base = req.api_base.strip()
         if cleaned_base:
-            cleaned_base = _validate_api_base(
-                cleaned_base, allow_local=(next_provider == "ollama")
+            cleaned_base = await asyncio.to_thread(
+                _validate_api_base, cleaned_base, next_provider == "ollama"
             )
         settings.api_base = cleaned_base
     if req.notes_dir is not None and req.notes_dir.strip():
@@ -411,7 +413,11 @@ async def fetch_live_models(req: FetchModelsRequest, request: Request):
                         models.append(f"openrouter/{mid}")
 
             elif provider == "ollama":
-                base = _validate_api_base(req_base or saved_base or "http://localhost:11434", allow_local=True)
+                base = await asyncio.to_thread(
+                    _validate_api_base,
+                    req_base or saved_base or "http://localhost:11434",
+                    True,
+                )
                 resp = await client.get(f"{base}/api/tags")
                 resp.raise_for_status()
                 data = resp.json()
@@ -421,7 +427,9 @@ async def fetch_live_models(req: FetchModelsRequest, request: Request):
                         models.append(f"ollama/{mid}")
 
             elif provider == "custom":
-                base = _validate_api_base(req_base or saved_base, allow_local=False)
+                base = await asyncio.to_thread(
+                    _validate_api_base, req_base or saved_base, False
+                )
                 if not base:
                     raise HTTPException(status_code=400, detail="Custom 제공자는 Base URL이 필요합니다.")
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -452,7 +460,7 @@ async def fetch_live_models(req: FetchModelsRequest, request: Request):
 @router.post("/chat/stream")
 async def chat_stream(req: ChatStreamRequest, request: Request):
     settings = load_settings()
-    llm_kwargs = _build_litellm_kwargs(req.model)
+    llm_kwargs = await _build_litellm_kwargs(req.model)
 
     system_content = settings.system_prompt
     if req.note_context and req.note_context.strip():
@@ -481,7 +489,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
 
 @router.post("/chat/followup/stream")
 async def followup_stream(req: FollowUpStreamRequest, request: Request):
-    llm_kwargs = _build_litellm_kwargs(req.model)
+    llm_kwargs = await _build_litellm_kwargs(req.model)
 
     if req.insert_mode == "footnote":
         style_guide = (

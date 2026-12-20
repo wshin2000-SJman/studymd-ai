@@ -261,13 +261,14 @@ export function applyFollowUpToMarkdown(
   }
 
   const afterIdx = range.end;
-  const nextBlankLine = markdown.indexOf('\n\n', afterIdx);
-  const nextLineEnd = markdown.indexOf('\n', afterIdx);
+  const tail = markdown.slice(afterIdx);
+  const blankMatch = /\r?\n\r?\n/.exec(tail);
+  const lineMatch = /\r?\n/.exec(tail);
   const insertPos =
-    nextBlankLine !== -1
-      ? nextBlankLine
-      : nextLineEnd !== -1
-        ? nextLineEnd
+    blankMatch !== null
+      ? afterIdx + blankMatch.index
+      : lineMatch !== null
+        ? afterIdx + lineMatch.index
         : markdown.length;
 
   const updated = `${markdown.slice(0, insertPos)}\n${block}${markdown.slice(insertPos)}`;

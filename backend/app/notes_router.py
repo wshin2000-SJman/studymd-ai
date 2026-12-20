@@ -19,6 +19,7 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_SCAN_DEPTH = 6
 MAX_NOTES_COUNT = 2000
 _IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".obsidian", ".trash", "assets"})
+_RESERVED_TOP_SEGMENTS = _IGNORED_DIRS | frozenset({"folders", "stats", "search"})
 _SAFE_ASSET_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _ALLOWED_IMAGE_EXTS = {
     ".png": "image/png",
@@ -102,6 +103,11 @@ def _validate_note_segments(raw_path: str) -> List[str]:
         raise HTTPException(status_code=400, detail="노트 이름이 비어 있습니다.")
     if len(parts) > MAX_SCAN_DEPTH + 1:
         raise HTTPException(status_code=400, detail="폴더 깊이가 너무 깊습니다.")
+    if parts[0].lower() in _RESERVED_TOP_SEGMENTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{parts[0]}'은(는) 시스템 예약 폴더 이름이라 사용할 수 없습니다.",
+        )
 
     for segment in parts:
         if segment in (".", ".."):

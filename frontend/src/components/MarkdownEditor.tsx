@@ -33,6 +33,7 @@ import {
 } from '@codemirror/language';
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import {
+  search,
   searchKeymap,
   openSearchPanel,
   highlightSelectionMatches,
@@ -405,6 +406,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           foldGutter(),
           bracketMatching(),
           closeBrackets(),
+          search(),
           highlightSelectionMatches(),
           EditorView.lineWrapping,
           markdown({ base: markdownLanguage, codeLanguages: languages }),

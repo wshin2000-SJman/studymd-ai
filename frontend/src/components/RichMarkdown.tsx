@@ -260,29 +260,60 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           ),
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
           blockquote: ({ children, ...props }) => {
-            const rawText = getTextFromChildren(children).trim();
-            const match = rawText.match(/^\[!(\w+)\][+-]?\s*([^\n]*)/i);
-            if (match) {
-              const typeKey = match[1].toLowerCase();
-              const style = CALLOUT_STYLES[typeKey] || CALLOUT_STYLES.note;
-              const customTitle = match[2]?.trim() || style.label;
-              const Icon = style.Icon;
-              const bodyLines = rawText.split('\n').slice(1).join('\n').trim();
-              return (
-                <div
-                  className={`not-prose my-3 rounded-lg border-l-4 ${style.border} ${style.bg} px-4 py-3 text-sm`}
-                >
-                  <div className={`mb-1 flex items-center gap-1.5 font-semibold ${style.titleColor}`}>
-                    <Icon className="h-4 w-4 shrink-0" />
-                    <span>{customTitle}</span>
-                  </div>
-                  {bodyLines && (
-                    <div className="whitespace-pre-wrap text-slate-200 leading-relaxed">
-                      {bodyLines}
+            const childArray = React.Children.toArray(children);
+            // Find first non-whitespace React element (usually <p>)
+            const firstElemIdx = childArray.findIndex((c) => React.isValidElement(c));
+            if (firstElemIdx !== -1) {
+              const firstElem = childArray[firstElemIdx] as React.ReactElement<{
+                children?: React.ReactNode;
+              }>;
+              const pChildren = React.Children.toArray(firstElem.props?.children);
+              const firstText = typeof pChildren[0] === 'string' ? pChildren[0] : '';
+              const headerMatch = firstText.match(/^\[!(\w+)\][+-]?\s*([^\n]*)(?:\n([\s\S]*))?$/i);
+              if (headerMatch) {
+                const typeKey = headerMatch[1].toLowerCase();
+                const style = CALLOUT_STYLES[typeKey] || CALLOUT_STYLES.note;
+                const customTitle = headerMatch[2]?.trim() || style.label;
+                const Icon = style.Icon;
+
+                // Preserve all remaining inline React nodes (bold, code, links, math, mark, etc.)
+                const restInFirstP: React.ReactNode[] = [];
+                if (headerMatch[3]) {
+                  restInFirstP.push(headerMatch[3]);
+                }
+                let startSlice = 1;
+                // Skip leading <br> inserted by remarkBreaks right after the callout header line
+                if (
+                  pChildren[1] &&
+                  React.isValidElement(pChildren[1]) &&
+                  pChildren[1].type === 'br'
+                ) {
+                  startSlice = 2;
+                }
+                restInFirstP.push(...pChildren.slice(startSlice));
+
+                const restBlocks = childArray.slice(firstElemIdx + 1);
+                const hasBody = restInFirstP.length > 0 || restBlocks.length > 0;
+
+                return (
+                  <div
+                    className={`my-3 rounded-lg border-l-4 ${style.border} ${style.bg} px-4 py-3 text-sm`}
+                  >
+                    <div
+                      className={`mb-1 flex items-center gap-1.5 font-semibold ${style.titleColor}`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span>{customTitle}</span>
                     </div>
-                  )}
-                </div>
-              );
+                    {hasBody && (
+                      <div className="space-y-1.5 text-slate-200 leading-relaxed [&>p]:my-1">
+                        {restInFirstP.length > 0 && <p>{restInFirstP}</p>}
+                        {restBlocks}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
             }
             return <blockquote {...props}>{children}</blockquote>;
           },
@@ -314,8 +345,8 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           },
           a: ({ href, children, ...props }) => {
             const isFnRef =
-              href &&
-              (href.includes('fn-') ||
+              Boolean(href) &&
+              ((href!.startsWith('#') && href!.includes('fn-')) ||
                 (props as Record<string, unknown>)['data-footnote-ref'] !== undefined);
             if (isFnRef && href && onFootnoteClick) {
               const keyMatch = href.match(/fn-(.+)$/);
