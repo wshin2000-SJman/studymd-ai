@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw, Palette } from 'lucide-react';
-import { fetchLiveModels, getApiBaseUrl, setApiBaseUrl, updateSettings } from '../api/client';
+import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
 
@@ -10,6 +10,8 @@ interface SettingsModalProps {
   onSaved: (updated: AppSettings) => void;
   /** Called before saving a new notes folder; return false to cancel the save. */
   onBeforeNotesDirChange?: () => Promise<boolean>;
+  /** True when the real settings could not be loaded: saving is blocked so defaults never overwrite them. */
+  readOnly?: boolean;
 }
 
 /** Providers that can use their own server address (Base URL). */
@@ -50,6 +52,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
   onBeforeNotesDirChange,
+  readOnly = false,
 }) => {
   const initialThemeRef = useRef<ThemeId>(getSavedTheme());
   const [theme, setTheme] = useState<ThemeId>(initialThemeRef.current);
@@ -70,7 +73,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     initialBasesRef.current.custom.trim().replace(/\/+$/, '');
   const [notesDir, setNotesDir] = useState(settings.notes_dir);
   const [systemPrompt, setSystemPrompt] = useState(settings.system_prompt);
-  const [remoteBackendUrl, setRemoteBackendUrl] = useState(getApiBaseUrl());
   const [saving, setSaving] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
   const [liveModels, setLiveModels] = useState<string[]>([]);
@@ -124,6 +126,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      setError('설정을 불러오지 못해 지금은 저장할 수 없습니다. 창을 닫았다가 다시 열어 주세요.');
+      return;
+    }
     setSaving(true);
     setError(null);
     if (notesDir.trim() !== settings.notes_dir && onBeforeNotesDirChange) {
@@ -133,9 +139,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         return;
       }
     }
-    const prevRemoteUrl = getApiBaseUrl();
     try {
-      setApiBaseUrl(remoteBackendUrl);
 
       const keysToSend: Record<string, string> = {};
       for (const [k, v] of Object.entries(apiKeys)) {
@@ -167,12 +171,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onSaved(updated);
       onClose();
     } catch (err) {
-      // Revert remote URL if save failed
-      try {
-        setApiBaseUrl(prevRemoteUrl);
-      } catch {
-        // ignore
-      }
       setError((err as Error).message || '설정 저장에 실패했습니다.');
     } finally {
       setSaving(false);
@@ -420,21 +418,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
-          {/* Remote Backend URL (for mobile / Android Capacitor) */}
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">
-              <Server className="h-3.5 w-3.5 text-slate-400" />
-              원격 백엔드 서버 주소 (선택 — 모바일/안드로이드 연결 시 사용)
-            </label>
-            <input
-              type="text"
-              value={remoteBackendUrl}
-              onChange={(e) => setRemoteBackendUrl(e.target.value)}
-              placeholder="기본값 비움 (현재 로컬 서버 사용)"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
-
           {error && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-rose-300">
               {error}
@@ -452,7 +435,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || readOnly}
+            title={readOnly ? '설정을 불러오지 못해 지금은 저장할 수 없습니다.' : undefined}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />

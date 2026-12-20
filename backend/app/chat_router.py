@@ -103,6 +103,31 @@ def _is_blocked_ip(ip_obj: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> b
     )
 
 
+def _unwrap_v4(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        mapped = ip_obj.ipv4_mapped or ip_obj.sixtofour
+        if mapped is None and ip_obj.teredo is not None:
+            mapped = ip_obj.teredo[1]
+        if mapped is not None:
+            return mapped
+    return ip_obj
+
+
+def _is_link_local(ip_obj) -> bool:
+    ip_obj = _unwrap_v4(ip_obj)
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return ip_obj in _LINK_LOCAL_V4
+    return ip_obj.is_link_local
+
+
+def _is_local_target(ip_obj) -> bool:
+    """Loopback or private-network address (allowed for Ollama/Custom)."""
+    ip_obj = _unwrap_v4(ip_obj)
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return True
+    return bool(ip_obj.is_loopback or (ip_obj.is_private and not ip_obj.is_reserved and not ip_obj.is_unspecified))
+
+
 def _validate_api_base(url: str, allow_local: bool = False) -> str:
     """Validate a Base URL against SSRF (blocks non-HTTP schemes, private/metadata/loopback IPs).
 
@@ -124,39 +149,39 @@ def _validate_api_base(url: str, allow_local: bool = False) -> str:
     if parsed.username or parsed.password:
         raise HTTPException(status_code=400, detail="Base URL에 아이디/비밀번호를 넣을 수 없습니다.")
 
-    is_localhost = host in ("localhost", "127.0.0.1", "::1")
-    if is_localhost:
-        if not allow_local:
-            raise HTTPException(
-                status_code=400,
-                detail="로컬 주소(localhost/127.0.0.1)는 Ollama 제공자에서만 사용할 수 있습니다.",
-            )
-        return cleaned
-
-    if scheme != "https":
-        raise HTTPException(
-            status_code=400,
-            detail="외부 API Base URL은 보안을 위해 https:// 만 허용됩니다.",
-        )
-
-    # Resolve host and block private, loopback, link-local (169.254.169.254), reserved IPs
+    # Resolve the host and classify every address (same rules as the Rust server).
     try:
-        addr_infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        addr_infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError, ValueError):
         raise HTTPException(status_code=400, detail="API Base URL 호스트를 찾을 수 없습니다.")
 
+    all_local = True
     for info in addr_infos:
         ip_str = str(info[4][0]).split("%", 1)[0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
         except ValueError:
             raise HTTPException(status_code=400, detail="API Base URL 주소를 확인할 수 없습니다.")
+        if _is_link_local(ip_obj):
+            # Cloud metadata (169.254.169.254) and link-local are never allowed.
+            raise HTTPException(status_code=400, detail="이 주소 대역은 API Base URL로 사용할 수 없습니다.")
         if _is_blocked_ip(ip_obj):
-            raise HTTPException(
-                status_code=400,
-                detail="내부망 또는 예약된 IP 대역은 API Base URL로 사용할 수 없습니다.",
-            )
+            if not allow_local or not _is_local_target(ip_obj):
+                raise HTTPException(
+                    status_code=400,
+                    detail="내부망 주소는 Ollama 또는 Custom 제공자에서만 사용할 수 있습니다."
+                    if not allow_local
+                    else "예약된 IP 대역은 API Base URL로 사용할 수 없습니다.",
+                )
+        else:
+            all_local = False
 
+    # Plain http only when every address is on this PC or the local network.
+    if scheme != "https" and not (allow_local and all_local):
+        raise HTTPException(
+            status_code=400,
+            detail="외부 API Base URL은 보안을 위해 https:// 만 허용됩니다.",
+        )
     return cleaned
 
 
@@ -216,7 +241,7 @@ async def _build_litellm_kwargs(model_override: Optional[str] = None) -> dict:
     elif provider == "custom":
         kwargs["api_key"] = "not-needed"  # OpenAI-compatible servers without auth
     if base:
-        validated_base = await asyncio.to_thread(_validate_api_base, base, provider == "ollama")
+        validated_base = await asyncio.to_thread(_validate_api_base, base, provider in BASE_URL_PROVIDERS)
         if validated_base:
             kwargs["api_base"] = validated_base
 
@@ -375,7 +400,7 @@ async def update_settings(req: SettingsUpdate):
     for key, value in base_updates.items():
         cleaned_base = value.strip()
         if cleaned_base:
-            cleaned_base = await asyncio.to_thread(_validate_api_base, cleaned_base, key == "ollama")
+            cleaned_base = await asyncio.to_thread(_validate_api_base, cleaned_base, key in BASE_URL_PROVIDERS)
         if cleaned_base:
             settings.provider_bases[key] = cleaned_base
         else:
@@ -536,10 +561,10 @@ async def fetch_live_models(req: FetchModelsRequest, request: Request):
 
             elif provider == "custom":
                 base = await asyncio.to_thread(
-                    _validate_api_base, req_base or saved_base, False
+                    _validate_api_base, req_base or saved_base, True
                 )
                 if not base:
-                    raise HTTPException(status_code=400, detail="Custom 제공자는 Base URL이 필요합니다.")
+                    raise HTTPException(status_code=400, detail="Custom 주소(Base URL)를 먼저 입력해 주세요.")
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 resp = await client.get(f"{base}/models", headers=headers)
                 resp.raise_for_status()

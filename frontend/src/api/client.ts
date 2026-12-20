@@ -28,50 +28,17 @@ export function getErrorStatus(err: unknown): number {
 let cachedSessionToken: string | null = null;
 let sessionTokenPromise: Promise<string> | null = null;
 
-function isValidApiBaseUrl(url: string): boolean {
-  if (!url) return true;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === 'https:') return true;
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export function getApiBaseUrl(): string {
-  const saved = localStorage.getItem(API_BASE_STORAGE_KEY);
-  const cleaned = saved ? saved.trim().replace(/\/+$/, '') : '';
-  if (cleaned && !isValidApiBaseUrl(cleaned)) {
-    localStorage.removeItem(API_BASE_STORAGE_KEY);
-    return '';
-  }
-  return cleaned;
-}
-
-export function setApiBaseUrl(url: string): void {
-  const cleaned = url.trim().replace(/\/+$/, '');
-  if (!cleaned) {
-    localStorage.removeItem(API_BASE_STORAGE_KEY);
-    return;
-  }
-  if (!isValidApiBaseUrl(cleaned)) {
-    throw new Error(
-      '원격 백엔드 주소는 https:// 만 허용됩니다 (http://는 localhost/127.0.0.1만 허용).'
-    );
-  }
-  localStorage.setItem(API_BASE_STORAGE_KEY, cleaned);
+// The old "remote backend address" option was removed: the app only talks to the
+// server that served it (the security policy allows nothing else). Clear any
+// value saved by an older version so it can't break requests.
+try {
+  localStorage.removeItem(API_BASE_STORAGE_KEY);
+} catch {
+  // storage unavailable
 }
 
 function apiUrl(path: string): string {
-  const base = getApiBaseUrl();
-  return `${base}${path}`;
+  return path;
 }
 
 async function fetchFreshSessionToken(): Promise<string> {

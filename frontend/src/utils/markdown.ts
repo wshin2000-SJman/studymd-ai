@@ -713,7 +713,9 @@ export function applyFollowUpToMarkdown(
         updated = `${markdown.slice(0, insertPos)}${refTag}${markdown.slice(insertPos)}`;
       }
     } else {
-      updated = `${markdown.replace(/\s+$/, '')} ${refTag}`;
+      // Text not found: add the reference as its own paragraph at the end, so it
+      // can never break a closing code fence or a table row.
+      updated = insertBlockAt(markdown, markdown.length, refTag);
     }
     updated = appendFootnoteDefinitions(updated, [footnoteDef, ...definitions]);
     return { updatedMarkdown: updated, footnoteNumber: num, located: Boolean(range) };

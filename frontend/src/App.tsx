@@ -278,6 +278,9 @@ export default function App() {
   const askConflict = useCallback(
     () =>
       new Promise<ConflictChoice>((resolve) => {
+        // A second conflict while the dialog is open: settle the earlier wait
+        // first so the save that started it never hangs.
+        conflictResolveRef.current?.('cancel');
         conflictResolveRef.current = resolve;
         setConflictOpen(true);
       }),
@@ -909,6 +912,7 @@ export default function App() {
         <Suspense fallback={null}>
           <SettingsModal
             settings={settings ?? FALLBACK_SETTINGS}
+            readOnly={!settings}
             onClose={() => setShowSettings(false)}
             onBeforeNotesDirChange={ensureSavedBeforeLeave}
             onSaved={async (updated) => {

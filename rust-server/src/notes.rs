@@ -872,6 +872,9 @@ pub async fn update_note(
     if req.content.len() > MAX_NOTE_BYTES {
         return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "노트 크기가 5MB를 초과할 수 없습니다.");
     }
+    // One save at a time: the conflict check and the write must not interleave,
+    // or two saves with the same base_mtime could both pass and one would be lost.
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Saving never creates files (creation is POST /api/notes only).
     let meta = match fs::metadata(&target) {
         Ok(m) if m.is_file() => m,
@@ -900,8 +903,12 @@ pub async fn update_note(
     if let Err(e) = atomic_write_bytes(&target, req.content.as_bytes(), false) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 저장 실패: {e}"));
     }
+    drop(_guard);
     note_response(&target, &root, note_path, req.content)
 }
+
+/// Serialises note saves (see `update_note`). Held only for a quick file write.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub async fn rename_note(
     State(state): State<Arc<AppState>>,

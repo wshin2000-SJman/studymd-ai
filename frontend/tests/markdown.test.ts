@@ -271,3 +271,12 @@ test('highlight plugin: unclosed marker stays literal', () => {
   highlightTree(tree);
   assert.equal(tree.children.map((c: { value?: string }) => c.value).join(''), 'x == y');
 });
+
+test('footnote append fallback never breaks a closing code fence', () => {
+  const md = 'intro\n\n```python\nx = 1\n```\n';
+  const r = applyFollowUpToMarkdown(md, { text: 'missing' }, '', 'ans', 'footnote', {
+    appendIfNotFound: true,
+  });
+  assert.ok(r.updatedMarkdown.includes('```\n\n[^1]\n'), r.updatedMarkdown);
+  assert.ok(!r.updatedMarkdown.includes('``` [^1]'));
+});

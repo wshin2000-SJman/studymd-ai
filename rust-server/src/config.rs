@@ -659,7 +659,11 @@ impl ConfigManager {
         let home_canon = home.map(|h| canonicalize_lenient(&h));
         let data_canon = canonicalize_lenient(&self.data_dir);
         check_notes_dir_policy(&clean_path, home_canon.as_deref(), &data_canon)?;
-        Ok(clean_path)
+        // Keep the path as the user typed it (e.g. a mapped drive `Z:\Notes`).
+        // The canonical form is only for the safety check: on Windows it can turn a
+        // mapped drive into a `\\server\share` path that the UNC rule would reject
+        // on the next start, silently switching the user to the default folder.
+        Ok(expanded)
     }
 
     pub fn load(&self) -> AppSettings {

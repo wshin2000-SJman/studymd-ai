@@ -118,6 +118,11 @@ def validate_notes_dir(path_str: str) -> Path:
         raise ValueError("네트워크(UNC) 경로는 노트 폴더로 지정할 수 없습니다.")
 
     resolved = Path(raw).expanduser().resolve()
+    # The built-in default (<project>/notes) is always allowed, even when the
+    # project itself lives under /opt, /tmp, /private/tmp and the like; otherwise
+    # the very first start (which saves default settings) would fail.
+    if resolved == DEFAULT_NOTES_DIR.resolve():
+        return resolved
     try:
         home_dir: Optional[Path] = Path.home().resolve()
     except (RuntimeError, KeyError, OSError):
