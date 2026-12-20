@@ -10,18 +10,18 @@ interface LibraryTier {
 
 export const LIBRARY_TIERS: LibraryTier[] = [
   { level: 1, name: '소박한 책꽂이', minScore: 0 },
-  { level: 2, name: '근사한 책꽂이', minScore: 1500 },
-  { level: 3, name: '작은 책장', minScore: 5000 },
-  { level: 4, name: '육중한 책장', minScore: 12000 },
-  { level: 5, name: '아담한 서재', minScore: 25000 },
-  { level: 6, name: '근사한 서재', minScore: 50000 },
-  { level: 7, name: '우리동네 도서관', minScore: 100000 },
-  { level: 8, name: '구립 도서관', minScore: 200000 },
-  { level: 9, name: '시립 도서관', minScore: 380000 },
-  { level: 10, name: '국립 도서관', minScore: 650000 },
-  { level: 11, name: '대도서관', minScore: 1000000 },
-  { level: 12, name: '데이터센터', minScore: 1500000 },
-  { level: 13, name: '아카식레코드', minScore: 2500000 },
+  { level: 2, name: '근사한 책꽂이', minScore: 3000 },
+  { level: 3, name: '작은 책장', minScore: 10000 },
+  { level: 4, name: '육중한 책장', minScore: 24000 },
+  { level: 5, name: '아담한 서재', minScore: 50000 },
+  { level: 6, name: '근사한 서재', minScore: 100000 },
+  { level: 7, name: '우리동네 도서관', minScore: 200000 },
+  { level: 8, name: '구립 도서관', minScore: 400000 },
+  { level: 9, name: '시립 도서관', minScore: 760000 },
+  { level: 10, name: '국립 도서관', minScore: 1300000 },
+  { level: 11, name: '대도서관', minScore: 2000000 },
+  { level: 12, name: '데이터센터', minScore: 3000000 },
+  { level: 13, name: '아카식레코드', minScore: 5000000 },
 ];
 
 export function computeLibraryScore(stats: LibraryStats): number {
