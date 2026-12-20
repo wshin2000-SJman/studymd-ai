@@ -124,6 +124,9 @@ const editorTheme = EditorView.theme({
     backgroundColor: 'rgb(var(--c-slate-950))',
     color: 'rgb(var(--c-slate-200))',
     fontSize: '14px',
+    isolation: 'isolate',
+    position: 'relative',
+    zIndex: '0',
   },
   '.cm-scroller': {
     overflow: 'auto',
@@ -159,6 +162,7 @@ const editorTheme = EditorView.theme({
     backgroundColor: 'rgb(var(--c-slate-900))',
     color: 'rgb(var(--c-slate-200))',
     borderTop: '1px solid rgb(var(--c-slate-800))',
+    zIndex: '10',
   },
   '.cm-searchMatch': {
     backgroundColor: 'rgb(var(--c-accent-500) / 0.35)',
