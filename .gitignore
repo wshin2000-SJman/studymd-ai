@@ -1,5 +1,7 @@
 # Secrets & local user settings (NEVER commit API keys)
 backend/data/
+data/
+MyTinyLibrary.exe
 *.env
 .env
 .env.*
@@ -17,6 +19,9 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
+
+# Rust build artifacts
+rust-server/target/
 
 # OS / IDE
 .DS_Store

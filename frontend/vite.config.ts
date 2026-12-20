@@ -1,8 +1,29 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'node:fs';
+import path from 'node:path';
+
+/**
+ * Modern browsers (Edge/Chrome/Firefox/Safari) all support woff2.
+ * Pruning duplicate legacy .ttf and .woff KaTeX fonts saves ~1.4 MB with zero visual impact.
+ */
+function pruneLegacyKatexFonts() {
+  return {
+    name: 'prune-legacy-katex-fonts',
+    closeBundle() {
+      const assetsDir = path.resolve(__dirname, 'dist', 'assets');
+      if (!fs.existsSync(assetsDir)) return;
+      for (const file of fs.readdirSync(assetsDir)) {
+        if (file.startsWith('KaTeX_') && (file.endsWith('.ttf') || file.endsWith('.woff'))) {
+          fs.unlinkSync(path.join(assetsDir, file));
+        }
+      }
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), pruneLegacyKatexFonts()],
   build: {
     rollupOptions: {
       output: {
@@ -14,7 +35,6 @@ export default defineConfig({
             '@codemirror/commands',
             '@codemirror/language',
             '@codemirror/lang-markdown',
-            '@codemirror/language-data',
             '@codemirror/search',
             '@codemirror/autocomplete',
             '@lezer/highlight',

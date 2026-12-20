@@ -23,7 +23,6 @@ import {
   markdown,
   markdownLanguage,
 } from '@codemirror/lang-markdown';
-import { languages } from '@codemirror/language-data';
 import {
   HighlightStyle,
   syntaxHighlighting,
@@ -409,7 +408,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           search(),
           highlightSelectionMatches(),
           EditorView.lineWrapping,
-          markdown({ base: markdownLanguage, codeLanguages: languages }),
+          markdown({ base: markdownLanguage }),
           syntaxHighlighting(markdownHighlightStyle),
           koreanPhrases,
           editorTheme,
