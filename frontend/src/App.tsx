@@ -33,6 +33,7 @@ import { Sidebar } from './components/Sidebar';
 import { NoteWorkspace } from './components/NoteWorkspace';
 import { ChatPanel, migrateChatHistory } from './components/ChatPanel';
 import { LibraryRankBadge } from './components/LibraryRankBadge';
+import { AboutModal } from './components/AboutModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
@@ -73,6 +74,7 @@ export default function App() {
   const [mobileTab, setMobileTab] = useState<'sidebar' | 'note' | 'chat'>('note');
 
   const [showSettings, setShowSettings] = useState(false);
+  const [showAbout, setShowAbout] = useState(false);
   const [followUpSelection, setFollowUpSelection] = useState<FollowUpSelection | null>(null);
   const [jumpTarget, setJumpTarget] = useState<TocItem | null>(null);
 
@@ -474,7 +476,12 @@ export default function App() {
           >
             <PanelLeft className="h-4 w-4" />
           </button>
-          <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowAbout(true)}
+            title="My Tiny Library 정보 보기"
+            className="flex items-center gap-2.5 rounded-lg px-1.5 py-1 text-left transition hover:bg-slate-800/70"
+          >
             <img
               src="/icon-192.png?v=mtl3"
               alt="My Tiny Library"
@@ -483,7 +490,7 @@ export default function App() {
             <span className="text-sm font-bold tracking-tight text-slate-100">
               My Tiny <span className="text-indigo-400">Library</span>
             </span>
-          </div>
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
@@ -623,6 +630,9 @@ export default function App() {
           />
         </Suspense>
       )}
+
+      {/* About Modal */}
+      {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
 
       {/* Settings Modal (Lazy-loaded) */}
       {showSettings && settings && (
