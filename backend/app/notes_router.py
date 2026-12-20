@@ -1,11 +1,13 @@
 import asyncio
 import os
 import re
+import secrets
 import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import List, Tuple
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .config import atomic_write_text, load_settings
@@ -13,9 +15,18 @@ from .config import atomic_write_text, load_settings
 router = APIRouter(prefix="/api/notes", tags=["notes"])
 
 MAX_NOTE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_SCAN_DEPTH = 6
 MAX_NOTES_COUNT = 2000
-_IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".obsidian", ".trash"})
+_IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".obsidian", ".trash", "assets"})
+_SAFE_ASSET_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_ALLOWED_IMAGE_EXTS = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
 
 _INVALID_WIN_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
 _WINDOWS_RESERVED_NAMES = frozenset(
@@ -59,6 +70,13 @@ class RenameNoteRequest(BaseModel):
 
 class CreateFolderRequest(BaseModel):
     path: str = Field(..., min_length=1, max_length=200)
+
+
+class SearchMatch(BaseModel):
+    path: str
+    name: str
+    line: int
+    snippet: str
 
 
 def _get_notes_root() -> Path:
@@ -239,6 +257,96 @@ def _list_notes_sync() -> List[NoteSummary]:
     return _scan_markdown_files(root)
 
 
+def _search_notes_sync(query: str, limit: int = 50) -> List[SearchMatch]:
+    q = query.strip()
+    if not q:
+        return []
+    q_lower = q.lower()
+    root = _get_notes_root()
+    files = _scan_markdown_files(root)
+    matches: List[SearchMatch] = []
+
+    for note in files:
+        if len(matches) >= limit:
+            break
+        if note.size > MAX_NOTE_BYTES:
+            continue
+        target = root / note.path
+        try:
+            text = target.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if q_lower in line.lower():
+                snippet = line.strip()
+                if len(snippet) > 140:
+                    pos = snippet.lower().find(q_lower)
+                    start = max(0, pos - 40)
+                    snippet = ("..." if start > 0 else "") + snippet[start : start + 140] + ("..." if start + 140 < len(snippet) else "")
+                matches.append(
+                    SearchMatch(
+                        path=note.path,
+                        name=note.name,
+                        line=idx,
+                        snippet=snippet,
+                    )
+                )
+                if len(matches) >= limit:
+                    break
+    return matches
+
+
+def _detect_image_ext(data: bytes, filename: str) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    ext = Path(filename or "").suffix.lower()
+    if ext in _ALLOWED_IMAGE_EXTS:
+        return ext
+    raise HTTPException(status_code=400, detail="지원하는 이미지 형식(PNG, JPG, GIF, WEBP)만 업로드할 수 있습니다.")
+
+
+def _save_asset_sync(data: bytes, original_name: str) -> dict:
+    if not data:
+        raise HTTPException(status_code=400, detail="빈 이미지 파일입니다.")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="이미지 크기는 최대 10MB까지 지원합니다.")
+    ext = _detect_image_ext(data, original_name)
+    root = _get_notes_root()
+    assets_dir = (root / "assets").resolve()
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"img_{stamp}_{secrets.token_hex(4)}{ext}"
+    target = assets_dir / filename
+    target.write_bytes(data)
+    url = f"/api/notes/assets/{filename}"
+    return {"filename": filename, "url": url, "markdown": f"![image]({url})"}
+
+
+def _resolve_asset_path_sync(filename: str) -> Tuple[Path, str]:
+    if not filename or not _SAFE_ASSET_NAME_RE.match(filename) or ".." in filename:
+        raise HTTPException(status_code=400, detail="잘못된 이미지 파일명입니다.")
+    ext = Path(filename).suffix.lower()
+    media_type = _ALLOWED_IMAGE_EXTS.get(ext)
+    if not media_type:
+        raise HTTPException(status_code=400, detail="허용되지 않은 파일 형식입니다.")
+    root = _get_notes_root()
+    assets_dir = (root / "assets").resolve()
+    candidate = (assets_dir / filename).resolve()
+    try:
+        candidate.relative_to(assets_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="잘못된 경로입니다.")
+    if not candidate.exists() or not candidate.is_file() or candidate.is_symlink():
+        raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
+    return candidate, media_type
+
+
 def _read_note_sync(note_path: str) -> NoteContent:
     root = _get_notes_root()
     target = _resolve_safe_path(note_path, root)
@@ -324,6 +432,25 @@ def _delete_note_sync(note_path: str) -> dict:
 @router.get("", response_model=List[NoteSummary])
 async def list_notes():
     return await asyncio.to_thread(_list_notes_sync)
+
+
+@router.get("/search", response_model=List[SearchMatch])
+async def search_notes(q: str = Query(..., min_length=1, max_length=200)):
+    return await asyncio.to_thread(_search_notes_sync, q)
+
+
+@router.post("/assets")
+async def upload_asset(file: UploadFile = File(...)):
+    data = await file.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="이미지 크기는 최대 10MB까지 지원합니다.")
+    return await asyncio.to_thread(_save_asset_sync, data, file.filename or "image.png")
+
+
+@router.get("/assets/{filename}")
+async def get_asset(filename: str):
+    path, media_type = await asyncio.to_thread(_resolve_asset_path_sync, filename)
+    return FileResponse(str(path), media_type=media_type)
 
 
 @router.get("/folders", response_model=List[str])

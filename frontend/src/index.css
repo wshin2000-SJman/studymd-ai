@@ -1,3 +1,5 @@
+@import 'katex/dist/katex.min.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -168,4 +170,85 @@
 
 .markdown-body section.footnotes {
   @apply mt-8 border-t border-slate-800 pt-4 text-sm text-slate-400;
+}
+
+/* Highlight ==text== (<mark>) */
+.markdown-body mark,
+.prose mark {
+  background-color: rgba(250, 204, 21, 0.28);
+  color: inherit;
+  padding: 0.05em 0.25em;
+  border-radius: 0.25rem;
+}
+
+[data-theme='warm-paper'] .markdown-body mark,
+[data-theme='warm-paper'] .prose mark {
+  background-color: rgba(234, 179, 8, 0.35);
+}
+
+/* KaTeX overflow safety */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+/* Syntax highlighting tokens harmonized with all 4 themes */
+.hljs-comment,
+.hljs-quote {
+  color: rgb(var(--c-slate-500));
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst {
+  color: rgb(var(--c-accent-400));
+  font-weight: 600;
+}
+.hljs-string,
+.hljs-doctag,
+.hljs-regexp {
+  color: #34d399;
+}
+[data-theme='warm-paper'] .hljs-string,
+[data-theme='warm-paper'] .hljs-doctag {
+  color: #2f6f4e;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable {
+  color: #f59e0b;
+}
+[data-theme='warm-paper'] .hljs-number,
+[data-theme='warm-paper'] .hljs-literal {
+  color: #b45309;
+}
+.hljs-title,
+.hljs-section,
+.hljs-selector-id,
+.hljs-function {
+  color: #38bdf8;
+}
+[data-theme='warm-paper'] .hljs-title,
+[data-theme='warm-paper'] .hljs-function {
+  color: #0369a1;
+}
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-built_in {
+  color: #c084fc;
+}
+[data-theme='warm-paper'] .hljs-type,
+[data-theme='warm-paper'] .hljs-built_in {
+  color: #7e22ce;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-property {
+  color: #fb7185;
+}
+[data-theme='warm-paper'] .hljs-attr,
+[data-theme='warm-paper'] .hljs-property {
+  color: #be123c;
 }

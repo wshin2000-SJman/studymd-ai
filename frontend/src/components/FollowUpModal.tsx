@@ -9,8 +9,7 @@ import {
   Loader2,
   Check,
 } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { RichMarkdown } from './RichMarkdown';
 import { streamFollowUp } from '../api/client';
 import type { InsertMode } from '../types';
 
@@ -194,7 +193,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   handleAsk();
                 }
@@ -235,9 +234,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
                 )}
               </div>
               <div className="prose prose-invert prose-sm max-w-none">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                  {answer || '답변을 생성하고 있습니다...'}
-                </ReactMarkdown>
+                <RichMarkdown content={answer || '답변을 생성하고 있습니다...'} />
               </div>
             </div>
           )}

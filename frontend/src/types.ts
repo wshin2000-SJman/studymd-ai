@@ -37,4 +37,17 @@ export interface TocItem {
   line: number;
 }
 
+export interface SearchMatch {
+  path: string;
+  name: string;
+  line: number;
+  snippet: string;
+}
+
+export interface FollowUpSelection {
+  text: string;
+  prefix?: string;
+  suffix?: string;
+}
+
 export type InsertMode = 'below_details' | 'below_callout' | 'footnote';

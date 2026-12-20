@@ -1,0 +1,486 @@
+import React, {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+} from 'react';
+import { EditorState } from '@codemirror/state';
+import {
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  placeholder as cmPlaceholder,
+} from '@codemirror/view';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+} from '@codemirror/commands';
+import {
+  markdown,
+  markdownLanguage,
+} from '@codemirror/lang-markdown';
+import { languages } from '@codemirror/language-data';
+import {
+  HighlightStyle,
+  syntaxHighlighting,
+  foldGutter,
+  foldKeymap,
+  bracketMatching,
+} from '@codemirror/language';
+import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
+import { searchKeymap, openSearchPanel, highlightSelectionMatches } from '@codemirror/search';
+import { tags as t } from '@lezer/highlight';
+
+export interface CursorStatus {
+  line: number;
+  col: number;
+  selectedChars: number;
+}
+
+export interface MarkdownEditorHandle {
+  applyFormat: (
+    prefix: string,
+    suffix?: string,
+    placeholderText?: string,
+    linePrefix?: boolean
+  ) => void;
+  insertText: (text: string, selectOffset?: number, selectLength?: number) => void;
+  scrollToLine: (lineNumber: number) => void;
+  getSelectedText: () => string;
+  openSearch: () => void;
+  setScrollFraction: (fraction: number) => void;
+  focus: () => void;
+}
+
+interface MarkdownEditorProps {
+  value: string;
+  onChange: (next: string) => void;
+  onFocus?: () => void;
+  onCursorChange?: (status: CursorStatus) => void;
+  onScrollFraction?: (fraction: number) => void;
+  onPasteImage?: (file: File) => Promise<void>;
+}
+
+const markdownHighlightStyle = HighlightStyle.define([
+  { tag: t.heading1, fontSize: '1.35em', fontWeight: '700', color: 'rgb(var(--c-slate-100))' },
+  { tag: t.heading2, fontSize: '1.2em', fontWeight: '700', color: 'rgb(var(--c-slate-100))' },
+  { tag: t.heading3, fontSize: '1.1em', fontWeight: '600', color: 'rgb(var(--c-slate-100))' },
+  { tag: [t.heading4, t.heading5, t.heading6], fontWeight: '600', color: 'rgb(var(--c-slate-200))' },
+  { tag: t.strong, fontWeight: '700', color: 'rgb(var(--c-slate-100))' },
+  { tag: t.emphasis, fontStyle: 'italic', color: 'rgb(var(--c-slate-200))' },
+  { tag: t.strikethrough, textDecoration: 'line-through', color: 'rgb(var(--c-slate-500))' },
+  { tag: [t.link, t.url], color: 'rgb(var(--c-accent-400))', textDecoration: 'underline' },
+  { tag: t.monospace, color: 'rgb(var(--c-accent-300))', fontFamily: '"JetBrains Mono", Consolas, monospace' },
+  { tag: t.quote, color: 'rgb(var(--c-slate-400))', fontStyle: 'italic' },
+  { tag: [t.processingInstruction, t.meta, t.punctuation], color: 'rgb(var(--c-slate-500))' },
+  { tag: t.keyword, color: 'rgb(var(--c-accent-400))' },
+  { tag: t.string, color: '#34d399' },
+  { tag: t.comment, color: 'rgb(var(--c-slate-500))', fontStyle: 'italic' },
+  { tag: t.number, color: '#fbbf24' },
+]);
+
+const editorTheme = EditorView.theme({
+  '&': {
+    height: '100%',
+    backgroundColor: 'rgb(var(--c-slate-950))',
+    color: 'rgb(var(--c-slate-200))',
+    fontSize: '14px',
+  },
+  '.cm-scroller': {
+    overflow: 'auto',
+    fontFamily: '"JetBrains Mono", "Pretendard", Consolas, monospace',
+    lineHeight: '1.7',
+    padding: '12px 0',
+  },
+  '.cm-content': {
+    padding: '4px 18px 80px 8px',
+    caretColor: 'rgb(var(--c-accent-400))',
+  },
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: 'rgb(var(--c-accent-400))',
+    borderLeftWidth: '2px',
+  },
+  '.cm-gutters': {
+    backgroundColor: 'rgb(var(--c-slate-950))',
+    color: 'rgb(var(--c-slate-600))',
+    borderRight: '1px solid rgb(var(--c-slate-800) / 0.6)',
+    paddingRight: '4px',
+  },
+  '.cm-activeLineGutter': {
+    backgroundColor: 'rgb(var(--c-slate-900) / 0.7)',
+    color: 'rgb(var(--c-slate-300))',
+  },
+  '.cm-activeLine': {
+    backgroundColor: 'rgb(var(--c-slate-900) / 0.45)',
+  },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': {
+    backgroundColor: 'rgb(var(--c-accent-500) / 0.3)',
+  },
+  '.cm-panels': {
+    backgroundColor: 'rgb(var(--c-slate-900))',
+    color: 'rgb(var(--c-slate-200))',
+    borderTop: '1px solid rgb(var(--c-slate-800))',
+  },
+  '.cm-searchMatch': {
+    backgroundColor: 'rgb(var(--c-accent-500) / 0.35)',
+    outline: '1px solid rgb(var(--c-accent-400) / 0.6)',
+  },
+  '.cm-textfield': {
+    backgroundColor: 'rgb(var(--c-slate-950))',
+    color: 'rgb(var(--c-slate-100))',
+    border: '1px solid rgb(var(--c-slate-700))',
+    borderRadius: '4px',
+    padding: '2px 6px',
+  },
+  '.cm-button': {
+    backgroundImage: 'none',
+    backgroundColor: 'rgb(var(--c-slate-800))',
+    color: 'rgb(var(--c-slate-200))',
+    border: '1px solid rgb(var(--c-slate-700))',
+    borderRadius: '4px',
+    padding: '2px 8px',
+    cursor: 'pointer',
+  },
+  '&.cm-focused': {
+    outline: 'none',
+  },
+});
+
+function runFormat(
+  view: EditorView,
+  prefix: string,
+  suffix = '',
+  placeholderText = '텍스트',
+  linePrefix = false
+) {
+  const { state } = view;
+  const sel = state.selection.main;
+
+  if (linePrefix) {
+    const startLine = state.doc.lineAt(sel.from);
+    const endLine = state.doc.lineAt(sel.to);
+    const changes: { from: number; to: number; insert: string }[] = [];
+    let allHavePrefix = true;
+
+    for (let ln = startLine.number; ln <= endLine.number; ln++) {
+      const lineObj = state.doc.line(ln);
+      if (!lineObj.text.startsWith(prefix)) {
+        allHavePrefix = false;
+        break;
+      }
+    }
+
+    for (let ln = startLine.number; ln <= endLine.number; ln++) {
+      const lineObj = state.doc.line(ln);
+      if (allHavePrefix) {
+        changes.push({ from: lineObj.from, to: lineObj.from + prefix.length, insert: '' });
+      } else {
+        changes.push({ from: lineObj.from, to: lineObj.from, insert: prefix });
+      }
+    }
+
+    view.dispatch({ changes });
+    view.focus();
+    return;
+  }
+
+  const selected = state.sliceDoc(sel.from, sel.to);
+  if (selected) {
+    // Toggle off if already wrapped with prefix & suffix
+    const beforeStart = Math.max(0, sel.from - prefix.length);
+    const afterEnd = Math.min(state.doc.length, sel.to + suffix.length);
+    const beforeText = state.sliceDoc(beforeStart, sel.from);
+    const afterText = state.sliceDoc(sel.to, afterEnd);
+
+    if (
+      prefix &&
+      beforeText === prefix &&
+      afterText === suffix
+    ) {
+      view.dispatch({
+        changes: [
+          { from: beforeStart, to: sel.from, insert: '' },
+          { from: sel.to, to: afterEnd, insert: '' },
+        ],
+        selection: { anchor: beforeStart, head: beforeStart + selected.length },
+      });
+    } else if (
+      prefix &&
+      selected.startsWith(prefix) &&
+      selected.endsWith(suffix) &&
+      selected.length >= prefix.length + suffix.length
+    ) {
+      const inner = selected.slice(prefix.length, selected.length - suffix.length);
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: inner },
+        selection: { anchor: sel.from, head: sel.from + inner.length },
+      });
+    } else {
+      const replacement = `${prefix}${selected}${suffix}`;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: replacement },
+        selection: {
+          anchor: sel.from + prefix.length,
+          head: sel.from + prefix.length + selected.length,
+        },
+      });
+    }
+  } else {
+    const replacement = `${prefix}${placeholderText}${suffix}`;
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: replacement },
+      selection: {
+        anchor: sel.from + prefix.length,
+        head: sel.from + prefix.length + placeholderText.length,
+      },
+    });
+  }
+  view.focus();
+}
+
+export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorProps>(
+  ({ value, onChange, onFocus, onCursorChange, onScrollFraction, onPasteImage }, ref) => {
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const viewRef = useRef<EditorView | null>(null);
+    const onChangeRef = useRef(onChange);
+    const onFocusRef = useRef(onFocus);
+    const onCursorRef = useRef(onCursorChange);
+    const onScrollRef = useRef(onScrollFraction);
+    const onPasteImageRef = useRef(onPasteImage);
+    const syncingScrollRef = useRef(false);
+
+    onChangeRef.current = onChange;
+    onFocusRef.current = onFocus;
+    onCursorRef.current = onCursorChange;
+    onScrollRef.current = onScrollFraction;
+    onPasteImageRef.current = onPasteImage;
+
+    useEffect(() => {
+      const parent = containerRef.current;
+      if (!parent) return;
+
+      const customShortcuts = keymap.of([
+        {
+          key: 'Mod-b',
+          run: (view) => {
+            runFormat(view, '**', '**', '굵은 텍스트');
+            return true;
+          },
+        },
+        {
+          key: 'Mod-i',
+          run: (view) => {
+            runFormat(view, '*', '*', '기울임');
+            return true;
+          },
+        },
+        {
+          key: 'Mod-k',
+          run: (view) => {
+            runFormat(view, '[', '](https://)', '링크 텍스트');
+            return true;
+          },
+        },
+        {
+          key: 'Mod-`',
+          run: (view) => {
+            runFormat(view, '`', '`', 'code');
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-x',
+          run: (view) => {
+            runFormat(view, '~~', '~~', '취소선');
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-h',
+          run: (view) => {
+            runFormat(view, '==', '==', '형광펜 강조');
+            return true;
+          },
+        },
+      ]);
+
+      const domEvents = EditorView.domEventHandlers({
+        focus: () => {
+          onFocusRef.current?.();
+          return false;
+        },
+        paste: (event) => {
+          const items = event.clipboardData?.items;
+          if (!items || !onPasteImageRef.current) return false;
+          for (const item of Array.from(items)) {
+            if (item.type.startsWith('image/')) {
+              const file = item.getAsFile();
+              if (file) {
+                event.preventDefault();
+                void onPasteImageRef.current(file);
+                return true;
+              }
+            }
+          }
+          return false;
+        },
+        drop: (event) => {
+          const files = event.dataTransfer?.files;
+          if (!files || files.length === 0 || !onPasteImageRef.current) return false;
+          const img = Array.from(files).find((f) => f.type.startsWith('image/'));
+          if (img) {
+            event.preventDefault();
+            void onPasteImageRef.current(img);
+            return true;
+          }
+          return false;
+        },
+      });
+
+      const updateListener = EditorView.updateListener.of((update) => {
+        if (update.docChanged) {
+          onChangeRef.current(update.state.doc.toString());
+        }
+        if (update.selectionSet || update.docChanged) {
+          const sel = update.state.selection.main;
+          const lineObj = update.state.doc.lineAt(sel.head);
+          onCursorRef.current?.({
+            line: lineObj.number,
+            col: sel.head - lineObj.from + 1,
+            selectedChars: Math.abs(sel.to - sel.from),
+          });
+        }
+      });
+
+      const state = EditorState.create({
+        doc: value,
+        extensions: [
+          lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightActiveLine(),
+          history(),
+          foldGutter(),
+          bracketMatching(),
+          closeBrackets(),
+          highlightSelectionMatches(),
+          EditorView.lineWrapping,
+          markdown({ base: markdownLanguage, codeLanguages: languages }),
+          syntaxHighlighting(markdownHighlightStyle),
+          editorTheme,
+          cmPlaceholder('# 제목을 입력하고 마크다운으로 공부 내용을 정리해 보세요...'),
+          customShortcuts,
+          keymap.of([
+            ...closeBracketsKeymap,
+            ...defaultKeymap,
+            ...searchKeymap,
+            ...historyKeymap,
+            ...foldKeymap,
+            indentWithTab,
+          ]),
+          domEvents,
+          updateListener,
+        ],
+      });
+
+      const view = new EditorView({ state, parent });
+      viewRef.current = view;
+
+      const scroller = view.scrollDOM;
+      const handleScroll = () => {
+        if (syncingScrollRef.current) return;
+        const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+        if (maxScroll <= 0) return;
+        onScrollRef.current?.(scroller.scrollTop / maxScroll);
+      };
+      scroller.addEventListener('scroll', handleScroll, { passive: true });
+
+      return () => {
+        scroller.removeEventListener('scroll', handleScroll);
+        view.destroy();
+        viewRef.current = null;
+      };
+    }, []);
+
+    // Sync external value changes (e.g., switching notes, AI append, checkbox toggle)
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const currentDoc = view.state.doc.toString();
+      if (currentDoc !== value) {
+        view.dispatch({
+          changes: { from: 0, to: currentDoc.length, insert: value },
+        });
+      }
+    }, [value]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        applyFormat: (prefix, suffix = '', placeholderText = '텍스트', linePrefix = false) => {
+          const view = viewRef.current;
+          if (!view) return;
+          runFormat(view, prefix, suffix, placeholderText, linePrefix);
+        },
+        insertText: (text, selectOffset, selectLength) => {
+          const view = viewRef.current;
+          if (!view) return;
+          const sel = view.state.selection.main;
+          const anchor =
+            selectOffset !== undefined ? sel.from + selectOffset : sel.from + text.length;
+          const head =
+            selectOffset !== undefined && selectLength !== undefined
+              ? anchor + selectLength
+              : anchor;
+          view.dispatch({
+            changes: { from: sel.from, to: sel.to, insert: text },
+            selection: { anchor, head },
+          });
+          view.focus();
+        },
+        scrollToLine: (lineNumber) => {
+          const view = viewRef.current;
+          if (!view) return;
+          const clamped = Math.max(1, Math.min(lineNumber, view.state.doc.lines));
+          const lineObj = view.state.doc.line(clamped);
+          view.dispatch({
+            selection: { anchor: lineObj.from },
+            effects: EditorView.scrollIntoView(lineObj.from, { y: 'start' }),
+          });
+        },
+        getSelectedText: () => {
+          const view = viewRef.current;
+          if (!view) return '';
+          const sel = view.state.selection.main;
+          return view.state.sliceDoc(sel.from, sel.to).trim();
+        },
+        openSearch: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          openSearchPanel(view);
+        },
+        setScrollFraction: (fraction) => {
+          const view = viewRef.current;
+          if (!view) return;
+          const scroller = view.scrollDOM;
+          const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+          if (maxScroll <= 0) return;
+          syncingScrollRef.current = true;
+          scroller.scrollTop = fraction * maxScroll;
+          requestAnimationFrame(() => {
+            syncingScrollRef.current = false;
+          });
+        },
+        focus: () => {
+          viewRef.current?.focus();
+        },
+      }),
+      []
+    );
+
+    return <div ref={containerRef} className="h-full w-full overflow-hidden" />;
+  }
+);

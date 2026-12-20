@@ -8,7 +8,27 @@ export default defineConfig({
       output: {
         manualChunks: {
           'react-vendor': ['react', 'react-dom'],
-          'markdown-vendor': ['react-markdown', 'remark-gfm', 'remark-breaks', 'rehype-raw', 'rehype-sanitize'],
+          'editor-vendor': [
+            '@codemirror/state',
+            '@codemirror/view',
+            '@codemirror/commands',
+            '@codemirror/language',
+            '@codemirror/lang-markdown',
+            '@codemirror/language-data',
+            '@codemirror/search',
+            '@codemirror/autocomplete',
+            '@lezer/highlight',
+          ],
+          'markdown-vendor': [
+            'react-markdown',
+            'remark-gfm',
+            'remark-breaks',
+            'remark-math',
+            'rehype-raw',
+            'rehype-sanitize',
+            'rehype-katex',
+            'rehype-highlight',
+          ],
           'icons-vendor': ['lucide-react'],
         },
       },

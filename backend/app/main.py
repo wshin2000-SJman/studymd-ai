@@ -59,7 +59,8 @@ class SecurityMiddleware:
                 await resp(scope, receive, send)
                 return
 
-            if path not in ("/api/health", "/api/session"):
+            is_asset_get = method == "GET" and path.startswith("/api/notes/assets/")
+            if path not in ("/api/health", "/api/session") and not is_asset_get:
                 provided = headers.get("x-studymd-token", "")
                 if not provided or not hmac.compare_digest(provided, APP_SESSION_TOKEN):
                     resp = JSONResponse({"detail": "유효한 세션 토큰이 필요합니다."}, status_code=401)

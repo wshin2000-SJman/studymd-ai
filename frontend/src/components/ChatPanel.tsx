@@ -1,6 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   Send,
   FilePlus2,
@@ -12,6 +10,7 @@ import {
   BookOpen,
   Settings2,
 } from 'lucide-react';
+import { RichMarkdown } from './RichMarkdown';
 import { streamChat } from '../api/client';
 import type { ChatMessage } from '../types';
 
@@ -24,9 +23,23 @@ interface ChatPanelProps {
   onOpenSettings: () => void;
 }
 
-const REMARK_PLUGINS = [remarkGfm];
 const MAX_STORED_MESSAGES = 50;
 const CHAT_STORAGE_PREFIX = 'studymd_chat_history:';
+
+export function migrateChatHistory(oldNotePath: string, newNotePath: string): void {
+  if (!oldNotePath || !newNotePath || oldNotePath === newNotePath) return;
+  try {
+    const oldKey = `${CHAT_STORAGE_PREFIX}${oldNotePath}`;
+    const newKey = `${CHAT_STORAGE_PREFIX}${newNotePath}`;
+    const existing = localStorage.getItem(oldKey);
+    if (existing !== null) {
+      localStorage.setItem(newKey, existing);
+      localStorage.removeItem(oldKey);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function getStorageKey(notePath: string | null): string {
   return `${CHAT_STORAGE_PREFIX}${notePath || '__default__'}`;
@@ -152,12 +165,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             <p className="whitespace-pre-wrap">{message.content}</p>
           ) : (
             <div className="prose prose-invert prose-xs max-w-none prose-p:my-1.5 prose-pre:bg-slate-900 prose-code:text-indigo-300">
-              <ReactMarkdown
-                remarkPlugins={REMARK_PLUGINS}
-                components={MARKDOWN_COMPONENTS}
-              >
-                {message.content || (showThinking ? '생각 중...' : '')}
-              </ReactMarkdown>
+              <RichMarkdown content={message.content || (showThinking ? '생각 중...' : '')} />
             </div>
           )}
         </div>
@@ -526,7 +534,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   handleSend();
                 }

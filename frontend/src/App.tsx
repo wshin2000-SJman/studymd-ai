@@ -31,14 +31,21 @@ import {
 } from './api/client';
 import { Sidebar } from './components/Sidebar';
 import { NoteWorkspace } from './components/NoteWorkspace';
-import { ChatPanel } from './components/ChatPanel';
+import { ChatPanel, migrateChatHistory } from './components/ChatPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
   extractToc,
   findSurroundingContext,
 } from './utils/markdown';
-import type { AppSettings, InsertMode, NoteSummary, TocItem } from './types';
+import type {
+  AppSettings,
+  FollowUpSelection,
+  InsertMode,
+  NoteSummary,
+  SearchMatch,
+  TocItem,
+} from './types';
 
 const FollowUpModal = lazy(() =>
   import('./components/FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
@@ -63,7 +70,7 @@ export default function App() {
   const [mobileTab, setMobileTab] = useState<'sidebar' | 'note' | 'chat'>('note');
 
   const [showSettings, setShowSettings] = useState(false);
-  const [followUpText, setFollowUpText] = useState<string | null>(null);
+  const [followUpSelection, setFollowUpSelection] = useState<FollowUpSelection | null>(null);
   const [jumpTarget, setJumpTarget] = useState<TocItem | null>(null);
 
   const isDirty = content !== savedContent;
@@ -315,6 +322,27 @@ export default function App() {
     [loadNoteByPath, showToast]
   );
 
+  const handleRenameNote = useCallback(
+    async (oldPath: string, newName: string) => {
+      try {
+        if (activeNotePathRef.current === oldPath && isDirtyRef.current) {
+          await handleSaveNote();
+        }
+        const renamed = await renameNote(oldPath, newName);
+        migrateChatHistory(oldPath, renamed.path);
+        await refreshNotes(false);
+        if (activeNotePathRef.current === oldPath) {
+          setActiveNotePath(renamed.path);
+          setActiveNoteName(renamed.name);
+        }
+        showToast(`노트 이름을 '${renamed.name}.md'(으)로 변경했습니다.`);
+      } catch (err) {
+        showToast(`이름 변경 실패: ${(err as Error).message}`);
+      }
+    },
+    [handleSaveNote, refreshNotes, showToast]
+  );
+
   const handleMoveNote = useCallback(
     async (notePath: string, targetFolder: string) => {
       const fileName = notePath.includes('/')
@@ -328,6 +356,7 @@ export default function App() {
           await handleSaveNote();
         }
         const moved = await renameNote(notePath, newPath);
+        migrateChatHistory(notePath, moved.path);
         await refreshNotes(false);
         if (activeNotePathRef.current === notePath) {
           setActiveNotePath(moved.path);
@@ -343,6 +372,14 @@ export default function App() {
       }
     },
     [handleSaveNote, refreshNotes, showToast]
+  );
+
+  const handleJumpToSearchMatch = useCallback(
+    async (match: SearchMatch) => {
+      await handleSelectNote(match.path);
+      setJumpTarget({ id: '', level: 1, text: match.snippet, line: match.line });
+    },
+    [handleSelectNote]
   );
 
   const handleAppendToNote = useCallback(
@@ -361,16 +398,16 @@ export default function App() {
 
   const handleApplyFollowUp = useCallback(
     async (question: string, answer: string, mode: InsertMode) => {
-      if (!followUpText) return;
+      if (!followUpSelection) return;
       const { updatedMarkdown, footnoteNumber } = applyFollowUpToMarkdown(
         contentRef.current,
-        followUpText,
+        followUpSelection,
         question,
         answer,
         mode
       );
       setContent(updatedMarkdown);
-      setFollowUpText(null);
+      setFollowUpSelection(null);
       await handleSaveNote(updatedMarkdown);
       showToast(
         mode === 'footnote'
@@ -378,7 +415,7 @@ export default function App() {
           : '추가 질문 답변을 선택한 위치 아래에 삽입했습니다.'
       );
     },
-    [followUpText, handleSaveNote, showToast]
+    [followUpSelection, handleSaveNote, showToast]
   );
 
   const handleRefreshNotes = useCallback(() => {
@@ -394,8 +431,8 @@ export default function App() {
     handleSaveNote();
   }, [handleSaveNote]);
 
-  const handleAskFollowUp = useCallback((selected: string) => {
-    setFollowUpText(selected);
+  const handleAskFollowUp = useCallback((selection: FollowUpSelection) => {
+    setFollowUpSelection(selection);
   }, []);
 
   const handleOpenSettings = useCallback(() => {
@@ -463,12 +500,14 @@ export default function App() {
             notesDir={settings?.notes_dir || ''}
             onSelectNote={handleSelectNote}
             onCreateNote={handleCreateNote}
+            onRenameNote={handleRenameNote}
             onDeleteNote={handleDeleteNote}
             onCreateFolder={handleCreateFolder}
             onDeleteFolder={handleDeleteFolder}
             onMoveNote={handleMoveNote}
             onRefreshNotes={handleRefreshNotes}
             onJumpToHeading={handleJumpToHeading}
+            onJumpToSearchMatch={handleJumpToSearchMatch}
           />
         </div>
 
@@ -492,6 +531,7 @@ export default function App() {
               onChangeContent={setContent}
               onSave={handleSaveCurrent}
               onAskFollowUp={handleAskFollowUp}
+              onNotify={showToast}
             />
           </ErrorBoundary>
         </div>
@@ -548,14 +588,14 @@ export default function App() {
       </nav>
 
       {/* Follow-up Modal (Lazy-loaded) */}
-      {followUpText && (
+      {followUpSelection && (
         <Suspense fallback={null}>
           <FollowUpModal
-            selectedText={followUpText}
-            surroundingContext={findSurroundingContext(content, followUpText)}
+            selectedText={followUpSelection.text}
+            surroundingContext={findSurroundingContext(content, followUpSelection)}
             noteTitle={activeNoteName}
             activeModel={activeModel}
-            onClose={() => setFollowUpText(null)}
+            onClose={() => setFollowUpSelection(null)}
             onApply={handleApplyFollowUp}
           />
         </Suspense>

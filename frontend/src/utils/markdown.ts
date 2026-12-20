@@ -1,4 +1,4 @@
-import type { InsertMode, TocItem } from '../types';
+import type { FollowUpSelection, InsertMode, TocItem } from '../types';
 
 export function slugifyHeading(text: string): string {
   return text
@@ -24,7 +24,7 @@ export function extractToc(markdown: string): TocItem[] {
     }
     if (inCodeFence) continue;
 
-    const match = line.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+    const match = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
     if (match) {
       const level = match[1].length;
       const rawText = match[2].replace(/\[\^\d+\]/g, '').trim();
@@ -83,30 +83,122 @@ export function getNextFootnoteNumber(markdown: string): number {
   return maxNum + 1;
 }
 
-export function findSurroundingContext(markdown: string, selectedText: string, radius = 700): string {
-  const idx = markdown.indexOf(selectedText);
-  if (idx === -1) {
+function stripInlineMd(s: string): string {
+  return s
+    .replace(/[*_`~=]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Locates the exact [start, end] range of a user's selection in raw Markdown,
+ * using surrounding prefix/suffix context to disambiguate repeated terms
+ * and tolerating inline Markdown markers (**bold**, `code`, ==mark==).
+ */
+export function findSelectionRange(
+  markdown: string,
+  selection: FollowUpSelection
+): { start: number; end: number } | null {
+  const cleanSelected = selection.text.trim();
+  if (!cleanSelected) return null;
+
+  const candidates: { start: number; end: number }[] = [];
+
+  // 1. Collect all exact matches
+  let searchFrom = 0;
+  while (searchFrom < markdown.length) {
+    const idx = markdown.indexOf(cleanSelected, searchFrom);
+    if (idx === -1) break;
+    candidates.push({ start: idx, end: idx + cleanSelected.length });
+    searchFrom = idx + 1;
+  }
+
+  // 2. If no exact match (e.g. selection spans **bold** or `code`), build a Markdown-tolerant regex
+  if (candidates.length === 0 && cleanSelected.length <= 240) {
+    const tokens = cleanSelected.split(/\s+/).filter(Boolean).map(escapeRegExp);
+    if (tokens.length > 0) {
+      const pattern = tokens.join('[*_`~=\\s]{1,8}');
+      try {
+        const re = new RegExp(pattern, 'g');
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(markdown)) !== null) {
+          candidates.push({ start: m.index, end: m.index + m[0].length });
+          if (candidates.length >= 20) break;
+        }
+      } catch {
+        // ignore regex issues
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+
+  // Disambiguate using prefix/suffix context
+  const normPrefix = stripInlineMd(selection.prefix || '');
+  const normSuffix = stripInlineMd(selection.suffix || '');
+
+  let best = candidates[0];
+  let bestScore = -1;
+
+  for (const cand of candidates) {
+    let score = 0;
+    const before = stripInlineMd(markdown.slice(Math.max(0, cand.start - 80), cand.start));
+    const after = stripInlineMd(markdown.slice(cand.end, Math.min(markdown.length, cand.end + 80)));
+
+    if (normPrefix) {
+      const tail = normPrefix.slice(-24);
+      if (tail && before.endsWith(tail)) score += 10;
+      else if (tail && before.includes(tail.slice(-12))) score += 4;
+    }
+    if (normSuffix) {
+      const head = normSuffix.slice(0, 24);
+      if (head && after.startsWith(head)) score += 10;
+      else if (head && after.includes(head.slice(0, 12))) score += 4;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+
+  return best;
+}
+
+export function findSurroundingContext(
+  markdown: string,
+  selection: FollowUpSelection,
+  radius = 700
+): string {
+  const range = findSelectionRange(markdown, selection);
+  if (!range) {
     return markdown.slice(0, radius * 2);
   }
-  const start = Math.max(0, idx - radius);
-  const end = Math.min(markdown.length, idx + selectedText.length + radius);
+  const start = Math.max(0, range.start - radius);
+  const end = Math.min(markdown.length, range.end + radius);
   return markdown.slice(start, end);
 }
 
 /**
  * Inserts a follow-up answer into the Markdown document either:
- * - immediately below the paragraph containing `selectedText` (as `<details>` or blockquote callout)
+ * - immediately below the paragraph containing the selection (as `<details>` or blockquote callout)
  * - or as a standard Markdown footnote (`[^N]` after the selected phrase + `[^N]: ...` at the bottom)
  */
 export function applyFollowUpToMarkdown(
   markdown: string,
-  selectedText: string,
+  selection: FollowUpSelection,
   question: string,
   answer: string,
   mode: InsertMode
 ): { updatedMarkdown: string; footnoteNumber?: number } {
   const cleanAnswer = answer.trim();
-  const cleanSelected = selectedText.trim();
+  const cleanSelected = selection.text.trim();
+  const range = findSelectionRange(markdown, selection);
 
   if (mode === 'footnote') {
     const num = getNextFootnoteNumber(markdown);
@@ -118,9 +210,12 @@ export function applyFollowUpToMarkdown(
     const footnoteDef = `[^${num}]: **${cleanSelected}** — ${singleLineOrIndented}`;
 
     let updated = markdown;
-    const idx = cleanSelected ? updated.indexOf(cleanSelected) : -1;
-    if (idx !== -1) {
-      const insertPos = idx + cleanSelected.length;
+    if (range) {
+      // Advance past closing inline formatting markers (**, *, `, ==) if right after range.end
+      let insertPos = range.end;
+      while (insertPos < updated.length && /[*_`~=]/.test(updated[insertPos])) {
+        insertPos += 1;
+      }
       updated = `${updated.slice(0, insertPos)}${refTag}${updated.slice(insertPos)}`;
     } else {
       updated = `${updated.trimEnd()} ${refTag}`;
@@ -138,7 +233,6 @@ export function applyFollowUpToMarkdown(
     return { updatedMarkdown: updated, footnoteNumber: num };
   }
 
-  // Insert below the paragraph containing selectedText
   const escapeHtml = (s: string) =>
     s
       .replace(/&/g, '&amp;')
@@ -159,16 +253,14 @@ export function applyFollowUpToMarkdown(
       .split(/\r?\n/)
       .map((line) => `> ${line}`)
       .join('\n');
-    block = `\n> **[추가 질문] ${summaryTitle}**\n>\n${quoted}\n`;
+    block = `\n> [!note] ${summaryTitle}\n${quoted}\n`;
   }
 
-  const idx = cleanSelected ? markdown.indexOf(cleanSelected) : -1;
-  if (idx === -1) {
+  if (!range) {
     return { updatedMarkdown: `${markdown.trimEnd()}\n${block}\n` };
   }
 
-  // Find end of current paragraph (double newline or end of line)
-  const afterIdx = idx + cleanSelected.length;
+  const afterIdx = range.end;
   const nextBlankLine = markdown.indexOf('\n\n', afterIdx);
   const nextLineEnd = markdown.indexOf('\n', afterIdx);
   const insertPos =

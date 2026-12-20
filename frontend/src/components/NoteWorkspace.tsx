@@ -1,9 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkBreaks from 'remark-breaks';
-import rehypeRaw from 'rehype-raw';
-import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Eye,
   Code2,
@@ -15,43 +10,26 @@ import {
   X,
   Bold,
   Italic,
+  Strikethrough,
+  Highlighter,
+  Link2,
   List,
   ListOrdered,
   CheckSquare,
   Quote,
   Code,
+  Terminal,
+  Sigma,
   Table,
+  ImagePlus,
+  Search,
 } from 'lucide-react';
-import { extractFootnotes, slugifyHeading } from '../utils/markdown';
+import { uploadNoteAsset } from '../api/client';
+import { extractFootnotes } from '../utils/markdown';
 import { ErrorBoundary } from './ErrorBoundary';
-import type { TocItem } from '../types';
-
-const SANITIZE_SCHEMA = {
-  ...defaultSchema,
-  tagNames: [
-    ...(defaultSchema.tagNames || []),
-    'details',
-    'summary',
-    'section',
-  ],
-  attributes: {
-    ...(defaultSchema.attributes || {}),
-    details: ['open'],
-    a: [
-      ...(defaultSchema.attributes?.a || []),
-      'dataFootnoteRef',
-      'dataFootnoteBackref',
-      'ariaDescribedBy',
-    ],
-    section: ['dataFootnotes', 'className'],
-  },
-};
-
-const REMARK_PLUGINS = [remarkGfm, remarkBreaks];
-const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
-  rehypeRaw,
-  [rehypeSanitize, SANITIZE_SCHEMA],
-];
+import { MarkdownEditor, type CursorStatus, type MarkdownEditorHandle } from './MarkdownEditor';
+import { RichMarkdown } from './RichMarkdown';
+import type { FollowUpSelection, TocItem } from '../types';
 
 interface NoteWorkspaceProps {
   noteName: string;
@@ -61,23 +39,11 @@ interface NoteWorkspaceProps {
   jumpTarget: TocItem | null;
   onChangeContent: (next: string) => void;
   onSave: () => void;
-  onAskFollowUp: (selectedText: string) => void;
+  onAskFollowUp: (selection: FollowUpSelection) => void;
+  onNotify?: (message: string) => void;
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
-
-function getTextFromChildren(children: React.ReactNode): string {
-  if (typeof children === 'string' || typeof children === 'number') {
-    return String(children);
-  }
-  if (Array.isArray(children)) {
-    return children.map(getTextFromChildren).join('');
-  }
-  if (React.isValidElement(children) && children.props?.children) {
-    return getTextFromChildren(children.props.children);
-  }
-  return '';
-}
 
 export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   noteName,
@@ -88,10 +54,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onChangeContent,
   onSave,
   onAskFollowUp,
+  onNotify,
 }) => {
-  const [viewMode, setViewMode] = useState<ViewMode>('preview');
+  const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [selectionPopup, setSelectionPopup] = useState<{
-    text: string;
+    selection: FollowUpSelection;
     x: number;
     y: number;
   } | null>(null);
@@ -106,36 +73,71 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   });
   const [customRows, setCustomRows] = useState(3);
   const [customCols, setCustomCols] = useState(3);
+  const [cursorStatus, setCursorStatus] = useState<CursorStatus>({
+    line: 1,
+    col: 1,
+    selectedChars: 0,
+  });
 
   const previewRef = useRef<HTMLDivElement | null>(null);
-  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<MarkdownEditorHandle | null>(null);
+  const tablePickerRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contentRef = useRef(content);
+  const syncingPreviewScrollRef = useRef(false);
   contentRef.current = content;
 
   const deferredContent = useDeferredValue(content);
-  const footnotesMap = useMemo(
-    () => extractFootnotes(deferredContent),
-    [deferredContent]
-  );
+  const footnotesMap = useMemo(() => extractFootnotes(deferredContent), [deferredContent]);
 
-  // Handle Ctrl+S
+  // Document statistics for status bar
+  const docStats = useMemo(() => {
+    const charsWithSpaces = deferredContent.length;
+    const charsNoSpaces = deferredContent.replace(/\s/g, '').length;
+    const words = deferredContent.trim() ? deferredContent.trim().split(/\s+/).length : 0;
+    const readMinutes = Math.max(1, Math.ceil(charsNoSpaces / 450));
+    return { charsWithSpaces, charsNoSpaces, words, readMinutes };
+  }, [deferredContent]);
+
+  // Global keyboard shortcuts: Ctrl+S, Ctrl+E (cycle view mode), Escape (dismiss popovers)
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         onSave();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        setViewMode((prev) =>
+          prev === 'preview' ? 'split' : prev === 'split' ? 'edit' : 'preview'
+        );
+      } else if (e.key === 'Escape') {
+        setShowTablePicker(false);
+        setActiveFootnote(null);
+        setSelectionPopup(null);
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, [onSave]);
 
-  // Jump to TOC heading
+  // Close table picker on outside click
+  useEffect(() => {
+    if (!showTablePicker) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (tablePickerRef.current && !tablePickerRef.current.contains(e.target as Node)) {
+        setShowTablePicker(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showTablePicker]);
+
+  // Jump to TOC heading or search result line
   useEffect(() => {
     if (!jumpTarget) return;
     if (viewMode === 'preview' || viewMode === 'split') {
       const container = previewRef.current;
-      if (container) {
+      if (container && jumpTarget.id) {
         const el = container.querySelector(`[data-heading-id="${CSS.escape(jumpTarget.id)}"]`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -143,18 +145,35 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       }
     }
     if (viewMode === 'edit' || viewMode === 'split') {
-      const textarea = editorRef.current;
-      if (textarea) {
-        const lines = contentRef.current.split('\n');
-        let charPos = 0;
-        for (let i = 0; i < Math.min(jumpTarget.line - 1, lines.length); i++) {
-          charPos += lines[i].length + 1;
-        }
-        textarea.focus();
-        textarea.setSelectionRange(charPos, charPos);
-      }
+      editorRef.current?.scrollToLine(jumpTarget.line);
     }
   }, [jumpTarget, viewMode]);
+
+  // Split-view bidirectional scroll sync
+  const handleEditorScrollFraction = useCallback(
+    (fraction: number) => {
+      if (viewMode !== 'split') return;
+      const preview = previewRef.current;
+      if (!preview) return;
+      const maxScroll = preview.scrollHeight - preview.clientHeight;
+      if (maxScroll <= 0) return;
+      syncingPreviewScrollRef.current = true;
+      preview.scrollTop = fraction * maxScroll;
+      requestAnimationFrame(() => {
+        syncingPreviewScrollRef.current = false;
+      });
+    },
+    [viewMode]
+  );
+
+  const handlePreviewScroll = useCallback(() => {
+    if (viewMode !== 'split' || syncingPreviewScrollRef.current) return;
+    const preview = previewRef.current;
+    if (!preview) return;
+    const maxScroll = preview.scrollHeight - preview.clientHeight;
+    if (maxScroll <= 0) return;
+    editorRef.current?.setScrollFraction(preview.scrollTop / maxScroll);
+  }, [viewMode]);
 
   const handlePreviewMouseUp = () => {
     const sel = window.getSelection();
@@ -163,7 +182,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       return;
     }
     const text = sel.toString().trim();
-    if (!text || text.length < 1) {
+    if (!text) {
       setSelectionPopup(null);
       return;
     }
@@ -174,153 +193,56 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     }
     const range = sel.getRangeAt(0);
     const rect = range.getBoundingClientRect();
+
+    // Capture surrounding text from the containing block for accurate repeated-term matching
+    let prefix = '';
+    let suffix = '';
+    try {
+      const startContainer = range.startContainer;
+      const endContainer = range.endContainer;
+      if (startContainer.nodeType === Node.TEXT_NODE && startContainer.textContent) {
+        prefix = startContainer.textContent.slice(Math.max(0, range.startOffset - 40), range.startOffset);
+      }
+      if (endContainer.nodeType === Node.TEXT_NODE && endContainer.textContent) {
+        suffix = endContainer.textContent.slice(range.endOffset, range.endOffset + 40);
+      }
+    } catch {
+      // ignore DOM range extraction errors
+    }
+
     setSelectionPopup({
-      text,
+      selection: { text, prefix, suffix },
       x: Math.min(window.innerWidth - 180, Math.max(16, rect.left + rect.width / 2)),
       y: Math.max(60, rect.top - 44),
     });
   };
 
   const handleEditorAskSelection = () => {
-    const textarea = editorRef.current;
-    if (!textarea) return;
-    const selected = content.slice(textarea.selectionStart, textarea.selectionEnd).trim();
-    if (!selected) return;
-    onAskFollowUp(selected);
+    const selected = editorRef.current?.getSelectedText() || '';
+    if (!selected) {
+      onNotify?.('편집기에서 질문할 단어나 문장을 먼저 드래그해 주세요.');
+      return;
+    }
+    onAskFollowUp({ text: selected });
   };
 
-  const applyFormat = (
-    prefix: string,
-    suffix = '',
-    placeholder = '텍스트',
-    linePrefix = false
-  ) => {
-    const textarea = editorRef.current;
-    if (!textarea) return;
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
-    const selected = content.slice(start, end);
-
-    let nextContent: string;
-    let nextStart: number;
-    let nextEnd: number;
-
-    if (linePrefix) {
-      const lineStart = content.lastIndexOf('\n', start - 1) + 1;
-      nextContent = content.slice(0, lineStart) + prefix + content.slice(lineStart);
-      nextStart = start + prefix.length;
-      nextEnd = end + prefix.length;
-    } else if (selected) {
-      nextContent =
-        content.slice(0, start) + prefix + selected + suffix + content.slice(end);
-      nextStart = start + prefix.length;
-      nextEnd = start + prefix.length + selected.length;
-    } else {
-      nextContent =
-        content.slice(0, start) + prefix + placeholder + suffix + content.slice(end);
-      nextStart = start + prefix.length;
-      nextEnd = start + prefix.length + placeholder.length;
-    }
-
-    onChangeContent(nextContent);
-    requestAnimationFrame(() => {
-      textarea.focus();
-      textarea.setSelectionRange(nextStart, nextEnd);
-    });
-  };
-
-  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const textarea = editorRef.current;
-    if (!textarea) return;
-
-    if (e.key === 'Escape') {
-      setSelectionPopup(null);
-      return;
-    }
-
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
-      e.preventDefault();
-      applyFormat('**', '**', '굵은 텍스트');
-      return;
-    }
-
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
-      e.preventDefault();
-      applyFormat('*', '*', '기울임 텍스트');
-      return;
-    }
-
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-      onChangeContent(next);
-      requestAnimationFrame(() => {
-        textarea.setSelectionRange(start + 2, start + 2);
-      });
-      return;
-    }
-
-    // Auto-continue Markdown lists on Enter
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      if (start !== end) return;
-      const lineStart = content.lastIndexOf('\n', start - 1) + 1;
-      const currentLine = content.slice(lineStart, start);
-
-      const taskMatch = currentLine.match(/^(\s*[-*]\s\[[ xX]\]\s)(.*)$/);
-      const bulletMatch = currentLine.match(/^(\s*[-*]\s)(.*)$/);
-      const numMatch = currentLine.match(/^(\s*)(\d+)\.\s(.*)$/);
-
-      if (taskMatch) {
-        e.preventDefault();
-        if (!taskMatch[2].trim()) {
-          const next = content.slice(0, lineStart) + content.slice(start);
-          onChangeContent(next);
-          requestAnimationFrame(() => textarea.setSelectionRange(lineStart, lineStart));
+  const handleImageUpload = useCallback(
+    async (file: File) => {
+      try {
+        onNotify?.('이미지 업로드 중...');
+        const uploaded = await uploadNoteAsset(file);
+        if (editorRef.current) {
+          editorRef.current.insertText(`\n${uploaded.markdown}\n`);
         } else {
-          const indent = taskMatch[1].replace(/\[[xX]\]/, '[ ]');
-          const insert = `\n${indent}`;
-          const next = content.slice(0, start) + insert + content.slice(end);
-          onChangeContent(next);
-          requestAnimationFrame(() =>
-            textarea.setSelectionRange(start + insert.length, start + insert.length)
-          );
+          onChangeContent(`${contentRef.current.trimEnd()}\n\n${uploaded.markdown}\n`);
         }
-      } else if (bulletMatch) {
-        e.preventDefault();
-        if (!bulletMatch[2].trim()) {
-          const next = content.slice(0, lineStart) + content.slice(start);
-          onChangeContent(next);
-          requestAnimationFrame(() => textarea.setSelectionRange(lineStart, lineStart));
-        } else {
-          const insert = `\n${bulletMatch[1]}`;
-          const next = content.slice(0, start) + insert + content.slice(end);
-          onChangeContent(next);
-          requestAnimationFrame(() =>
-            textarea.setSelectionRange(start + insert.length, start + insert.length)
-          );
-        }
-      } else if (numMatch) {
-        e.preventDefault();
-        if (!numMatch[3].trim()) {
-          const next = content.slice(0, lineStart) + content.slice(start);
-          onChangeContent(next);
-          requestAnimationFrame(() => textarea.setSelectionRange(lineStart, lineStart));
-        } else {
-          const nextNum = parseInt(numMatch[2], 10) + 1;
-          const insert = `\n${numMatch[1]}${nextNum}. `;
-          const next = content.slice(0, start) + insert + content.slice(end);
-          onChangeContent(next);
-          requestAnimationFrame(() =>
-            textarea.setSelectionRange(start + insert.length, start + insert.length)
-          );
-        }
+        onNotify?.('이미지를 노트에 삽입했습니다.');
+      } catch (err) {
+        onNotify?.(`이미지 업로드 실패: ${(err as Error).message}`);
       }
-    }
-  };
+    },
+    [onChangeContent, onNotify]
+  );
 
   const handleExportMd = () => {
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
@@ -343,68 +265,60 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     );
     const tableMd = `\n${header}\n${divider}\n${bodyRows.join('\n')}\n\n`;
 
-    const textarea = editorRef.current;
-    if (!textarea) {
+    if (editorRef.current) {
+      editorRef.current.insertText(tableMd, 3, 3);
+    } else {
       onChangeContent(`${content.trimEnd()}\n${tableMd}`);
-      setShowTablePicker(false);
-      return;
     }
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
-    const next = `${content.slice(0, start)}${tableMd}${content.slice(end)}`;
-    onChangeContent(next);
     setShowTablePicker(false);
-    requestAnimationFrame(() => {
-      textarea.focus();
-      const cursorPos = start + 3; // inside "열 1"
-      textarea.setSelectionRange(cursorPos, cursorPos + 3);
-    });
   };
 
-  const toggleTaskCheckbox = (targetIndex: number) => {
-    const lines = contentRef.current.split(/\r?\n/);
-    let inFence = false;
-    let currentIdx = 0;
-    let changed = false;
+  const toggleTaskCheckbox = useCallback(
+    (targetIndex: number) => {
+      const lines = contentRef.current.split(/\r?\n/);
+      let inFence = false;
+      let currentIdx = 0;
+      let changed = false;
 
-    for (let i = 0; i < lines.length; i++) {
-      if (/^\s*(```|~~~)/.test(lines[i])) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence) continue;
-
-      const match = lines[i].match(/^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\](.*)$/);
-      if (match) {
-        if (currentIdx === targetIndex) {
-          const nextMark = match[2].toLowerCase() === 'x' ? ' ' : 'x';
-          lines[i] = `${match[1]}[${nextMark}]${match[3]}`;
-          changed = true;
-          break;
+      for (let i = 0; i < lines.length; i++) {
+        if (/^\s*(```|~~~)/.test(lines[i])) {
+          inFence = !inFence;
+          continue;
         }
-        currentIdx += 1;
+        if (inFence) continue;
+
+        const match = lines[i].match(/^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\](.*)$/);
+        if (match) {
+          if (currentIdx === targetIndex) {
+            const nextMark = match[2].toLowerCase() === 'x' ? ' ' : 'x';
+            lines[i] = `${match[1]}[${nextMark}]${match[3]}`;
+            changed = true;
+            break;
+          }
+          currentIdx += 1;
+        }
       }
-    }
 
-    if (changed) {
-      onChangeContent(lines.join('\n'));
-    }
-  };
+      if (changed) {
+        onChangeContent(lines.join('\n'));
+      }
+    },
+    [onChangeContent]
+  );
 
-  // Track heading slug duplicates and task checkbox indices per render
-  const slugCount: Record<string, number> = {};
-  let checkboxRenderIndex = 0;
-  const nextHeadingId = (rawChildren: React.ReactNode) => {
-    const plain = getTextFromChildren(rawChildren).replace(/\[\^\d+\]/g, '').trim();
-    const base = slugifyHeading(plain) || 'heading';
-    const count = slugCount[base] || 0;
-    slugCount[base] = count + 1;
-    return count === 0 ? base : `${base}-${count}`;
-  };
+  const handleFootnoteClick = useCallback(
+    (fnKey: string) => {
+      const body = footnotesMap[fnKey];
+      if (body) {
+        setActiveFootnote({ key: fnKey, body });
+      }
+    },
+    [footnotesMap]
+  );
 
   return (
     <section className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-950">
-      {/* Toolbar */}
+      {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/50 px-4 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <h1 className="truncate text-sm font-semibold text-slate-100">
@@ -413,12 +327,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
             .md
           </span>
-          {isDirty && (
-            <span className="text-[11px] text-amber-400">● 수정됨</span>
-          )}
-          {isSaving && (
-            <span className="text-[11px] text-indigo-400">저장 중...</span>
-          )}
+          {isDirty && <span className="text-[11px] text-amber-400">● 수정됨</span>}
+          {isSaving && <span className="text-[11px] text-indigo-400">저장 중...</span>}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -427,6 +337,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <button
               type="button"
               onClick={() => setViewMode('preview')}
+              title="미리보기 (Ctrl+E)"
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                 viewMode === 'preview'
                   ? 'bg-indigo-600 text-white'
@@ -439,6 +350,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <button
               type="button"
               onClick={() => setViewMode('split')}
+              title="분할 보기 (Ctrl+E)"
               className={`hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition sm:inline-flex ${
                 viewMode === 'split'
                   ? 'bg-indigo-600 text-white'
@@ -451,6 +363,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <button
               type="button"
               onClick={() => setViewMode('edit')}
+              title="편집 모드 (Ctrl+E)"
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                 viewMode === 'edit'
                   ? 'bg-indigo-600 text-white'
@@ -495,18 +408,22 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
         </div>
       </div>
 
-      {/* Hint bar in preview mode */}
-      {viewMode !== 'edit' && (
-        <div className="flex items-center justify-between border-b border-slate-900 bg-slate-950/80 px-4 py-1 text-[11px] text-slate-500">
-          <span>
-            💡 궁금한 단어나 문장을 드래그하면 <strong className="text-indigo-400">추가 질문 → 아래 삽입 또는 주석(각주)</strong>으로 바로 반영할 수 있습니다.
-          </span>
-        </div>
-      )}
+      {/* Hidden image file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleImageUpload(file);
+          e.target.value = '';
+        }}
+      />
 
       {/* Workspace panes */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Markdown Editor */}
+        {/* CodeMirror 6 Markdown Editor */}
         {(viewMode === 'edit' || viewMode === 'split') && (
           <div
             className={`flex h-full flex-col ${
@@ -517,7 +434,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <div className="flex flex-wrap items-center gap-0.5 border-b border-slate-800 bg-slate-900/40 px-2.5 py-1 text-slate-400">
               <button
                 type="button"
-                onClick={() => applyFormat('# ', '', '제목 1', true)}
+                onClick={() => editorRef.current?.applyFormat('# ', '', '제목 1', true)}
                 title="제목 1 (# )"
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
@@ -525,7 +442,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('## ', '', '제목 2', true)}
+                onClick={() => editorRef.current?.applyFormat('## ', '', '제목 2', true)}
                 title="제목 2 (## )"
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
@@ -533,7 +450,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('### ', '', '제목 3', true)}
+                onClick={() => editorRef.current?.applyFormat('### ', '', '제목 3', true)}
                 title="제목 3 (### )"
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
@@ -542,7 +459,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <span className="mx-1 h-3.5 w-px bg-slate-800" />
               <button
                 type="button"
-                onClick={() => applyFormat('**', '**', '굵은 텍스트')}
+                onClick={() => editorRef.current?.applyFormat('**', '**', '굵은 텍스트')}
                 title="굵게 (Ctrl+B)"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
@@ -550,16 +467,48 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('*', '*', '기울임')}
+                onClick={() => editorRef.current?.applyFormat('*', '*', '기울임')}
                 title="기울임 (Ctrl+I)"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Italic className="h-3.5 w-3.5" />
               </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.applyFormat('~~', '~~', '취소선')}
+                title="취소선 (Ctrl+Shift+X)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Strikethrough className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.applyFormat('==', '==', '형광펜 강조')}
+                title="형광펜 하이라이트 (Ctrl+Shift+H)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Highlighter className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.applyFormat('`', '`', 'code')}
+                title="인라인 코드 (Ctrl+`)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Terminal className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => editorRef.current?.applyFormat('[', '](https://)', '링크 텍스트')}
+                title="링크 삽입 (Ctrl+K)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+              </button>
               <span className="mx-1 h-3.5 w-px bg-slate-800" />
               <button
                 type="button"
-                onClick={() => applyFormat('- ', '', '목록 항목', true)}
+                onClick={() => editorRef.current?.applyFormat('- ', '', '목록 항목', true)}
                 title="글머리 기호 (- 항목)"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
@@ -567,7 +516,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('1. ', '', '번호 항목', true)}
+                onClick={() => editorRef.current?.applyFormat('1. ', '', '번호 항목', true)}
                 title="번호 목록 (1. 항목)"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
@@ -575,7 +524,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('- [ ] ', '', '할 일', true)}
+                onClick={() => editorRef.current?.applyFormat('- [ ] ', '', '할 일', true)}
                 title="체크리스트 (- [ ] )"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
@@ -583,21 +532,33 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('> ', '', '인용문', true)}
-                title="인용구 (> )"
+                onClick={() => editorRef.current?.applyFormat('> ', '', '인용문', true)}
+                title="인용구 / 콜아웃 (> [!note])"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Quote className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => applyFormat('\n```\n', '\n```\n', '코드를 입력하세요')}
+                onClick={() =>
+                  editorRef.current?.applyFormat('\n```python\n', '\n```\n', 'print("Hello")')
+                }
                 title="코드 블록"
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Code className="h-3.5 w-3.5" />
               </button>
-              <div className="relative">
+              <button
+                type="button"
+                onClick={() => editorRef.current?.applyFormat('\n$$\n', '\n$$\n', 'E = mc^2')}
+                title="LaTeX 수식 블록 ($$)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Sigma className="h-3.5 w-3.5" />
+              </button>
+
+              {/* Visual Table Picker */}
+              <div ref={tablePickerRef} className="relative">
                 <button
                   type="button"
                   onClick={() => setShowTablePicker((v) => !v)}
@@ -669,21 +630,37 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   </div>
                 )}
               </div>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="이미지 첨부 (또는 Ctrl+V 붙여넣기)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <ImagePlus className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => editorRef.current?.openSearch()}
+                title="문서 내 찾기/바꾸기 (Ctrl+F)"
+                className="ml-auto rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Search className="h-3.5 w-3.5" />
+              </button>
             </div>
 
-            <textarea
-              ref={editorRef}
-              value={content}
-              onFocus={() => setSelectionPopup(null)}
-              onChange={(e) => {
-                if (selectionPopup) setSelectionPopup(null);
-                onChangeContent(e.target.value);
-              }}
-              onKeyDown={handleEditorKeyDown}
-              spellCheck={false}
-              placeholder="# 제목을 입력하고 마크다운으로 공부 내용을 정리해 보세요..."
-              className="h-full w-full resize-none bg-slate-950 p-5 font-mono text-sm leading-relaxed text-slate-200 placeholder-slate-600 focus:outline-none"
-            />
+            <div className="min-h-0 flex-1">
+              <MarkdownEditor
+                ref={editorRef}
+                value={content}
+                onChange={onChangeContent}
+                onFocus={() => setSelectionPopup(null)}
+                onCursorChange={setCursorStatus}
+                onScrollFraction={handleEditorScrollFraction}
+                onPasteImage={handleImageUpload}
+              />
+            </div>
           </div>
         )}
 
@@ -691,6 +668,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
         {(viewMode === 'preview' || viewMode === 'split') && (
           <div
             ref={previewRef}
+            onScroll={handlePreviewScroll}
             onMouseUp={handlePreviewMouseUp}
             onClick={() => {
               const sel = window.getSelection();
@@ -700,91 +678,45 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               viewMode === 'split' ? 'w-1/2' : 'w-full'
             }`}
           >
-            <article className="prose prose-invert prose-slate mx-auto max-w-3xl prose-headings:scroll-mt-6 prose-a:text-indigo-400 prose-code:rounded prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-pre:border prose-pre:border-slate-800 prose-pre:bg-slate-900">
+            <article className="prose prose-invert prose-slate mx-auto max-w-3xl prose-headings:scroll-mt-6 prose-a:text-indigo-400 prose-code:rounded prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-img:rounded-lg prose-img:border prose-img:border-slate-800">
               <ErrorBoundary
                 title="마크다운 미리보기 오류"
                 description="잘못된 마크다운 또는 HTML 구문으로 미리보기가 중단되었습니다. 편집 모드에서 구문을 수정하면 자동으로 복구됩니다."
                 resetKey={deferredContent}
               >
-                <ReactMarkdown
-                  remarkPlugins={REMARK_PLUGINS}
-                  rehypePlugins={REHYPE_PLUGINS}
-                  components={{
-                    h1: ({ children, ...props }) => (
-                      <h1 data-heading-id={nextHeadingId(children)} {...props}>
-                        {children}
-                      </h1>
-                    ),
-                    h2: ({ children, ...props }) => (
-                      <h2 data-heading-id={nextHeadingId(children)} {...props}>
-                        {children}
-                      </h2>
-                    ),
-                    h3: ({ children, ...props }) => (
-                      <h3 data-heading-id={nextHeadingId(children)} {...props}>
-                        {children}
-                      </h3>
-                    ),
-                    h4: ({ children, ...props }) => (
-                      <h4 data-heading-id={nextHeadingId(children)} {...props}>
-                        {children}
-                      </h4>
-                    ),
-                    input: ({ type, checked, disabled: _disabled, ...props }) => {
-                      if (type === 'checkbox') {
-                        const idx = checkboxRenderIndex++;
-                        return (
-                          <input
-                            type="checkbox"
-                            checked={Boolean(checked)}
-                            onChange={() => toggleTaskCheckbox(idx)}
-                            className="mr-1.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-600 align-middle accent-indigo-500"
-                            {...props}
-                          />
-                        );
-                      }
-                      return <input type={type} checked={checked} {...props} />;
-                    },
-                    a: ({ href, children, ...props }) => {
-                      const isFnRef =
-                        href &&
-                        (href.includes('fn-') ||
-                          (props as Record<string, unknown>)['data-footnote-ref'] !== undefined);
-                      if (isFnRef && href) {
-                        const keyMatch = href.match(/fn-(.+)$/);
-                        const fnKey = keyMatch ? keyMatch[1] : getTextFromChildren(children).trim();
-                        return (
-                          <a
-                            href={href}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              const body = footnotesMap[fnKey];
-                              if (body) {
-                                setActiveFootnote({ key: fnKey, body });
-                              }
-                            }}
-                            title="클릭하여 주석 보기"
-                            {...props}
-                          >
-                            {children}
-                          </a>
-                        );
-                      }
-                      return (
-                        <a href={href} target="_blank" rel="noreferrer" {...props}>
-                          {children}
-                        </a>
-                      );
-                    },
-                  }}
-                >
-                  {deferredContent}
-                </ReactMarkdown>
+                <RichMarkdown
+                  content={deferredContent}
+                  enableHeadingIds
+                  onToggleCheckbox={toggleTaskCheckbox}
+                  onFootnoteClick={handleFootnoteClick}
+                />
               </ErrorBoundary>
             </article>
           </div>
         )}
       </div>
+
+      {/* Bottom Status Bar */}
+      <footer className="flex shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900/60 px-4 py-1 text-[11px] text-slate-500">
+        <div className="flex items-center gap-3">
+          {(viewMode === 'edit' || viewMode === 'split') && (
+            <span className="font-mono">
+              Ln {cursorStatus.line}, Col {cursorStatus.col}
+            </span>
+          )}
+          {cursorStatus.selectedChars > 0 && (
+            <span className="text-indigo-400">선택 {cursorStatus.selectedChars}자</span>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          <span>{docStats.words.toLocaleString()}단어</span>
+          <span>
+            {docStats.charsWithSpaces.toLocaleString()}자 (공백 제외{' '}
+            {docStats.charsNoSpaces.toLocaleString()}자)
+          </span>
+          <span>읽기 약 {docStats.readMinutes}분</span>
+        </div>
+      </footer>
 
       {/* Floating selection button */}
       {selectionPopup && (
@@ -802,10 +734,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             onMouseDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              const selected = selectionPopup.text;
+              const sel = selectionPopup.selection;
               setSelectionPopup(null);
               window.getSelection()?.removeAllRanges();
-              onAskFollowUp(selected);
+              onAskFollowUp(sel);
             }}
             className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/50 bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xl shadow-indigo-950/60 transition hover:bg-indigo-500"
           >
@@ -817,7 +749,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
 
       {/* Footnote popover card */}
       {activeFootnote && (
-        <div className="absolute bottom-4 left-1/2 z-30 w-[92%] max-w-xl -translate-x-1/2 rounded-xl border border-indigo-500/40 bg-slate-900/95 p-4 shadow-2xl backdrop-blur">
+        <div className="absolute bottom-10 left-1/2 z-30 w-[92%] max-w-xl -translate-x-1/2 rounded-xl border border-indigo-500/40 bg-slate-900/95 p-4 shadow-2xl backdrop-blur">
           <div className="mb-1.5 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300">
               <Bookmark className="h-3.5 w-3.5" />
@@ -832,12 +764,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             </button>
           </div>
           <div className="prose prose-invert prose-sm max-w-none text-slate-200">
-            <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{activeFootnote.body}</ReactMarkdown>
+            <RichMarkdown content={activeFootnote.body} />
           </div>
         </div>
       )}
     </section>
   );
 });
-
-NoteWorkspace.displayName = 'NoteWorkspace';

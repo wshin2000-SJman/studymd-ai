@@ -1,4 +1,4 @@
-import type { AppSettings, NoteContent, NoteSummary } from '../types';
+import type { AppSettings, NoteContent, NoteSummary, SearchMatch } from '../types';
 
 const API_BASE_STORAGE_KEY = 'studymd_api_base_url';
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
@@ -105,6 +105,23 @@ async function handleJson<T>(res: Response): Promise<T> {
 export async function listNotes(): Promise<NoteSummary[]> {
   const res = await apiFetch('/api/notes');
   return handleJson<NoteSummary[]>(res);
+}
+
+export async function searchNotes(query: string): Promise<SearchMatch[]> {
+  const res = await apiFetch(`/api/notes/search?q=${encodeURIComponent(query)}`);
+  return handleJson<SearchMatch[]>(res);
+}
+
+export async function uploadNoteAsset(
+  file: File
+): Promise<{ filename: string; url: string; markdown: string }> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await apiFetch('/api/notes/assets', {
+    method: 'POST',
+    body: form,
+  });
+  return handleJson<{ filename: string; url: string; markdown: string }>(res);
 }
 
 export async function listFolders(): Promise<string[]> {

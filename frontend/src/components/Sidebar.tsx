@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   FileText,
   ListTree,
@@ -9,10 +9,12 @@ import {
   ChevronRight,
   ChevronDown,
   Trash2,
+  Pencil,
   Search,
   RefreshCw,
 } from 'lucide-react';
-import type { NoteSummary, TocItem } from '../types';
+import { searchNotes } from '../api/client';
+import type { NoteSummary, SearchMatch, TocItem } from '../types';
 
 interface SidebarProps {
   notes: NoteSummary[];
@@ -22,12 +24,14 @@ interface SidebarProps {
   notesDir: string;
   onSelectNote: (path: string) => void;
   onCreateNote: (name: string) => Promise<void>;
+  onRenameNote: (oldPath: string, newName: string) => Promise<void>;
   onDeleteNote: (path: string) => Promise<void>;
   onCreateFolder: (path: string) => Promise<void>;
   onDeleteFolder: (path: string, hasChildren: boolean) => Promise<void>;
   onMoveNote: (notePath: string, targetFolder: string) => Promise<void>;
   onRefreshNotes: () => void;
   onJumpToHeading: (item: TocItem) => void;
+  onJumpToSearchMatch: (match: SearchMatch) => void;
 }
 
 interface TreeNode {
@@ -88,21 +92,56 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   notesDir,
   onSelectNote,
   onCreateNote,
+  onRenameNote,
   onDeleteNote,
   onCreateFolder,
   onDeleteFolder,
   onMoveNote,
   onRefreshNotes,
   onJumpToHeading,
+  onJumpToSearchMatch,
 }) => {
   const [tab, setTab] = useState<'toc' | 'files'>('toc');
   const [search, setSearch] = useState('');
+  const [searchMode, setSearchMode] = useState<'name' | 'content'>('name');
+  const [contentMatches, setContentMatches] = useState<SearchMatch[]>([]);
+  const [isSearchingContent, setIsSearchingContent] = useState(false);
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
   const [creatingMode, setCreatingMode] = useState<'none' | 'note' | 'folder'>('none');
   const [targetFolderForNew, setTargetFolderForNew] = useState<string>('');
   const [newItemName, setNewItemName] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [draggingNotePath, setDraggingNotePath] = useState<string | null>(null);
   const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (searchMode !== 'content') {
+      setContentMatches([]);
+      return;
+    }
+    const q = search.trim();
+    if (!q) {
+      setContentMatches([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsSearchingContent(true);
+      try {
+        const res = await searchNotes(q);
+        if (!cancelled) setContentMatches(res);
+      } catch {
+        if (!cancelled) setContentMatches([]);
+      } finally {
+        if (!cancelled) setIsSearchingContent(false);
+      }
+    }, 260);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [search, searchMode]);
 
   const filteredNotes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -173,8 +212,20 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     }
   };
 
+  const handleRenameSubmit = async (note: NoteSummary) => {
+    const trimmed = renameValue.trim();
+    setRenamingPath(null);
+    if (!trimmed || trimmed === note.name) return;
+    const parent = note.path.includes('/')
+      ? note.path.slice(0, note.path.lastIndexOf('/'))
+      : '';
+    const newFullName = parent ? `${parent}/${trimmed}` : trimmed;
+    await onRenameNote(note.path, newFullName);
+  };
+
   const renderNoteItem = (note: NoteSummary, depth: number, showFolderHint = false) => {
     const isActive = note.path === activeNotePath;
+    const isRenaming = renamingPath === note.path;
     const folderLabel = note.path.includes('/')
       ? note.path.slice(0, note.path.lastIndexOf('/'))
       : '';
@@ -182,7 +233,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     return (
       <div
         key={note.path}
-        draggable
+        draggable={!isRenaming}
         onDragStart={(e) => {
           e.dataTransfer.setData('text/plain', note.path);
           e.dataTransfer.effectAllowed = 'move';
@@ -192,7 +243,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           setDraggingNotePath(null);
           setDragOverFolder(null);
         }}
-        onClick={() => onSelectNote(note.path)}
+        onClick={() => {
+          if (!isRenaming) onSelectNote(note.path);
+        }}
         style={{ paddingLeft: `${depth * 14 + 10}px` }}
         className={`group flex cursor-pointer items-center justify-between rounded-md py-1.5 pr-2 text-xs transition ${
           isActive
@@ -200,28 +253,64 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             : 'text-slate-300 hover:bg-slate-800/70'
         } ${draggingNotePath === note.path ? 'opacity-50' : ''}`}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-          <div className="min-w-0">
-            <div className="truncate font-medium">{note.name}</div>
-            {showFolderHint && folderLabel && (
-              <div className="truncate text-[10px] text-slate-500">{folderLabel}</div>
-            )}
-          </div>
+          {isRenaming ? (
+            <input
+              type="text"
+              autoFocus
+              value={renameValue}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setRenameValue(e.target.value)}
+              onBlur={() => void handleRenameSubmit(note)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleRenameSubmit(note);
+                } else if (e.key === 'Escape') {
+                  setRenamingPath(null);
+                }
+              }}
+              className="w-full rounded border border-indigo-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+            />
+          ) : (
+            <div className="min-w-0">
+              <div className="truncate font-medium">{note.name}</div>
+              {showFolderHint && folderLabel && (
+                <div className="truncate text-[10px] text-slate-500">{folderLabel}</div>
+              )}
+            </div>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
-              onDeleteNote(note.path);
-            }
-          }}
-          title="삭제"
-          className="hidden rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 group-hover:block"
-        >
-          <Trash2 className="h-3 w-3" />
-        </button>
+        {!isRenaming && (
+          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRenamingPath(note.path);
+                setRenameValue(note.name);
+              }}
+              title="이름 변경"
+              className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-indigo-300"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
+                  onDeleteNote(note.path);
+                }
+              }}
+              title="삭제"
+              className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -366,10 +455,24 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="노트 검색..."
+                  placeholder={searchMode === 'name' ? '노트 이름 검색...' : '전체 본문 검색...'}
                   className="w-full rounded-md border border-slate-700/80 bg-slate-950/70 py-1.5 pl-8 pr-2 text-xs text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
                 />
               </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setSearchMode((m) => (m === 'name' ? 'content' : 'name'))
+                }
+                title={searchMode === 'name' ? '본문 전체 검색으로 전환' : '파일명 검색으로 전환'}
+                className={`rounded-md border px-1.5 py-1 text-[10px] font-medium transition ${
+                  searchMode === 'content'
+                    ? 'border-indigo-500 bg-indigo-600/20 text-indigo-300'
+                    : 'border-slate-700 text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                {searchMode === 'content' ? '본문' : '이름'}
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -469,7 +572,38 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             }}
           >
             {search.trim() ? (
-              filteredNotes.length === 0 ? (
+              searchMode === 'content' ? (
+                isSearchingContent ? (
+                  <div className="mt-6 text-center text-xs text-slate-500">
+                    본문 검색 중...
+                  </div>
+                ) : contentMatches.length === 0 ? (
+                  <div className="mt-6 text-center text-xs text-slate-500">
+                    일치하는 본문이 없습니다.
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {contentMatches.map((m, idx) => (
+                      <button
+                        key={`${m.path}:${m.line}:${idx}`}
+                        type="button"
+                        onClick={() => onJumpToSearchMatch(m)}
+                        className="w-full rounded-md border border-slate-800/80 bg-slate-950/60 px-2.5 py-2 text-left transition hover:border-indigo-500/50 hover:bg-slate-800/70"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-indigo-300">
+                          <span className="truncate">{m.name}</span>
+                          <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                            Ln {m.line}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">
+                          {m.snippet}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )
+              ) : filteredNotes.length === 0 ? (
                 <div className="mt-6 text-center text-xs text-slate-500">
                   검색 결과가 없습니다.
                 </div>
