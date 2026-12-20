@@ -1,13 +1,15 @@
 import asyncio
+import errno
 import os
 import re
 import secrets
 import shutil
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Tuple
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from typing import Dict, List, Optional, Tuple
+from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .config import atomic_write_bytes, atomic_write_text, load_settings, retry_win_io
@@ -16,8 +18,8 @@ router = APIRouter(prefix="/api/notes", tags=["notes"])
 
 MAX_NOTE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-MAX_SCAN_DEPTH = 6
-MAX_NOTES_COUNT = 2000
+MAX_SCAN_DEPTH = 20
+MAX_NOTES_COUNT = 20000
 _IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".obsidian", ".trash", "assets"})
 _RESERVED_TOP_SEGMENTS = _IGNORED_DIRS | frozenset({"folders", "stats", "search"})
 _SAFE_ASSET_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
@@ -54,6 +56,8 @@ class NoteContent(BaseModel):
     name: str
     content: str
     updated_at: str
+    # File modification time in milliseconds since epoch (used for save-conflict checks).
+    mtime: int
 
 
 class CreateNoteRequest(BaseModel):
@@ -63,6 +67,9 @@ class CreateNoteRequest(BaseModel):
 
 class UpdateNoteRequest(BaseModel):
     content: str = Field(..., max_length=MAX_NOTE_BYTES)
+    # mtime the client loaded; if the file changed since then, saving returns 409 unless force=true.
+    base_mtime: Optional[int] = None
+    force: bool = False
 
 
 class RenameNoteRequest(BaseModel):
@@ -87,6 +94,41 @@ class LibraryStats(BaseModel):
     total_chars_no_spaces: int
     total_words: int
     total_footnotes: int
+
+
+_CONFLICT_DETAIL = "다른 프로그램에서 이 노트가 바뀌었습니다."
+_TRASH_DIR_NAME = ".trash"
+# Serializes "check mtime, then write" so two saves inside this app cannot interleave.
+_note_write_lock = threading.Lock()
+
+
+def _mtime_ms(stat: os.stat_result) -> int:
+    return stat.st_mtime_ns // 1_000_000
+
+
+def _move_to_trash(root: Path, target: Path) -> Path:
+    """Move a note or folder into <notes>/.trash/<timestamp>-<name> instead of deleting it."""
+    raw_trash = root / _TRASH_DIR_NAME
+    if raw_trash.is_symlink():
+        raise HTTPException(status_code=400, detail="휴지통(.trash) 폴더가 올바르지 않습니다.")
+    raw_trash.mkdir(parents=True, exist_ok=True)
+    trash_dir = raw_trash.resolve()
+    try:
+        trash_dir.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="휴지통(.trash) 폴더가 올바르지 않습니다.")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = trash_dir / f"{stamp}-{target.name}"
+    if dest.exists():
+        dest = trash_dir / f"{stamp}-{secrets.token_hex(3)}-{target.name}"
+    try:
+        retry_win_io(lambda: os.replace(str(target), str(dest)))
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        # Different drive/mount inside the notes folder: copy then remove.
+        retry_win_io(lambda: shutil.move(str(target), str(dest)))
+    return dest
 
 
 def _get_notes_root() -> Path:
@@ -261,8 +303,9 @@ def _delete_folder_sync(folder_path: str, recursive: bool = False) -> dict:
             detail="폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.",
         )
     try:
-        if recursive:
-            retry_win_io(lambda: shutil.rmtree(target))
+        if has_children:
+            # Never delete notes for good: move the whole folder into <notes>/.trash/
+            _move_to_trash(root, target)
         else:
             retry_win_io(lambda: target.rmdir())
     except PermissionError:
@@ -270,7 +313,7 @@ def _delete_folder_sync(folder_path: str, recursive: bool = False) -> dict:
             status_code=409,
             detail="다른 프로그램에서 폴더나 파일을 사용 중이어서 삭제할 수 없습니다.",
         )
-    return {"deleted": True, "path": folder_path}
+    return {"deleted": True, "path": folder_path, "moved_to_trash": has_children}
 
 
 _FOOTNOTE_DEF_RE = re.compile(r"^\[\^[^\]]+\]:", re.MULTILINE)
@@ -457,6 +500,7 @@ def _read_note_sync(note_path: str) -> NoteContent:
         name=target.stem,
         content=content,
         updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        mtime=_mtime_ms(stat),
     )
 
 
@@ -476,6 +520,7 @@ def _create_note_sync(req: CreateNoteRequest) -> NoteContent:
         name=target.stem,
         content=initial_content,
         updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        mtime=_mtime_ms(stat),
     )
 
 
@@ -484,14 +529,26 @@ def _update_note_sync(note_path: str, req: UpdateNoteRequest) -> NoteContent:
     target = _resolve_safe_path(note_path, root)
     if len(req.content.encode("utf-8")) > MAX_NOTE_BYTES:
         raise HTTPException(status_code=413, detail="노트 크기가 5MB를 초과할 수 없습니다.")
-    atomic_write_text(target, req.content, encoding="utf-8")
+    with _note_write_lock:
+        # Saving never creates a file (creation is POST only), e.g. after the note was moved/deleted.
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="노트를 찾을 수 없습니다.")
+        if req.base_mtime is not None and not req.force:
+            current_mtime = _mtime_ms(target.stat())
+            if current_mtime != req.base_mtime:
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": _CONFLICT_DETAIL, "current_mtime": current_mtime},
+                )
+        atomic_write_text(target, req.content, encoding="utf-8")
+        stat = target.stat()
     rel = target.relative_to(root).as_posix()
-    stat = target.stat()
     return NoteContent(
         path=rel,
         name=target.stem,
         content=req.content,
         updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        mtime=_mtime_ms(stat),
     )
 
 
@@ -515,24 +572,30 @@ def _rename_note_sync(note_path: str, req: RenameNoteRequest) -> NoteContent:
         name=dst.stem,
         content=dst.read_text(encoding="utf-8-sig"),
         updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        mtime=_mtime_ms(stat),
     )
 
 
 def _delete_note_sync(note_path: str) -> dict:
     root = _get_notes_root()
     target = _resolve_safe_path(note_path, root)
-    if not target.exists():
+    if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="노트를 찾을 수 없습니다.")
     try:
-        retry_win_io(lambda: target.unlink())
+        # Move into <notes>/.trash/ instead of deleting for good.
+        with _note_write_lock:
+            _move_to_trash(root, target)
     except PermissionError:
         raise HTTPException(status_code=409, detail="파일이 다른 프로그램에서 사용 중이어서 삭제할 수 없습니다.")
-    return {"deleted": True, "path": note_path}
+    return {"deleted": True, "path": note_path, "moved_to_trash": True}
 
 
 @router.get("", response_model=List[NoteSummary])
-async def list_notes():
-    return await asyncio.to_thread(_list_notes_sync)
+async def list_notes(response: Response):
+    notes = await asyncio.to_thread(_list_notes_sync)
+    if len(notes) >= MAX_NOTES_COUNT:
+        response.headers["X-Notes-Truncated"] = "true"  # same signal as the Rust server
+    return notes
 
 
 @router.get("/stats", response_model=LibraryStats)

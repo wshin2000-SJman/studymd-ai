@@ -1,11 +1,11 @@
 import asyncio
 import hmac
+import os
 import secrets
 from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -18,23 +18,41 @@ from .notes_router import router as notes_router
 
 APP_SESSION_TOKEN = secrets.token_urlsafe(32)
 
-ALLOWED_ORIGINS = [
-    "http://127.0.0.1:8000",
-    "http://localhost:8000",
-    "http://127.0.0.1:5173",
-    "http://localhost:5173",
-]
+def _env_port(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw.isdigit() and 0 < int(raw) < 65536:
+        return int(raw)
+    return default
 
+
+# Same port the server is started with (start.bat passes PORT to uvicorn). 5173 = Vite dev server.
+SERVER_PORT = _env_port("PORT", 8000)
+DEV_PORT = _env_port("VITE_PORT", 5173)
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+ALLOWED_ORIGINS = [f"http://{h}:{p}" for p in (SERVER_PORT, DEV_PORT) for h in _LOCAL_HOSTS]
+ALLOWED_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+
+# Same policy as the Rust server: nothing is loaded from other hosts (remote images are shown as links).
 CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "font-src 'self' https://cdn.jsdelivr.net data:; "
-    "img-src 'self' data: https:; "
-    "connect-src 'self' http://127.0.0.1:8000 http://localhost:8000 https:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "font-src 'self' data:; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
     "base-uri 'self'; "
     "frame-ancestors 'none';"
 )
+
+
+def _host_name(host_header: str) -> str:
+    """Host header -> host name without port. Handles IPv6 like "[::1]:8000"."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end > 0 else ""
+    return host.split(":", 1)[0]
 
 
 class SecurityMiddleware:
@@ -51,6 +69,12 @@ class SecurityMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "GET").upper()
         headers = Headers(scope=scope)
+
+        # DNS-rebinding guard: only answer requests addressed to a local host name.
+        if _host_name(headers.get("host", "")) not in ALLOWED_HOSTNAMES:
+            resp = JSONResponse({"detail": "허용되지 않은 호스트입니다."}, status_code=400)
+            await resp(scope, receive, send)
+            return
 
         if path.startswith("/api/") and method != "OPTIONS":
             sec_fetch_site = headers.get("sec-fetch-site", "").lower()
@@ -132,10 +156,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-StudyMD-Token"],
 )
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "testserver"],
-)
 
 app.include_router(notes_router)
 app.include_router(chat_router)
@@ -146,6 +166,7 @@ def health():
     settings = load_settings()
     return {
         "status": "ok",
+        "engine": "python",
         "provider": settings.provider,
         "model": settings.model,
     }

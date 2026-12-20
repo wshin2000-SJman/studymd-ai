@@ -1,13 +1,18 @@
 import json
+import logging
 import os
+import secrets
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, TypeVar
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 from pydantic import BaseModel, Field
+
+from .path_guard import check_notes_dir
+
+logger = logging.getLogger("studymd.config")
 
 _T = TypeVar("_T")
 
@@ -17,16 +22,9 @@ DATA_DIR = BACKEND_DIR / "data"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DEFAULT_NOTES_DIR = PROJECT_ROOT / "notes"
 
-_FORBIDDEN_WIN_ROOT_DIRS = frozenset(
-    {
-        "windows",
-        "program files",
-        "program files (x86)",
-        "programdata",
-        "system volume information",
-        "$recycle.bin",
-    }
-)
+# Providers whose Base URL can be changed in settings (CONTRACT: provider_bases).
+BASE_URL_PROVIDERS = ("ollama", "custom")  # same as the Rust server
+KNOWN_PROVIDERS = ("gemini", "openai", "anthropic", "openrouter", "ollama", "custom")
 
 MODEL_PRESETS: Dict[str, List[str]] = {
     "gemini": [
@@ -88,7 +86,9 @@ class AppSettings(BaseModel):
             "custom": "",
         }
     )
+    # Legacy single Base URL (old settings files). Migrated into provider_bases on load.
     api_base: str = ""
+    provider_bases: Dict[str, str] = Field(default_factory=dict)
     notes_dir: str = str(DEFAULT_NOTES_DIR.resolve())
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
@@ -98,6 +98,7 @@ class SettingsUpdate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=200)
     api_keys: Optional[Dict[str, str]] = None
     api_base: Optional[str] = Field(default=None, max_length=500)
+    provider_bases: Optional[Dict[str, str]] = None
     notes_dir: Optional[str] = Field(default=None, max_length=500)
     system_prompt: Optional[str] = Field(default=None, max_length=10000)
 
@@ -109,7 +110,7 @@ _cached_path: Optional[Path] = None
 
 
 def validate_notes_dir(path_str: str) -> Path:
-    """Validate that notes_dir is a safe local folder (not UNC, drive root, OS dir, or DATA_DIR)."""
+    """Validate that notes_dir is a safe local folder (see path_guard.check_notes_dir)."""
     raw = path_str.strip()
     if not raw or "\x00" in raw:
         raise ValueError("유효하지 않은 노트 폴더 경로입니다.")
@@ -117,25 +118,21 @@ def validate_notes_dir(path_str: str) -> Path:
         raise ValueError("네트워크(UNC) 경로는 노트 폴더로 지정할 수 없습니다.")
 
     resolved = Path(raw).expanduser().resolve()
-
-    # Block filesystem / drive roots (e.g., C:\ or /)
-    if resolved == resolved.parent:
-        raise ValueError("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.")
-
-    # Block OS system directories on Windows
-    parts = [p.lower() for p in resolved.parts]
-    if len(parts) >= 2 and parts[1] in _FORBIDDEN_WIN_ROOT_DIRS:
-        raise ValueError("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.")
-
-    # Block backend DATA_DIR (where settings.json lives)
-    data_root = DATA_DIR.resolve()
     try:
-        resolved.relative_to(data_root)
-        raise ValueError("앱 내부 설정 디렉터리는 노트 폴더로 지정할 수 없습니다.")
-    except ValueError as exc:
-        if "앱 내부 설정 디렉터리" in str(exc):
-            raise
+        home_dir: Optional[Path] = Path.home().resolve()
+    except (RuntimeError, KeyError, OSError):
+        home_dir = None
 
+    check_notes_dir(
+        resolved,
+        data_dir=DATA_DIR.resolve(),
+        home_dir=home_dir,
+        extra_forbidden=(
+            PROJECT_ROOT.resolve(),
+            (PROJECT_ROOT / "frontend").resolve(),
+            (PROJECT_ROOT / "rust-server").resolve(),
+        ),
+    )
     return resolved
 
 
@@ -154,87 +151,88 @@ def retry_win_io(fn: Callable[[], _T], retries: int = 3, delay: float = 0.06) ->
 
 
 def _apply_owner_only_acl(path: Path) -> None:
+    """Restrict a file to the current user. Failures are logged (never silently ignored)."""
     if os.name == "nt":
         username = os.environ.get("USERNAME", "").strip()
-        if username:
-            try:
-                subprocess.run(
-                    [
-                        "icacls",
-                        str(path),
-                        "/inheritance:r",
-                        "/grant:r",
-                        f"{username}:F",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                    check=False,
+        if not username:
+            logger.warning("USERNAME is not set; could not restrict permissions of %s", path)
+            return
+        try:
+            result = subprocess.run(
+                [
+                    "icacls",
+                    str(path),
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{username}:F",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
+            )
+            if result.returncode != 0:
+                err = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+                logger.warning(
+                    "icacls failed (exit %s) for %s: %s", result.returncode, path, err[:300]
                 )
-            except Exception:
-                pass
+        except Exception as exc:  # noqa: BLE001 - log and continue; file is still written
+            logger.warning("icacls could not run for %s: %s", path, exc)
     else:
         try:
             os.chmod(path, 0o600)
+        except OSError as exc:
+            logger.warning("chmod 600 failed for %s: %s", path, exc)
+
+
+def _atomic_write(path: Path, data: bytes, restrict_permissions: bool = False) -> None:
+    """Write bytes atomically: temp file in the same folder (created 0600 on POSIX), fsync, os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keep_mode: Optional[int] = None
+    if not restrict_permissions and os.name != "nt":
+        try:
+            keep_mode = path.stat().st_mode & 0o777
         except OSError:
-            pass
+            keep_mode = 0o644
+    tmp_path: Optional[Path] = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(tmp_path), flags, 0o600)
+        with os.fdopen(fd, "wb") as tmp_file:
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        if restrict_permissions:
+            # Restrict before the file becomes visible under its real name.
+            _apply_owner_only_acl(tmp_path)  # type: ignore[arg-type]
+        elif keep_mode is not None:
+            try:
+                os.chmod(str(tmp_path), keep_mode)
+            except OSError:
+                pass
+        final_tmp = tmp_path
+        retry_win_io(lambda: os.replace(str(final_tmp), str(path)))
+        tmp_path = None
+        if restrict_permissions and os.name != "nt":
+            _apply_owner_only_acl(path)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write binary data atomically using a temporary file in the same directory and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(data)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        retry_win_io(lambda: os.replace(tmp_path, path))  # type: ignore[arg-type]
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    _atomic_write(path, data)
 
 
 def atomic_write_text(
     path: Path, content: str, encoding: str = "utf-8", restrict_permissions: bool = False
 ) -> None:
     """Write text atomically using a temporary file in the same directory and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[str] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(content)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        retry_win_io(lambda: os.replace(tmp_path, path))  # type: ignore[arg-type]
-        tmp_path = None
-        if restrict_permissions:
-            _apply_owner_only_acl(path)
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    _atomic_write(path, content.encode(encoding), restrict_permissions=restrict_permissions)
 
 
 def invalidate_settings_cache() -> None:
@@ -250,6 +248,24 @@ def ensure_directories(notes_dir: Optional[str] = None) -> Path:
     target_notes = Path(notes_dir) if notes_dir else DEFAULT_NOTES_DIR
     target_notes.mkdir(parents=True, exist_ok=True)
     return target_notes
+
+
+def _migrate_legacy_api_base(settings: AppSettings) -> bool:
+    """Old files had one api_base for the current provider; move it into provider_bases."""
+    legacy = settings.api_base.strip()
+    if not legacy:
+        return False
+    provider = settings.provider
+    if provider in BASE_URL_PROVIDERS and not settings.provider_bases.get(provider):
+        settings.provider_bases[provider] = legacy.rstrip("/")
+    settings.api_base = ""
+    return True
+
+
+def get_provider_base(settings: AppSettings, provider: str) -> str:
+    if provider not in BASE_URL_PROVIDERS:
+        return ""
+    return (settings.provider_bases.get(provider) or "").strip().rstrip("/")
 
 
 def load_settings() -> AppSettings:
@@ -284,6 +300,12 @@ def load_settings() -> AppSettings:
             settings = AppSettings()
             return save_settings(settings)
 
+        if _migrate_legacy_api_base(settings):
+            try:
+                return save_settings(settings)
+            except Exception as exc:  # noqa: BLE001 - keep running with migrated values in memory
+                logger.warning("could not save migrated settings: %s", exc)
+
         # Keep loaded settings/API keys intact even if notes_dir is temporarily unavailable
         try:
             validated_dir = validate_notes_dir(settings.notes_dir)
@@ -316,39 +338,74 @@ def save_settings(settings: AppSettings) -> AppSettings:
         return settings.model_copy(deep=True)
 
 
+MASK_PREFIX = "••••"
+
+
 def mask_key(key: str) -> str:
+    """Masked key shown to the UI: "••••" + last 4 characters only (short keys show no characters)."""
     if not key:
         return ""
     if len(key) <= 8:
-        return "*" * len(key)
-    return f"{key[:4]}{'*' * (len(key) - 8)}{key[-4:]}"
+        return MASK_PREFIX
+    return f"{MASK_PREFIX}{key[-4:]}"
+
+
+def is_masked_echo(value: str, existing: str) -> bool:
+    """True when the client sent back the masked placeholder instead of a newly typed key."""
+    if not value:
+        return False
+    return value == mask_key(existing) or value.startswith(MASK_PREFIX)
 
 
 def get_public_settings(settings: AppSettings) -> dict:
     masked_keys = {k: mask_key(v) for k, v in settings.api_keys.items()}
     has_keys = {k: bool(v.strip()) for k, v in settings.api_keys.items()}
+    provider_bases = {
+        k: v for k, v in settings.provider_bases.items() if k in BASE_URL_PROVIDERS and v.strip()
+    }
     return {
         "provider": settings.provider,
         "model": settings.model,
         "api_keys_masked": masked_keys,
         "has_api_keys": has_keys,
-        "api_base": settings.api_base,
+        # Legacy field kept for older clients: the Base URL of the current provider.
+        "api_base": get_provider_base(settings, settings.provider),
+        "provider_bases": provider_bases,
+        "settings_file": str(SETTINGS_FILE.resolve()),
         "notes_dir": settings.notes_dir,
         "system_prompt": settings.system_prompt,
         "presets": MODEL_PRESETS,
     }
 
 
-def resolve_provider_from_model(model: str, fallback_provider: str) -> str:
-    lower = model.lower()
-    if lower.startswith("gemini/") or lower.startswith("vertex_ai/"):
-        return "gemini"
-    if lower.startswith("openai/") or lower.startswith("gpt-") or lower.startswith("o1") or lower.startswith("o3"):
-        return "openai"
-    if lower.startswith("anthropic/") or lower.startswith("claude"):
-        return "anthropic"
-    if lower.startswith("openrouter/"):
-        return "openrouter"
-    if lower.startswith("ollama/") or lower.startswith("ollama_chat/"):
-        return "ollama"
-    return fallback_provider
+# Explicit model prefixes. Bare model names never re-route to another provider.
+_MODEL_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("openrouter/", "openrouter"),
+    ("anthropic/", "anthropic"),
+    ("gemini/", "gemini"),
+    ("openai/", "openai"),
+    ("ollama_chat/", "ollama"),
+    ("ollama/", "ollama"),
+    ("custom/", "custom"),
+)
+
+
+def resolve_model_route(model: str, selected_provider: str) -> Tuple[str, str]:
+    """Return (provider, model_id_without_provider_prefix).
+
+    - The selected provider is used unless the model string starts with an explicit provider prefix
+      (e.g. "anthropic/claude-...").
+    - For "openrouter" and "custom" the model id itself often contains slashes
+      (e.g. "anthropic/claude-sonnet" on OpenRouter), so only their own prefix is stripped and
+      they are never re-routed.
+    """
+    raw = model.strip()
+    lower = raw.lower()
+    selected = selected_provider.strip().lower() or "gemini"
+    if selected in ("openrouter", "custom"):
+        own = f"{selected}/"
+        return selected, raw[len(own):] if lower.startswith(own) else raw
+    for prefix, provider in _MODEL_PREFIXES:
+        if lower.startswith(prefix):
+            return provider, raw[len(prefix):]
+    return selected, raw
