@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
 use std::thread;
@@ -49,6 +50,21 @@ const FORBIDDEN_WIN_ROOT_DIRS: &[&str] = &[
     "programdata",
     "system volume information",
     "$recycle.bin",
+];
+
+#[cfg(unix)]
+const FORBIDDEN_UNIX_ROOT_DIRS: &[&str] = &[
+    "system",
+    "library",
+    "etc",
+    "usr",
+    "bin",
+    "sbin",
+    "var",
+    "private",
+    "dev",
+    "proc",
+    "sys",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +293,12 @@ fn apply_owner_only_acl(path: &Path) {
             }
         }
     }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 pub struct ConfigManager {
@@ -293,9 +315,32 @@ impl ConfigManager {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let data_dir = exe_dir.join("data");
+        #[cfg(target_os = "macos")]
+        let (data_dir, default_notes_dir) = {
+            let in_app_bundle = exe_dir.ends_with("Contents/MacOS");
+            if in_app_bundle {
+                if let Ok(home) = std::env::var("HOME") {
+                    let home_path = PathBuf::from(home);
+                    (
+                        home_path
+                            .join("Library")
+                            .join("Application Support")
+                            .join("MyTinyLibrary")
+                            .join("data"),
+                        home_path.join("Documents").join("MyTinyLibrary"),
+                    )
+                } else {
+                    (exe_dir.join("data"), exe_dir.join("notes"))
+                }
+            } else {
+                (exe_dir.join("data"), exe_dir.join("notes"))
+            }
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let (data_dir, default_notes_dir) = (exe_dir.join("data"), exe_dir.join("notes"));
+
         let settings_file = data_dir.join("settings.json");
-        let default_notes_dir = exe_dir.join("notes");
 
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&default_notes_dir);
@@ -327,11 +372,19 @@ impl ConfigManager {
         if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
             return Err("네트워크(UNC) 경로는 노트 폴더로 지정할 수 없습니다.".into());
         }
-        let path = PathBuf::from(trimmed);
-        let resolved = if path.exists() {
-            fs::canonicalize(&path).unwrap_or(path)
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                PathBuf::from(home).join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            }
         } else {
-            path
+            PathBuf::from(trimmed)
+        };
+        let resolved = if expanded.exists() {
+            fs::canonicalize(&expanded).unwrap_or(expanded)
+        } else {
+            expanded
         };
         let clean_str = resolved.to_string_lossy();
         let stripped_prefix = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
@@ -350,6 +403,10 @@ impl ConfigManager {
             .collect();
         if let Some(first) = normal_parts.first() {
             if FORBIDDEN_WIN_ROOT_DIRS.contains(&first.as_str()) {
+                return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
+            }
+            #[cfg(unix)]
+            if FORBIDDEN_UNIX_ROOT_DIRS.contains(&first.as_str()) {
                 return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
             }
         }

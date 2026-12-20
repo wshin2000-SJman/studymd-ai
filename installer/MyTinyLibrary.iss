@@ -1,5 +1,7 @@
 #define MyAppName "My Tiny Library"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "Wonseup Shin"
 #define MyAppURL "https://wsshin.vercel.app/"
 #define MyAppExeName "MyTinyLibrary.exe"

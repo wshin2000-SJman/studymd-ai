@@ -1,0 +1,256 @@
+name: Build & Release (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for manual build (e.g. 1.0.1)'
+        required: false
+        default: '1.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $v = $env:GITHUB_REF.Substring('refs/tags/v'.Length)
+          } elseif ('${{ inputs.version }}' -ne '') {
+            $v = '${{ inputs.version }}'
+          } else {
+            $v = '1.0.0'
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust standalone server
+        working-directory: rust-server
+        run: cargo build --release
+
+      - name: Copy portable executable
+        shell: pwsh
+        run: Copy-Item -Force rust-server/target/release/MyTinyLibrary.exe MyTinyLibrary.exe
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            foreach ($c in $candidates) {
+              if (Test-Path $c) { $iscc = $c; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\MyTinyLibrary.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            MyTinyLibrary.exe
+            installer/output/MyTinyLibrary-Setup-*.exe
+
+  build-macos:
+    name: Build macOS (${{ matrix.label }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: apple-silicon
+            label: Apple Silicon (M1-M4)
+          - target: x86_64-apple-darwin
+            arch: intel
+            label: Intel x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="1.0.0"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Rust standalone binary
+        working-directory: rust-server
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package .app bundle and .dmg
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          APP_DIR="dist-macos/My Tiny Library.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+          # Copy compiled binary
+          cp "rust-server/target/${{ matrix.target }}/release/MyTinyLibrary" "${APP_DIR}/Contents/MacOS/MyTinyLibrary"
+          chmod +x "${APP_DIR}/Contents/MacOS/MyTinyLibrary"
+
+          # Generate macOS .icns icon from 512x512 PNG mascot
+          ICONSET_DIR="dist-macos/AppIcon.iconset"
+          mkdir -p "${ICONSET_DIR}"
+          SRC_PNG="frontend/public/icon-512.png"
+          sips -z 16 16     "${SRC_PNG}" --out "${ICONSET_DIR}/icon_16x16.png" >/dev/null
+          sips -z 32 32     "${SRC_PNG}" --out "${ICONSET_DIR}/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     "${SRC_PNG}" --out "${ICONSET_DIR}/icon_32x32.png" >/dev/null
+          sips -z 64 64     "${SRC_PNG}" --out "${ICONSET_DIR}/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   "${SRC_PNG}" --out "${ICONSET_DIR}/icon_128x128.png" >/dev/null
+          sips -z 256 256   "${SRC_PNG}" --out "${ICONSET_DIR}/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   "${SRC_PNG}" --out "${ICONSET_DIR}/icon_256x256.png" >/dev/null
+          sips -z 512 512   "${SRC_PNG}" --out "${ICONSET_DIR}/icon_256x256@2x.png" >/dev/null
+          cp "${SRC_PNG}" "${ICONSET_DIR}/icon_512x512.png"
+          iconutil -c icns "${ICONSET_DIR}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
+          # Write Info.plist
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>ko</string>
+            <key>CFBundleExecutable</key>
+            <string>MyTinyLibrary</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>app.vercel.wsshin.mytinylibrary</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>My Tiny Library</string>
+            <key>CFBundleDisplayName</key>
+            <string>My Tiny Library</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so macOS Gatekeeper handles the bundle cleanly
+          codesign --force --deep --sign - "${APP_DIR}"
+
+          # Build DMG with /Applications drag-and-drop symlink
+          DMG_STAGE="dist-macos/dmg-stage"
+          mkdir -p "${DMG_STAGE}"
+          cp -R "${APP_DIR}" "${DMG_STAGE}/"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+
+          DMG_OUT="dist-macos/MyTinyLibrary-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          hdiutil create -volname "My Tiny Library" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
+          ls -lh "${DMG_OUT}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-release
+          path: dist-macos/MyTinyLibrary-*.dmg
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: My Tiny Library ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## 📚 My Tiny Library ${{ github.ref_name }}
+
+            외부 의존성(Python / Node.js) 설치 없이 **단독 실행**되는 초경량 로컬 AI 학습 노트 & 마크다운 지식 관리 앱입니다.
+
+            ### 📦 다운로드 안내
+            | 플랫폼 | 파일 | 안내 |
+            | :--- | :--- | :--- |
+            | **Windows (설치형, 추천)** | `MyTinyLibrary-Setup-*.exe` | 한국어·영어·일본어 설치 마법사, 바로가기 및 제어판 제거 지원 |
+            | **Windows (포터블)** | `MyTinyLibrary.exe` | 무설치 단독 실행 파일 |
+            | **macOS (Apple Silicon M1~M4)** | `MyTinyLibrary-*-macos-apple-silicon.dmg` | `.dmg`를 열어 `Applications` 폴더로 드래그하여 설치 |
+            | **macOS (Intel Mac)** | `MyTinyLibrary-*-macos-intel.dmg` | `.dmg`를 열어 `Applications` 폴더로 드래그하여 설치 |
+
+            > **macOS 처음 실행 시 안내**: Apple 공증(Notarization)이 없는 오픈소스 무료 배포 앱이므로, 처음 실행 시 경고가 뜨면 `우클릭 → 열기` 또는 터미널에서 `xattr -cr "/Applications/My Tiny Library.app"` 실행 후 열어 주세요.
+          files: release-assets/*

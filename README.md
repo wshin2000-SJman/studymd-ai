@@ -4,7 +4,7 @@
   <p><strong>AI 사서와 대화하며 나만의 지식을 차곡차곡 쌓아가는 초경량 마크다운 학습 도서관</strong></p>
   <p>
     <a href="https://github.com/wshin2000-SJman/studymd-ai/releases/latest">
-      <img src="https://img.shields.io/badge/Download-v1.0.0%20Windows%20Setup%20(4.2MB)-3B6E5C?style=for-the-badge" alt="Download v1.0.0" />
+      <img src="https://img.shields.io/badge/Download-Windows%20%26%20macOS%20(Latest)-3B6E5C?style=for-the-badge" alt="Download Latest Release" />
     </a>
   </p>
   <p>
@@ -25,16 +25,24 @@ AI 채팅으로 공부하다 보면 좋은 설명을 듣고도 대화가 위로 
 
 ---
 
-## 빠른 설치 및 시작 (Windows)
+## 빠른 설치 및 시작 (Windows & macOS)
 
-### 방법 1. 설치 파일로 간편 설치 (추천)
-1. [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 **`MyTinyLibrary-Setup-1.0.0.exe`** (약 4.2 MB)를 다운로드해 실행합니다.
-2. 설치 마법사(한국어·영어·일본어 지원)를 따라 설치합니다. 관리자 권한이 필요 없습니다.
-3. 바탕화면 또는 시작 메뉴의 **My Tiny Library** 아이콘을 실행합니다.
-4. *(제거 시)* Windows **설정 → 앱**에서 한 번에 제거할 수 있으며, 사용자가 작성한 `notes/` 폴더는 안전하게 보존됩니다.
+### Windows
+- **설치 파일 (추천)**: [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 **`MyTinyLibrary-Setup-*.exe`** (약 4.2 MB)를 다운로드해 실행합니다.
+  - 한국어·영어·일본어 설치 마법사를 지원하며 관리자 권한이 필요 없습니다.
+  - 제거 시 Windows **설정 → 앱**에서 한 번에 제거할 수 있고, 사용자가 작성한 `notes/` 폴더는 안전하게 보존됩니다.
+- **무설치 포터블**: **`MyTinyLibrary.exe`** (약 3.6 MB)만 받아 원하는 폴더에서 더블클릭으로 바로 실행할 수 있습니다.
 
-### 방법 2. 무설치 포터블 실행
-- [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 **`MyTinyLibrary.exe`** (약 3.6 MB)만 받아 원하는 폴더에 두고 더블클릭하면 즉시 실행됩니다.
+### macOS (Apple Silicon M1~M4 / Intel)
+1. [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 맥 기종에 맞는 `.dmg` 파일을 다운로드합니다.
+   - Apple Silicon (M1/M2/M3/M4): **`MyTinyLibrary-*-macos-apple-silicon.dmg`**
+   - Intel Mac: **`MyTinyLibrary-*-macos-intel.dmg`**
+2. `.dmg`를 열고 **`My Tiny Library.app`**을 **`Applications`** 폴더로 끌어다 놓습니다.
+3. *(처음 실행 시)* Apple 공증이 없는 오픈소스 무료 배포 앱이므로 보안 경고가 뜨면 앱 아이콘을 **`우클릭 → 열기`** 하거나, 터미널에서 아래 명령을 한 번만 실행한 뒤 열어 주세요.
+   ```bash
+   xattr -cr "/Applications/My Tiny Library.app"
+   ```
+4. macOS 앱 버전의 기본 노트 폴더는 `~/Documents/MyTinyLibrary`, 설정 파일은 `~/Library/Application Support/MyTinyLibrary/data/settings.json`(`chmod 600`)에 안전하게 저장됩니다.
 
 ### 첫 실행 후 API 키 설정
 1. 화면 오른쪽 상단의 **API 키 / 설정(톱니바퀴)** 버튼을 클릭합니다.

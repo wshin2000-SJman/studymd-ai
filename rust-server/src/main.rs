@@ -243,6 +243,29 @@ fn launch_app_window(url: &str) {
         }
         let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_arg = format!("--app={url}");
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ];
+        for browser in candidates {
+            if std::path::Path::new(browser).exists() {
+                if Command::new(browser).arg(&app_arg).spawn().is_ok() {
+                    return;
+                }
+            }
+        }
+        let _ = Command::new("open").arg(url).spawn();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 #[tokio::main]

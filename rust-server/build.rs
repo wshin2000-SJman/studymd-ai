@@ -35,7 +35,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../frontend/public/favicon.ico");
 
     // Embed Windows .exe icon (My Tiny Library librarian mascot)
-    if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
+    #[cfg(target_os = "windows")]
+    {
         let ico_path = Path::new("../frontend/public/favicon.ico");
         if ico_path.exists() {
             let mut res = winresource::WindowsResource::new();
