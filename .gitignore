@@ -29,3 +29,8 @@ installer/output/
 Thumbs.db
 .vscode/
 .idea/
+
+# Personal notes: only the starter note is part of the repo
+notes/*
+!notes/시작하기.md
+!notes/.gitkeep

@@ -11,8 +11,12 @@ on:
         required: false
         default: '1.0.1'
 
+# Read-only by default; only the publish job may write (create the release).
 permissions:
-  contents: write
+  contents: read
+
+env:
+  INNO_SETUP_VERSION: '6.7.1'
 
 jobs:
   build-windows:
@@ -20,27 +24,35 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve version
         id: ver
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $v = $env:GITHUB_REF.Substring('refs/tags/v'.Length)
-          } elseif ('${{ inputs.version }}' -ne '') {
-            $v = '${{ inputs.version }}'
+          } elseif ($env:INPUT_VERSION) {
+            $v = $env:INPUT_VERSION
           } else {
             $v = '1.0.0'
+          }
+          if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            Write-Error "Invalid version '$v' (expected e.g. 1.2.3)"
+            exit 1
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
+          node-version: '22'
+          # No dependency cache in the release workflow (avoids cache poisoning); npm ci uses the lockfile.
+          package-manager-cache: false
 
       - name: Build frontend
         working-directory: frontend
@@ -49,11 +61,13 @@ jobs:
           npm run build
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
 
       - name: Build Rust standalone server
         working-directory: rust-server
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Copy portable executable
         shell: pwsh
@@ -61,31 +75,29 @@ jobs:
 
       - name: Build Inno Setup installer
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-          if (-not $iscc) {
-            $candidates = @(
-              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe"
-            )
-            foreach ($c in $candidates) {
-              if (Test-Path $c) { $iscc = $c; break }
-            }
-          }
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
-          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\MyTinyLibrary.iss"
+          # Always install the pinned Inno Setup version so builds are reproducible.
+          choco install innosetup --version "$env:INNO_SETUP_VERSION" -y --no-progress --allow-downgrade --force
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $iscc = $null
+          foreach ($c in @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            if (Test-Path $c) { $iscc = $c; break }
+          }
+          if (-not $iscc) { Write-Error "ISCC.exe not found after installing Inno Setup"; exit 1 }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" "installer\MyTinyLibrary.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Put the installer next to the portable exe so the artifact (and the release) is flat.
+          Copy-Item -Force installer\output\MyTinyLibrary-Setup-*.exe .
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-release
           path: |
             MyTinyLibrary.exe
-            installer/output/MyTinyLibrary-Setup-*.exe
+            MyTinyLibrary-Setup-*.exe
 
   build-macos:
     name: Build macOS (${{ matrix.label }})
@@ -102,26 +114,34 @@ jobs:
             label: Intel x64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve version
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION}"
           else
             VERSION="1.0.0"
+          fi
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '${VERSION}' (expected e.g. 1.2.3)" >&2
+            exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
+          node-version: '22'
+          # No dependency cache in the release workflow (avoids cache poisoning); npm ci uses the lockfile.
+          package-manager-cache: false
 
       - name: Build frontend
         working-directory: frontend
@@ -130,23 +150,29 @@ jobs:
           npm run build
 
       - name: Setup Rust (${{ matrix.target }})
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Build Rust standalone binary
         working-directory: rust-server
-        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "${TARGET}"
 
       - name: Package .app bundle and .dmg
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.ver.outputs.version }}"
           APP_DIR="dist-macos/My Tiny Library.app"
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
           # Copy compiled binary
-          cp "rust-server/target/${{ matrix.target }}/release/MyTinyLibrary" "${APP_DIR}/Contents/MacOS/MyTinyLibrary"
+          cp "rust-server/target/${TARGET}/release/MyTinyLibrary" "${APP_DIR}/Contents/MacOS/MyTinyLibrary"
           chmod +x "${APP_DIR}/Contents/MacOS/MyTinyLibrary"
 
           # Generate macOS .icns icon from 512x512 PNG mascot
@@ -207,12 +233,12 @@ jobs:
           cp -R "${APP_DIR}" "${DMG_STAGE}/"
           ln -s /Applications "${DMG_STAGE}/Applications"
 
-          DMG_OUT="dist-macos/MyTinyLibrary-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          DMG_OUT="dist-macos/MyTinyLibrary-${VERSION}-macos-${ARCH}.dmg"
           hdiutil create -volname "My Tiny Library" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
           ls -lh "${DMG_OUT}"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-${{ matrix.arch }}-release
           path: dist-macos/MyTinyLibrary-*.dmg
@@ -222,18 +248,27 @@ jobs:
     needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Create SHA256 checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: List release assets
         run: ls -lh release-assets
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           name: My Tiny Library ${{ github.ref_name }}
           draft: false
@@ -252,5 +287,10 @@ jobs:
             | **macOS (Apple Silicon M1~M4)** | `MyTinyLibrary-*-macos-apple-silicon.dmg` | `.dmg`를 열어 `Applications` 폴더로 드래그하여 설치 |
             | **macOS (Intel Mac)** | `MyTinyLibrary-*-macos-intel.dmg` | `.dmg`를 열어 `Applications` 폴더로 드래그하여 설치 |
 
-            > **macOS 처음 실행 시 안내**: Apple 공증(Notarization)이 없는 오픈소스 무료 배포 앱이므로, 처음 실행 시 경고가 뜨면 `우클릭 → 열기` 또는 터미널에서 `xattr -cr "/Applications/My Tiny Library.app"` 실행 후 열어 주세요.
+            ### 🔒 내려받은 파일 확인 (권장)
+            이 앱은 Windows 코드 서명과 Apple 공증(Notarization)을 받지 않았습니다. 실행 전에 `SHA256SUMS.txt`의 값과 내려받은 파일의 값이 같은지 확인해 주세요.
+            - Windows (PowerShell): `Get-FileHash .\MyTinyLibrary-Setup-*.exe -Algorithm SHA256`
+            - macOS (터미널): `shasum -a 256 ~/Downloads/MyTinyLibrary-*.dmg`
+
+            > **macOS 처음 실행 시 안내**: 공증을 받지 않은 앱이라 처음 실행할 때 경고가 뜹니다. 위 방법으로 파일 값을 먼저 확인한 뒤, `우클릭 → 열기` 또는 터미널에서 `xattr -cr "/Applications/My Tiny Library.app"` 실행 후 열어 주세요.
           files: release-assets/*
