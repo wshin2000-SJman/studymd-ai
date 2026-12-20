@@ -12,11 +12,14 @@ import {
 } from 'lucide-react';
 import { RichMarkdown } from './RichMarkdown';
 import { streamChat } from '../api/client';
+import { selectionToMarkdown } from '../utils/selectionSource';
 import type { ChatMessage } from '../types';
 
 interface ChatPanelProps {
   activeModel: string;
   notePath: string | null;
+  /** Changes only when a different note is opened (rename/move keep it). */
+  noteSessionKey: number;
   noteTitle: string;
   noteContent: string;
   onAppendToNote: (markdownSnippet: string) => void;
@@ -25,6 +28,22 @@ interface ChatPanelProps {
 
 const MAX_STORED_MESSAGES = 50;
 const CHAT_STORAGE_PREFIX = 'studymd_chat_history:';
+const INCLUDE_NOTE_KEY = 'studymd_chat_include_note';
+
+function loadIncludeNote(): boolean {
+  try {
+    return localStorage.getItem(INCLUDE_NOTE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+/** Messages worth sending back to the AI: no empty answers, no error notices. */
+export function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant'; content: string }[] {
+  return messages
+    .filter((m) => !m.isError && (m.role === 'user' || m.content.trim() !== ''))
+    .map((m) => ({ role: m.role, content: m.content }));
+}
 
 export function migrateChatHistory(oldNotePath: string, newNotePath: string): void {
   if (!oldNotePath || !newNotePath || oldNotePath === newNotePath) return;
@@ -83,7 +102,8 @@ function loadStoredMessages(notePath: string | null): ChatMessage[] {
           item &&
           typeof item.id === 'string' &&
           (item.role === 'user' || item.role === 'assistant') &&
-          typeof item.content === 'string'
+          typeof item.content === 'string' &&
+          (item.role === 'user' || item.content.trim() !== '')
       )
       .slice(-MAX_STORED_MESSAGES);
   } catch {
@@ -97,7 +117,8 @@ function saveStoredMessages(notePath: string | null, messages: ChatMessage[]): v
     if (messages.length === 0) {
       localStorage.removeItem(key);
     } else {
-      localStorage.setItem(key, JSON.stringify(messages.slice(-MAX_STORED_MESSAGES)));
+      const keep = messages.filter((m) => m.role === 'user' || m.content.trim() !== '');
+      localStorage.setItem(key, JSON.stringify(keep.slice(-MAX_STORED_MESSAGES)));
     }
   } catch {
     // Ignore storage quota / private mode errors
@@ -122,6 +143,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         }`}
       >
         <div
+          data-msg-id={message.role === 'assistant' ? message.id : undefined}
           className={`max-w-[95%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
             message.role === 'user'
               ? 'bg-indigo-600 text-white'
@@ -132,12 +154,15 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             <p className="whitespace-pre-wrap">{message.content}</p>
           ) : (
             <div className="prose prose-invert prose-xs max-w-none prose-p:my-1.5 prose-pre:bg-slate-900 prose-code:text-indigo-300">
-              <RichMarkdown content={message.content || (showThinking ? '생각 중...' : '')} />
+              <RichMarkdown
+                content={message.content || (showThinking ? '생각 중...' : '')}
+                sourcePositions={Boolean(message.content)}
+              />
             </div>
           )}
         </div>
 
-        {message.role === 'assistant' && message.content && (
+        {message.role === 'assistant' && message.content && !message.isError && (
           <div className="mt-1.5 flex items-center gap-1.5">
             <button
               type="button"
@@ -186,6 +211,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
   ({
     activeModel,
     notePath,
+    noteSessionKey,
     noteTitle,
     noteContent,
     onAppendToNote,
@@ -195,7 +221,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       loadStoredMessages(notePath)
     );
     const [input, setInput] = useState('');
-    const [includeNoteContext, setIncludeNoteContext] = useState(true);
+    const [includeNoteContext, setIncludeNoteContext] = useState(loadIncludeNote);
     const [isStreaming, setIsStreaming] = useState(false);
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [addedId, setAddedId] = useState<string | null>(null);
@@ -211,6 +237,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     const rafIdRef = useRef<number | null>(null);
     const streamingMsgIdRef = useRef<string | null>(null);
     const loadedNotePathRef = useRef<string | null>(notePath);
+    const loadedSessionRef = useRef<number>(noteSessionKey);
+    const messagesRef = useRef<ChatMessage[]>(messages);
+    messagesRef.current = messages;
 
     const cancelRaf = useCallback(() => {
       if (rafIdRef.current !== null) {
@@ -232,10 +261,28 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       );
     }, [cancelRaf]);
 
-    // Load per-note chat history when switching notes
+    // Follow the open note: a rename/move only changes where history is stored;
+    // opening another note saves this conversation (even mid-answer) and loads the other.
     useEffect(() => {
-      if (loadedNotePathRef.current === notePath) return;
-      // Abort any active stream from the previous note
+      if (loadedNotePathRef.current === notePath && loadedSessionRef.current === noteSessionKey) return;
+
+      if (loadedSessionRef.current === noteSessionKey) {
+        // Same note, new path (rename/move): history was migrated, keep streaming.
+        loadedNotePathRef.current = notePath;
+        return;
+      }
+
+      // Mid-answer: keep the previous note's exchange, including the partial answer.
+      // (When idle, history is already saved by the effect below.)
+      const streamingId = streamingMsgIdRef.current;
+      if (streamingId) {
+        const pending = pendingDeltaRef.current;
+        const previous = messagesRef.current.map((m) =>
+          m.id === streamingId && pending ? { ...m, content: m.content + pending } : m
+        );
+        saveStoredMessages(loadedNotePathRef.current, previous);
+      }
+
       abortRef.current?.abort();
       abortRef.current = null;
       cancelRaf();
@@ -244,8 +291,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       setIsStreaming(false);
 
       loadedNotePathRef.current = notePath;
+      loadedSessionRef.current = noteSessionKey;
       setMessages(loadStoredMessages(notePath));
-    }, [notePath, cancelRaf]);
+    }, [notePath, noteSessionKey, cancelRaf]);
 
     // Persist chat history per note (only when not actively streaming to avoid 60fps localStorage writes)
     useEffect(() => {
@@ -302,14 +350,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       streamingMsgIdRef.current = assistantId;
       pendingDeltaRef.current = '';
 
+      // Callbacks from an older (stopped) stream must not touch the new one.
+      const isCurrent = () => abortRef.current === controller;
+
       await streamChat(
         {
-          messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+          messages: historyForRequest(nextHistory),
           note_title: includeNoteContext ? noteTitle : undefined,
           note_context: includeNoteContext ? noteContent : undefined,
         },
         {
           onDelta: (chunk) => {
+            if (!isCurrent()) return;
             pendingDeltaRef.current += chunk;
             if (rafIdRef.current === null) {
               rafIdRef.current = requestAnimationFrame(() => {
@@ -319,27 +371,32 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
             }
           },
           onDone: () => {
+            if (!isCurrent()) return;
             flushPendingDelta();
             streamingMsgIdRef.current = null;
+            abortRef.current = null;
             setIsStreaming(false);
           },
           onError: (err) => {
+            if (!isCurrent()) return;
             flushPendingDelta();
             cancelRaf();
             pendingDeltaRef.current = '';
             streamingMsgIdRef.current = null;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                      ...m,
-                      content: m.content.trim()
-                        ? `${m.content}\n\n> ⚠️ **오류**: ${err}`
-                        : `> ⚠️ **오류**: ${err}`,
-                    }
-                  : m
-              )
-            );
+            setMessages((prev) => {
+              const target = prev.find((m) => m.id === assistantId);
+              const notice: ChatMessage = {
+                id: `e-${Date.now()}`,
+                role: 'assistant',
+                content: `> ⚠️ **오류**: ${err}`,
+                timestamp: target?.timestamp || '',
+                isError: true,
+              };
+              // Keep any partial answer as a normal message, add the error as its own notice
+              const kept = prev.filter((m) => m.id !== assistantId || m.content.trim() !== '');
+              return [...kept, notice];
+            });
+            abortRef.current = null;
             setIsStreaming(false);
           },
         },
@@ -348,9 +405,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     };
 
     const handleStop = () => {
-      abortRef.current?.abort();
+      const controller = abortRef.current;
+      abortRef.current = null; // detaches the old stream's callbacks
       flushPendingDelta();
       streamingMsgIdRef.current = null;
+      controller?.abort();
+      // Drop the empty placeholder if nothing arrived yet
+      setMessages((prev) => prev.filter((m) => m.role === 'user' || m.content.trim() !== ''));
       setIsStreaming(false);
     };
 
@@ -389,9 +450,32 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         setSelectionBtn(null);
         return;
       }
-      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      const range = sel.getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+
+      // Map the selection back to the answer's Markdown so formatting is kept
+      let snippet = text;
+      const startMsg = (range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.startContainer as Element)
+        : range.startContainer.parentElement
+      )?.closest('[data-msg-id]');
+      const endMsg = (range.endContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.endContainer as Element)
+        : range.endContainer.parentElement
+      )?.closest('[data-msg-id]');
+      if (startMsg && startMsg === endMsg) {
+        const msg = messagesRef.current.find((m) => m.id === startMsg.getAttribute('data-msg-id'));
+        if (msg && msg.content) {
+          try {
+            snippet = selectionToMarkdown(range, startMsg, msg.content) || text;
+          } catch {
+            snippet = text;
+          }
+        }
+      }
+
       setSelectionBtn({
-        text,
+        text: snippet,
         x: Math.min(window.innerWidth - 110, Math.max(110, rect.left + rect.width / 2)),
         y: Math.max(60, rect.top - 42),
       });
@@ -434,7 +518,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
             <input
               type="checkbox"
               checked={includeNoteContext}
-              onChange={(e) => setIncludeNoteContext(e.target.checked)}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setIncludeNoteContext(checked);
+                try {
+                  localStorage.setItem(INCLUDE_NOTE_KEY, checked ? '1' : '0');
+                } catch {
+                  // ignore storage errors
+                }
+              }}
               className="rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-0"
             />
             <BookOpen className="h-3.5 w-3.5 text-indigo-400" />

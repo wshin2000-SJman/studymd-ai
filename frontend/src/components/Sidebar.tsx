@@ -22,6 +22,8 @@ interface SidebarProps {
   activeNotePath: string | null;
   toc: TocItem[];
   notesDir: string;
+  /** The server listed only part of the notes (too many files). */
+  notesTruncated?: boolean;
   onSelectNote: (path: string) => void;
   onCreateNote: (name: string) => Promise<void>;
   onRenameNote: (oldPath: string, newName: string) => Promise<void>;
@@ -90,6 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeNotePath,
   toc,
   notesDir,
+  notesTruncated = false,
   onSelectNote,
   onCreateNote,
   onRenameNote,
@@ -626,6 +629,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
       {/* Footer showing local folder */}
       <div className="border-t border-slate-800 px-3 py-2 text-[11px] text-slate-500">
+        {notesTruncated && (
+          <div className="mb-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-300">
+            노트가 너무 많아 일부만 보여 주고 있습니다.
+          </div>
+        )}
         <div className="flex items-center gap-1.5 truncate" title={notesDir}>
           <FolderOpen className="h-3.5 w-3.5 shrink-0 text-slate-500" />
           <span className="truncate">{notesDir || '로컬 폴더'}</span>

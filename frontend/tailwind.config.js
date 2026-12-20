@@ -26,7 +26,8 @@ export default {
         },
       },
       fontFamily: {
-        sans: ['"Pretendard"', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'sans-serif'],
+        // System fonts only (no download from the internet)
+        sans: ['"Pretendard"', '"Apple SD Gothic Neo"', '"Malgun Gothic"', 'system-ui', 'sans-serif'],
         mono: ['"JetBrains Mono"', '"Fira Code"', 'Consolas', 'monospace'],
       },
     },

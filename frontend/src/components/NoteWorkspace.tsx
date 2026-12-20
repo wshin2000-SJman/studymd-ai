@@ -37,7 +37,8 @@ import {
   Replace,
 } from 'lucide-react';
 import { uploadNoteAsset } from '../api/client';
-import { extractFootnotes } from '../utils/markdown';
+import { extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
+import { selectionToSourceRange } from '../utils/selectionSource';
 import { ErrorBoundary } from './ErrorBoundary';
 import type { CursorStatus, MarkdownEditorHandle } from './MarkdownEditor';
 import { RichMarkdown } from './RichMarkdown';
@@ -49,6 +50,10 @@ const MarkdownEditor = lazy(() =>
 
 interface NoteWorkspaceProps {
   notePath: string | null;
+  /** Changes only when a different note is opened (not on rename/move). */
+  editorKey: number;
+  /** Short notice when the note isn't saved (failed / paused), else null. */
+  saveProblem?: string | null;
   noteName: string;
   content: string;
   isDirty: boolean;
@@ -65,6 +70,8 @@ type ViewMode = 'preview' | 'split' | 'edit';
 
 export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   notePath,
+  editorKey,
+  saveProblem = null,
   noteName,
   content,
   isDirty,
@@ -111,17 +118,20 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   const contentRef = useRef(content);
   const viewModeRef = useRef<ViewMode>(viewMode);
   const syncingPreviewScrollRef = useRef(false);
+  const editorKeyRef = useRef(editorKey);
+  const pendingJumpRef = useRef<TocItem | null>(null);
   contentRef.current = content;
   viewModeRef.current = viewMode;
+  editorKeyRef.current = editorKey;
 
-  // Reset transient note UI state whenever switching notes
+  // Reset transient note UI state whenever switching notes (not on rename)
   useEffect(() => {
     setSelectionPopup(null);
     setActiveFootnote(null);
     setShowTablePicker(false);
     setDocSearch('');
     setDocSearchIndex(-1);
-  }, [notePath]);
+  }, [editorKey]);
 
   const deferredContent = useDeferredValue(content);
   const [previewContent, setPreviewContent] = useState(content);
@@ -141,7 +151,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   // Reset preview content immediately when switching notes
   useEffect(() => {
     setPreviewContent(contentRef.current);
-  }, [notePath]);
+  }, [editorKey]);
 
   const footnotesMap = useMemo(() => extractFootnotes(deferredContent), [deferredContent]);
 
@@ -234,23 +244,45 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     [docSearch, docSearchIndex, docSearchMatches.length, scrollPreviewToMatch, viewMode]
   );
 
-  // Global keyboard shortcuts: Ctrl+S, Ctrl+E (cycle view mode), Ctrl+F (in preview), Escape (dismiss popovers)
+  const openReplace = useCallback(() => {
+    if (viewModeRef.current === 'preview') {
+      setViewMode(window.innerWidth < 640 ? 'edit' : 'split');
+      // The editor stays mounted (hidden) so it can open right after the layout change.
+      requestAnimationFrame(() => requestAnimationFrame(() => editorRef.current?.openReplace()));
+    } else {
+      editorRef.current?.openReplace();
+    }
+  }, []);
+
+  // Global keyboard shortcuts: Ctrl+S, Ctrl+E (cycle view mode), Ctrl+F / Ctrl+H, Escape (dismiss popovers)
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (e.isComposing || e.keyCode === 229) return; // Korean IME is composing
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && !e.altKey && key === 's') {
         e.preventDefault();
         onSave();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
+        return;
+      }
+      // Other shortcuts don't apply while a dialog is open.
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const target = e.target as HTMLElement | null;
+      const inEditor = Boolean(target?.closest?.('.cm-editor'));
+      if (mod && !e.altKey && !e.shiftKey && key === 'e') {
         e.preventDefault();
         const isNarrow = window.innerWidth < 640;
         setViewMode((prev) => {
           if (isNarrow) return prev === 'preview' ? 'edit' : 'preview';
           return prev === 'preview' ? 'split' : prev === 'split' ? 'edit' : 'preview';
         });
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && viewMode === 'preview') {
+      } else if (mod && !e.altKey && !e.shiftKey && key === 'f' && !inEditor) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
+      } else if (mod && !e.altKey && !e.shiftKey && key === 'h' && !inEditor) {
+        e.preventDefault();
+        openReplace();
       } else if (e.key === 'Escape') {
         setShowTablePicker(false);
         setActiveFootnote(null);
@@ -259,7 +291,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [onSave, viewMode]);
+  }, [onSave, openReplace]);
 
   // Close table picker on outside click
   useEffect(() => {
@@ -273,26 +305,46 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [showTablePicker]);
 
-  // Jump to TOC heading or search result line (runs only when jumpTarget changes)
+  // Jump to TOC heading or search result line. The preview part waits until
+  // the preview shows the current note (after a note switch it is a step behind).
+  const runPendingJump = useCallback(() => {
+    const target = pendingJumpRef.current;
+    if (!target) return;
+    const mode = viewModeRef.current;
+    if (mode === 'edit') {
+      pendingJumpRef.current = null;
+      return;
+    }
+    const container = previewRef.current;
+    if (!container) return;
+    pendingJumpRef.current = null;
+    if (target.id) {
+      const el = container.querySelector(`[data-heading-id="${CSS.escape(target.id)}"]`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (target.text) {
+      const snippet = target.text.replace(/^\.\.\.|\.\.\.$/g, '').trim().slice(0, 32);
+      if (snippet) scrollPreviewToMatch(snippet, 0);
+    }
+  }, [scrollPreviewToMatch]);
+
   useEffect(() => {
     if (!jumpTarget) return;
     const mode = viewModeRef.current;
-    if (mode === 'preview' || mode === 'split') {
-      const container = previewRef.current;
-      if (container && jumpTarget.id) {
-        const el = container.querySelector(`[data-heading-id="${CSS.escape(jumpTarget.id)}"]`);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      } else if (jumpTarget.text) {
-        const snippet = jumpTarget.text.replace(/^\.\.\.|\.\.\.$/g, '').trim().slice(0, 32);
-        if (snippet) scrollPreviewToMatch(snippet, 0);
-      }
-    }
     if (mode === 'edit' || mode === 'split') {
       editorRef.current?.scrollToLine(jumpTarget.line);
     }
-  }, [jumpTarget, scrollPreviewToMatch]);
+    pendingJumpRef.current = jumpTarget;
+    if (previewContent === contentRef.current) {
+      requestAnimationFrame(runPendingJump);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpTarget]);
+
+  useEffect(() => {
+    if (!pendingJumpRef.current || previewContent !== content) return;
+    const id = requestAnimationFrame(runPendingJump);
+    return () => cancelAnimationFrame(id);
+  }, [previewContent, content, viewMode, runPendingJump]);
 
   // Split-view bidirectional scroll sync
   const handleEditorScrollFraction = useCallback(
@@ -355,27 +407,64 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       // ignore DOM range extraction errors
     }
 
+    const selection: FollowUpSelection = { text, prefix, suffix };
+    try {
+      const mapped = selectionToSourceRange(range, container, previewContent, selection);
+      if (mapped) {
+        selection.start = mapped.start;
+        selection.end = mapped.end;
+        selection.sourceSlice = previewContent.slice(mapped.start, mapped.end);
+      }
+    } catch {
+      // fall back to text search
+    }
+
     setSelectionPopup({
-      selection: { text, prefix, suffix },
+      selection,
       x: Math.min(window.innerWidth - 180, Math.max(16, rect.left + rect.width / 2)),
       y: Math.max(60, rect.top - 44),
     });
   };
 
   const handleEditorAskSelection = () => {
-    const selected = editorRef.current?.getSelectedText() || '';
-    if (!selected) {
+    const sel = editorRef.current?.getSelectionRange();
+    if (!sel) {
       onNotify?.('편집기에서 질문할 단어나 문장을 먼저 드래그해 주세요.');
       return;
     }
-    onAskFollowUp({ text: selected });
+    const doc = contentRef.current;
+    onAskFollowUp({
+      text: sel.text,
+      start: sel.from,
+      end: sel.to,
+      sourceSlice: doc.slice(sel.from, sel.to),
+      prefix: doc.slice(Math.max(0, sel.from - 40), sel.from),
+      suffix: doc.slice(sel.to, sel.to + 40),
+    });
   };
 
   const handleImageUpload = useCallback(
     async (file: File) => {
+      const startedFor = editorKeyRef.current;
       try {
         onNotify?.('이미지 업로드 중...');
         const uploaded = await uploadNoteAsset(file);
+        if (editorKeyRef.current !== startedFor) {
+          // The user opened another note while uploading: don't put it in the wrong note.
+          let copied = false;
+          try {
+            await navigator.clipboard.writeText(uploaded.markdown);
+            copied = true;
+          } catch {
+            // clipboard may be blocked
+          }
+          onNotify?.(
+            copied
+              ? '업로드 중에 다른 노트로 바뀌어 이미지를 넣지 않았습니다. 이미지 링크를 복사해 두었으니 원하는 곳에 붙여 넣으세요.'
+              : `업로드 중에 다른 노트로 바뀌어 이미지를 넣지 않았습니다. 이미지 링크: ${uploaded.markdown}`
+          );
+          return;
+        }
         if (editorRef.current) {
           editorRef.current.insertText(`\n${uploaded.markdown}\n`);
         } else {
@@ -419,44 +508,23 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   };
 
   const toggleTaskCheckbox = useCallback(
-    (targetIndex: number) => {
-      const lines = contentRef.current.split(/\r?\n/);
-      let inFence = false;
-      let currentIdx = 0;
-      let changed = false;
-
-      for (let i = 0; i < lines.length; i++) {
-        if (/^\s*(```|~~~)/.test(lines[i])) {
-          inFence = !inFence;
-          continue;
-        }
-        if (inFence) continue;
-
-        const match = lines[i].match(/^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\](.*)$/);
-        if (match) {
-          if (currentIdx === targetIndex) {
-            const nextMark = match[2].toLowerCase() === 'x' ? ' ' : 'x';
-            lines[i] = `${match[1]}[${nextMark}]${match[3]}`;
-            changed = true;
-            break;
-          }
-          currentIdx += 1;
-        }
-      }
-
-      if (changed) {
-        onChangeContent(lines.join('\n'));
+    (line: number) => {
+      const next = toggleTaskAtLine(contentRef.current, line);
+      if (next !== null) {
+        onChangeContent(next);
+      } else {
+        onNotify?.('체크박스 위치를 찾지 못했습니다. 편집 화면에서 직접 바꿔 주세요.');
       }
     },
-    [onChangeContent]
+    [onChangeContent, onNotify]
   );
 
   const handleFootnoteClick = useCallback(
     (fnKey: string) => {
-      const body = footnotesMap[fnKey];
-      if (body) {
-        setActiveFootnote({ key: fnKey, body });
-      }
+      const found = findFootnote(footnotesMap, fnKey);
+      if (!found) return false;
+      setActiveFootnote(found);
+      return true;
     },
     [footnotesMap]
   );
@@ -474,6 +542,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           </span>
           {isDirty && <span className="text-[11px] text-amber-400">● 수정됨</span>}
           {isSaving && <span className="text-[11px] text-indigo-400">저장 중...</span>}
+          {saveProblem && !isSaving && isDirty && (
+            <span className="text-[11px] text-rose-400">{saveProblem}</span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -537,7 +608,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             {(viewMode === 'edit' || viewMode === 'split') && (
               <button
                 type="button"
-                onClick={() => editorRef.current?.openSearch()}
+                onClick={openReplace}
                 title="찾기 및 바꾸기 패널 열기 (Ctrl+H)"
                 className="ml-0.5 border-l border-slate-800 pl-1 text-slate-500 hover:text-indigo-300"
               >
@@ -657,10 +728,14 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       ) : (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* CodeMirror 6 Markdown Editor */}
-        {(viewMode === 'edit' || viewMode === 'split') && (
-          <div
-            className={`flex h-full flex-col ${
-              viewMode === 'split' ? 'w-1/2 border-r border-slate-800' : 'w-full'
+        {/* Kept mounted in every view mode (hidden in preview) so undo history survives */}
+        <div
+            className={`h-full flex-col ${
+              viewMode === 'preview'
+                ? 'hidden'
+                : viewMode === 'split'
+                  ? 'flex w-1/2 border-r border-slate-800'
+                  : 'flex w-full'
             }`}
           >
             {/* Formatting toolbar */}
@@ -883,7 +958,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 }
               >
                 <MarkdownEditor
-                  key={notePath ?? '__empty__'}
+                  key={editorKey}
                   ref={editorRef}
                   value={content}
                   onChange={onChangeContent}
@@ -895,7 +970,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </Suspense>
             </div>
           </div>
-        )}
 
         {/* Markdown Preview */}
         {(viewMode === 'preview' || viewMode === 'split') && (
@@ -920,6 +994,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 <RichMarkdown
                   content={previewContent}
                   enableHeadingIds
+                  sourcePositions
                   onToggleCheckbox={toggleTaskCheckbox}
                   onFootnoteClick={handleFootnoteClick}
                 />
