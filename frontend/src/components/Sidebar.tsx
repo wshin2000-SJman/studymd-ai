@@ -101,7 +101,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onJumpToHeading,
   onJumpToSearchMatch,
 }) => {
-  const [tab, setTab] = useState<'toc' | 'files'>('toc');
+  const [tab, setTab] = useState<'files' | 'toc'>('files');
   const [search, setSearch] = useState('');
   const [searchMode, setSearchMode] = useState<'name' | 'content'>('name');
   const [contentMatches, setContentMatches] = useState<SearchMatch[]>([]);
@@ -396,18 +396,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       <div className="flex items-center border-b border-slate-800 p-2 gap-1">
         <button
           type="button"
-          onClick={() => setTab('toc')}
-          className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
-            tab === 'toc'
-              ? 'bg-indigo-600 text-white shadow-sm'
-              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-          }`}
-        >
-          <ListTree className="h-3.5 w-3.5" />
-          실시간 목차 ({toc.length})
-        </button>
-        <button
-          type="button"
           onClick={() => setTab('files')}
           className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
             tab === 'files'
@@ -417,6 +405,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         >
           <FileText className="h-3.5 w-3.5" />
           노트 ({notes.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('toc')}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+            tab === 'toc'
+              ? 'bg-indigo-600 text-white shadow-sm'
+              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+          }`}
+        >
+          <ListTree className="h-3.5 w-3.5" />
+          실시간 목차 ({toc.length})
         </button>
       </div>
 
