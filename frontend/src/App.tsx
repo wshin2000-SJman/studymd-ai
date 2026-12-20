@@ -9,7 +9,6 @@ import React, {
   useState,
 } from 'react';
 import {
-  BookMarked,
   Settings,
   PanelLeft,
   PanelRight,
@@ -454,13 +453,20 @@ export default function App() {
           >
             <PanelLeft className="h-4 w-4" />
           </button>
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
-              <BookMarked className="h-4 w-4" />
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/icon-192.png"
+              alt="지식의 전당"
+              className="h-7 w-7 rounded-md shadow-sm ring-1 ring-slate-700/60"
+            />
+            <div className="flex items-baseline gap-2">
+              <span className="text-sm font-bold tracking-tight text-slate-100">
+                지식의 전당
+              </span>
+              <span className="hidden font-mono text-[10px] font-semibold tracking-widest text-indigo-400 sm:inline">
+                HALL OF KNOWLEDGE
+              </span>
             </div>
-            <span className="text-sm font-bold tracking-tight text-slate-100">
-              StudyMD <span className="text-indigo-400">AI</span>
-            </span>
           </div>
         </div>
 
