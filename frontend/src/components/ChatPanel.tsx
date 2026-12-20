@@ -428,7 +428,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         <div className="flex items-center justify-between border-b border-slate-800 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            <span className="text-xs font-semibold text-slate-100">AI 학습 채팅</span>
+            <span className="text-xs font-semibold text-slate-100">AI 채팅</span>
             <button
               type="button"
               onClick={onOpenSettings}
