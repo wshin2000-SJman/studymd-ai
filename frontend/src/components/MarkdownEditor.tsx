@@ -83,6 +83,30 @@ const markdownHighlightStyle = HighlightStyle.define([
   { tag: t.number, color: '#fbbf24' },
 ]);
 
+const koreanPhrases = EditorState.phrases.of({
+  Find: '찾기',
+  Replace: '바꾸기',
+  next: '다음',
+  previous: '이전',
+  all: '모두 선택',
+  'match case': '대소문자 구분',
+  'by word': '단어 단위',
+  regexp: '정규식',
+  replace: '바꾸기',
+  'replace all': '모두 바꾸기',
+  close: '닫기',
+  'current match': '현재 일치',
+  'replaced $ matches': '$개 바꿈',
+  'replaced match on line $': '$번 줄에서 바꿈',
+  'on line': '줄:',
+  'Go to line': '줄로 이동',
+  go: '이동',
+  'Folded lines': '접힌 줄',
+  'Unfolded lines': '펼쳐진 줄',
+  'Fold line': '접기',
+  'Unfold line': '펼치기',
+});
+
 const editorTheme = EditorView.theme({
   '&': {
     height: '100%',
@@ -370,6 +394,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           EditorView.lineWrapping,
           markdown({ base: markdownLanguage, codeLanguages: languages }),
           syntaxHighlighting(markdownHighlightStyle),
+          koreanPhrases,
           editorTheme,
           cmPlaceholder('# 제목을 입력하고 마크다운으로 공부 내용을 정리해 보세요...'),
           customShortcuts,
