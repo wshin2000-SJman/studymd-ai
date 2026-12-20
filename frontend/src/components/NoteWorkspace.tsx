@@ -23,6 +23,9 @@ import {
   Table,
   ImagePlus,
   Search,
+  ChevronUp,
+  ChevronDown,
+  Replace,
 } from 'lucide-react';
 import { uploadNoteAsset } from '../api/client';
 import { extractFootnotes } from '../utils/markdown';
@@ -78,9 +81,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     col: 1,
     selectedChars: 0,
   });
+  const [docSearch, setDocSearch] = useState('');
+  const [docSearchIndex, setDocSearchIndex] = useState(0);
 
   const previewRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MarkdownEditorHandle | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tablePickerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contentRef = useRef(content);
@@ -99,7 +105,82 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     return { charsWithSpaces, charsNoSpaces, words, readMinutes };
   }, [deferredContent]);
 
-  // Global keyboard shortcuts: Ctrl+S, Ctrl+E (cycle view mode), Escape (dismiss popovers)
+  // Document in-note search matches
+  const docSearchMatches = useMemo(() => {
+    const q = docSearch.trim().toLowerCase();
+    if (!q) return [] as number[];
+    const lower = content.toLowerCase();
+    const positions: number[] = [];
+    let from = 0;
+    while (from < lower.length && positions.length < 500) {
+      const idx = lower.indexOf(q, from);
+      if (idx === -1) break;
+      positions.push(idx);
+      from = idx + Math.max(1, q.length);
+    }
+    return positions;
+  }, [content, docSearch]);
+
+  // Sync top search input with CodeMirror 6 highlight query
+  useEffect(() => {
+    editorRef.current?.setSearchTerm(docSearch.trim());
+    setDocSearchIndex(0);
+  }, [docSearch, viewMode]);
+
+  const scrollPreviewToMatch = useCallback((term: string, matchIdx: number) => {
+    const container = previewRef.current;
+    const q = term.trim().toLowerCase();
+    if (!container || !q) return;
+
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    let current = 0;
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      const text = node.textContent || '';
+      const lower = text.toLowerCase();
+      let from = 0;
+      while (from < lower.length) {
+        const pos = lower.indexOf(q, from);
+        if (pos === -1) break;
+        if (current === matchIdx) {
+          const range = document.createRange();
+          range.setStart(node, pos);
+          range.setEnd(node, pos + q.length);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          const parentEl = node.parentElement;
+          parentEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+        current += 1;
+        from = pos + Math.max(1, q.length);
+      }
+    }
+  }, []);
+
+  const handleStepDocSearch = useCallback(
+    (direction: 1 | -1) => {
+      const total = docSearchMatches.length;
+      if (total === 0) return;
+      const nextIdx = (docSearchIndex + direction + total) % total;
+      setDocSearchIndex(nextIdx);
+
+      if (viewMode === 'edit' || viewMode === 'split') {
+        if (direction === 1) {
+          editorRef.current?.findNextMatch();
+        } else {
+          editorRef.current?.findPrevMatch();
+        }
+      }
+      if (viewMode === 'preview') {
+        scrollPreviewToMatch(docSearch, nextIdx);
+      }
+    },
+    [docSearch, docSearchIndex, docSearchMatches.length, scrollPreviewToMatch, viewMode]
+  );
+
+  // Global keyboard shortcuts: Ctrl+S, Ctrl+E (cycle view mode), Ctrl+F (in preview), Escape (dismiss popovers)
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -110,6 +191,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
         setViewMode((prev) =>
           prev === 'preview' ? 'split' : prev === 'split' ? 'edit' : 'preview'
         );
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && viewMode === 'preview') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
       } else if (e.key === 'Escape') {
         setShowTablePicker(false);
         setActiveFootnote(null);
@@ -118,7 +203,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [onSave]);
+  }, [onSave, viewMode]);
 
   // Close table picker on outside click
   useEffect(() => {
@@ -332,6 +417,75 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {/* Inline Document Search Box (works in Preview, Split & Edit) */}
+          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 focus-within:border-indigo-500/70">
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={docSearch}
+              onChange={(e) => setDocSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleStepDocSearch(e.shiftKey ? -1 : 1);
+                } else if (e.key === 'Escape') {
+                  setDocSearch('');
+                  searchInputRef.current?.blur();
+                }
+              }}
+              placeholder="문서 내 검색..."
+              className={`bg-transparent text-[11px] text-slate-200 placeholder-slate-500 transition-all focus:outline-none ${
+                docSearch ? 'w-32 sm:w-40' : 'w-24 focus:w-36 sm:w-32 sm:focus:w-44'
+              }`}
+            />
+            {docSearch && (
+              <>
+                <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                  {docSearchMatches.length > 0
+                    ? `${Math.min(docSearchIndex + 1, docSearchMatches.length)}/${docSearchMatches.length}`
+                    : '0/0'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleStepDocSearch(-1)}
+                  disabled={docSearchMatches.length === 0}
+                  title="이전 일치 (Shift+Enter)"
+                  className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+                >
+                  <ChevronUp className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStepDocSearch(1)}
+                  disabled={docSearchMatches.length === 0}
+                  title="다음 일치 (Enter)"
+                  className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+                >
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDocSearch('')}
+                  title="검색 지우기"
+                  className="rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </>
+            )}
+            {(viewMode === 'edit' || viewMode === 'split') && (
+              <button
+                type="button"
+                onClick={() => editorRef.current?.openSearch()}
+                title="찾기 및 바꾸기 패널 열기 (Ctrl+H)"
+                className="ml-0.5 border-l border-slate-800 pl-1 text-slate-500 hover:text-indigo-300"
+              >
+                <Replace className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
           {/* View mode toggle */}
           <div className="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5">
             <button
@@ -638,15 +792,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <ImagePlus className="h-3.5 w-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => editorRef.current?.openSearch()}
-                title="문서 내 찾기/바꾸기 (Ctrl+F)"
-                className="ml-auto rounded p-1 hover:bg-slate-800 hover:text-slate-100"
-              >
-                <Search className="h-3.5 w-3.5" />
               </button>
             </div>
 

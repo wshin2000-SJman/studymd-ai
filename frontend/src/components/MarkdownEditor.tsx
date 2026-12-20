@@ -32,7 +32,15 @@ import {
   bracketMatching,
 } from '@codemirror/language';
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
-import { searchKeymap, openSearchPanel, highlightSelectionMatches } from '@codemirror/search';
+import {
+  searchKeymap,
+  openSearchPanel,
+  highlightSelectionMatches,
+  SearchQuery,
+  setSearchQuery,
+  findNext,
+  findPrevious,
+} from '@codemirror/search';
 import { tags as t } from '@lezer/highlight';
 
 export interface CursorStatus {
@@ -52,6 +60,9 @@ export interface MarkdownEditorHandle {
   scrollToLine: (lineNumber: number) => void;
   getSelectedText: () => string;
   openSearch: () => void;
+  setSearchTerm: (term: string) => void;
+  findNextMatch: () => void;
+  findPrevMatch: () => void;
   setScrollFraction: (fraction: number) => void;
   focus: () => void;
 }
@@ -486,6 +497,23 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           const view = viewRef.current;
           if (!view) return;
           openSearchPanel(view);
+        },
+        setSearchTerm: (term: string) => {
+          const view = viewRef.current;
+          if (!view) return;
+          view.dispatch({
+            effects: setSearchQuery.of(new SearchQuery({ search: term, caseSensitive: false })),
+          });
+        },
+        findNextMatch: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          findNext(view);
+        },
+        findPrevMatch: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          findPrevious(view);
         },
         setScrollFraction: (fraction) => {
           const view = viewRef.current;
