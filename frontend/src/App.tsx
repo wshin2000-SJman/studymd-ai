@@ -455,7 +455,7 @@ export default function App() {
           </button>
           <div className="flex items-center gap-2.5">
             <img
-              src="/icon-192.png"
+              src="/icon-192.png?v=hk2"
               alt="지식의 전당"
               className="h-7 w-7 rounded-md shadow-sm ring-1 ring-slate-700/60"
             />
