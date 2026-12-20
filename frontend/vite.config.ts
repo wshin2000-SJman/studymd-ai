@@ -8,7 +8,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           'react-vendor': ['react', 'react-dom'],
-          'markdown-vendor': ['react-markdown', 'remark-gfm', 'rehype-raw', 'rehype-sanitize'],
+          'markdown-vendor': ['react-markdown', 'remark-gfm', 'remark-breaks', 'rehype-raw', 'rehype-sanitize'],
           'icons-vendor': ['lucide-react'],
         },
       },

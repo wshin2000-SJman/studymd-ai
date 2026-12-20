@@ -1,6 +1,7 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkBreaks from 'remark-breaks';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import {
@@ -12,6 +13,14 @@ import {
   Download,
   Bookmark,
   X,
+  Bold,
+  Italic,
+  List,
+  ListOrdered,
+  CheckSquare,
+  Quote,
+  Code,
+  Table,
 } from 'lucide-react';
 import { extractFootnotes, slugifyHeading } from '../utils/markdown';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -38,7 +47,7 @@ const SANITIZE_SCHEMA = {
   },
 };
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkBreaks];
 const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
   rehypeRaw,
   [rehypeSanitize, SANITIZE_SCHEMA],
@@ -173,6 +182,139 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     onAskFollowUp(selected);
   };
 
+  const applyFormat = (
+    prefix: string,
+    suffix = '',
+    placeholder = '텍스트',
+    linePrefix = false
+  ) => {
+    const textarea = editorRef.current;
+    if (!textarea) return;
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const selected = content.slice(start, end);
+
+    let nextContent: string;
+    let nextStart: number;
+    let nextEnd: number;
+
+    if (linePrefix) {
+      const lineStart = content.lastIndexOf('\n', start - 1) + 1;
+      nextContent = content.slice(0, lineStart) + prefix + content.slice(lineStart);
+      nextStart = start + prefix.length;
+      nextEnd = end + prefix.length;
+    } else if (selected) {
+      nextContent =
+        content.slice(0, start) + prefix + selected + suffix + content.slice(end);
+      nextStart = start + prefix.length;
+      nextEnd = start + prefix.length + selected.length;
+    } else {
+      nextContent =
+        content.slice(0, start) + prefix + placeholder + suffix + content.slice(end);
+      nextStart = start + prefix.length;
+      nextEnd = start + prefix.length + placeholder.length;
+    }
+
+    onChangeContent(nextContent);
+    requestAnimationFrame(() => {
+      textarea.focus();
+      textarea.setSelectionRange(nextStart, nextEnd);
+    });
+  };
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const textarea = editorRef.current;
+    if (!textarea) return;
+
+    if (e.key === 'Escape') {
+      setSelectionPopup(null);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      applyFormat('**', '**', '굵은 텍스트');
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
+      e.preventDefault();
+      applyFormat('*', '*', '기울임 텍스트');
+      return;
+    }
+
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const next = `${content.slice(0, start)}  ${content.slice(end)}`;
+      onChangeContent(next);
+      requestAnimationFrame(() => {
+        textarea.setSelectionRange(start + 2, start + 2);
+      });
+      return;
+    }
+
+    // Auto-continue Markdown lists on Enter
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      if (start !== end) return;
+      const lineStart = content.lastIndexOf('\n', start - 1) + 1;
+      const currentLine = content.slice(lineStart, start);
+
+      const taskMatch = currentLine.match(/^(\s*[-*]\s\[[ xX]\]\s)(.*)$/);
+      const bulletMatch = currentLine.match(/^(\s*[-*]\s)(.*)$/);
+      const numMatch = currentLine.match(/^(\s*)(\d+)\.\s(.*)$/);
+
+      if (taskMatch) {
+        e.preventDefault();
+        if (!taskMatch[2].trim()) {
+          const next = content.slice(0, lineStart) + content.slice(start);
+          onChangeContent(next);
+          requestAnimationFrame(() => textarea.setSelectionRange(lineStart, lineStart));
+        } else {
+          const indent = taskMatch[1].replace(/\[[xX]\]/, '[ ]');
+          const insert = `\n${indent}`;
+          const next = content.slice(0, start) + insert + content.slice(end);
+          onChangeContent(next);
+          requestAnimationFrame(() =>
+            textarea.setSelectionRange(start + insert.length, start + insert.length)
+          );
+        }
+      } else if (bulletMatch) {
+        e.preventDefault();
+        if (!bulletMatch[2].trim()) {
+          const next = content.slice(0, lineStart) + content.slice(start);
+          onChangeContent(next);
+          requestAnimationFrame(() => textarea.setSelectionRange(lineStart, lineStart));
+        } else {
+          const insert = `\n${bulletMatch[1]}`;
+          const next = content.slice(0, start) + insert + content.slice(end);
+          onChangeContent(next);
+          requestAnimationFrame(() =>
+            textarea.setSelectionRange(start + insert.length, start + insert.length)
+          );
+        }
+      } else if (numMatch) {
+        e.preventDefault();
+        if (!numMatch[3].trim()) {
+          const next = content.slice(0, lineStart) + content.slice(start);
+          onChangeContent(next);
+          requestAnimationFrame(() => textarea.setSelectionRange(lineStart, lineStart));
+        } else {
+          const nextNum = parseInt(numMatch[2], 10) + 1;
+          const insert = `\n${numMatch[1]}${nextNum}. `;
+          const next = content.slice(0, start) + insert + content.slice(end);
+          onChangeContent(next);
+          requestAnimationFrame(() =>
+            textarea.setSelectionRange(start + insert.length, start + insert.length)
+          );
+        }
+      }
+    }
+  };
+
   const handleExportMd = () => {
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -304,10 +446,115 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               viewMode === 'split' ? 'w-1/2 border-r border-slate-800' : 'w-full'
             }`}
           >
+            {/* Formatting toolbar */}
+            <div className="flex flex-wrap items-center gap-0.5 border-b border-slate-800 bg-slate-900/40 px-2.5 py-1 text-slate-400">
+              <button
+                type="button"
+                onClick={() => applyFormat('# ', '', '제목 1', true)}
+                title="제목 1 (# )"
+                className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
+              >
+                H1
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('## ', '', '제목 2', true)}
+                title="제목 2 (## )"
+                className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
+              >
+                H2
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('### ', '', '제목 3', true)}
+                title="제목 3 (### )"
+                className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
+              >
+                H3
+              </button>
+              <span className="mx-1 h-3.5 w-px bg-slate-800" />
+              <button
+                type="button"
+                onClick={() => applyFormat('**', '**', '굵은 텍스트')}
+                title="굵게 (Ctrl+B)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Bold className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('*', '*', '기울임')}
+                title="기울임 (Ctrl+I)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Italic className="h-3.5 w-3.5" />
+              </button>
+              <span className="mx-1 h-3.5 w-px bg-slate-800" />
+              <button
+                type="button"
+                onClick={() => applyFormat('- ', '', '목록 항목', true)}
+                title="글머리 기호 (- 항목)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <List className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('1. ', '', '번호 항목', true)}
+                title="번호 목록 (1. 항목)"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <ListOrdered className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('- [ ] ', '', '할 일', true)}
+                title="체크리스트 (- [ ] )"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('> ', '', '인용문', true)}
+                title="인용구 (> )"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Quote className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormat('\n```\n', '\n```\n', '코드를 입력하세요')}
+                title="코드 블록"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Code className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  applyFormat(
+                    '\n| 항목 | 설명 |\n| :--- | :--- |\n| ',
+                    ' | 내용 |\n',
+                    '키워드'
+                  )
+                }
+                title="표 삽입"
+                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <Table className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
             <textarea
               ref={editorRef}
               value={content}
-              onChange={(e) => onChangeContent(e.target.value)}
+              onFocus={() => setSelectionPopup(null)}
+              onChange={(e) => {
+                if (selectionPopup) setSelectionPopup(null);
+                onChangeContent(e.target.value);
+              }}
+              onKeyDown={handleEditorKeyDown}
               spellCheck={false}
               placeholder="# 제목을 입력하고 마크다운으로 공부 내용을 정리해 보세요..."
               className="h-full w-full resize-none bg-slate-950 p-5 font-mono text-sm leading-relaxed text-slate-200 placeholder-slate-600 focus:outline-none"
