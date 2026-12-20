@@ -99,6 +99,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     key: string;
     body: string;
   } | null>(null);
+  const [showTablePicker, setShowTablePicker] = useState(false);
+  const [tableHover, setTableHover] = useState<{ rows: number; cols: number }>({
+    rows: 3,
+    cols: 3,
+  });
+  const [customRows, setCustomRows] = useState(3);
+  const [customCols, setCustomCols] = useState(3);
 
   const previewRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -325,8 +332,68 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     URL.revokeObjectURL(url);
   };
 
-  // Track heading slug duplicates per render so IDs match extractToc()
+  const insertMarkdownTable = (rows: number, cols: number) => {
+    const safeRows = Math.max(2, Math.min(20, Math.floor(rows) || 3));
+    const safeCols = Math.max(1, Math.min(12, Math.floor(cols) || 3));
+    const header = `| ${Array.from({ length: safeCols }, (_, i) => `열 ${i + 1}`).join(' | ')} |`;
+    const divider = `| ${Array.from({ length: safeCols }, () => ':---').join(' | ')} |`;
+    const bodyRows = Array.from(
+      { length: safeRows - 1 },
+      () => `| ${Array.from({ length: safeCols }, () => '내용').join(' | ')} |`
+    );
+    const tableMd = `\n${header}\n${divider}\n${bodyRows.join('\n')}\n\n`;
+
+    const textarea = editorRef.current;
+    if (!textarea) {
+      onChangeContent(`${content.trimEnd()}\n${tableMd}`);
+      setShowTablePicker(false);
+      return;
+    }
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const next = `${content.slice(0, start)}${tableMd}${content.slice(end)}`;
+    onChangeContent(next);
+    setShowTablePicker(false);
+    requestAnimationFrame(() => {
+      textarea.focus();
+      const cursorPos = start + 3; // inside "열 1"
+      textarea.setSelectionRange(cursorPos, cursorPos + 3);
+    });
+  };
+
+  const toggleTaskCheckbox = (targetIndex: number) => {
+    const lines = contentRef.current.split(/\r?\n/);
+    let inFence = false;
+    let currentIdx = 0;
+    let changed = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*(```|~~~)/.test(lines[i])) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+
+      const match = lines[i].match(/^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\](.*)$/);
+      if (match) {
+        if (currentIdx === targetIndex) {
+          const nextMark = match[2].toLowerCase() === 'x' ? ' ' : 'x';
+          lines[i] = `${match[1]}[${nextMark}]${match[3]}`;
+          changed = true;
+          break;
+        }
+        currentIdx += 1;
+      }
+    }
+
+    if (changed) {
+      onChangeContent(lines.join('\n'));
+    }
+  };
+
+  // Track heading slug duplicates and task checkbox indices per render
   const slugCount: Record<string, number> = {};
+  let checkboxRenderIndex = 0;
   const nextHeadingId = (rawChildren: React.ReactNode) => {
     const plain = getTextFromChildren(rawChildren).replace(/\[\^\d+\]/g, '').trim();
     const base = slugifyHeading(plain) || 'heading';
@@ -530,20 +597,78 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               >
                 <Code className="h-3.5 w-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={() =>
-                  applyFormat(
-                    '\n| 항목 | 설명 |\n| :--- | :--- |\n| ',
-                    ' | 내용 |\n',
-                    '키워드'
-                  )
-                }
-                title="표 삽입"
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
-              >
-                <Table className="h-3.5 w-3.5" />
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowTablePicker((v) => !v)}
+                  title="표 삽입 (크기 선택)"
+                  className={`rounded p-1 hover:bg-slate-800 hover:text-slate-100 ${
+                    showTablePicker ? 'bg-slate-800 text-indigo-300' : ''
+                  }`}
+                >
+                  <Table className="h-3.5 w-3.5" />
+                </button>
+                {showTablePicker && (
+                  <div className="absolute left-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-slate-700 bg-slate-900 p-3 shadow-2xl">
+                    <div className="mb-2 flex items-center justify-between text-[11px] text-slate-300">
+                      <span className="font-medium">표 크기 선택</span>
+                      <span className="font-mono text-indigo-300">
+                        {tableHover.rows}행 × {tableHover.cols}열
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-6 gap-1">
+                      {Array.from({ length: 6 }, (_, rIdx) =>
+                        Array.from({ length: 6 }, (_, cIdx) => {
+                          const r = rIdx + 1;
+                          const c = cIdx + 1;
+                          const active = r <= tableHover.rows && c <= tableHover.cols;
+                          return (
+                            <button
+                              key={`${r}-${c}`}
+                              type="button"
+                              onMouseEnter={() =>
+                                setTableHover({ rows: Math.max(2, r), cols: c })
+                              }
+                              onClick={() => insertMarkdownTable(Math.max(2, r), c)}
+                              className={`h-5 w-5 rounded-sm border transition ${
+                                active
+                                  ? 'border-indigo-400 bg-indigo-500/40'
+                                  : 'border-slate-700 bg-slate-950 hover:border-slate-500'
+                              }`}
+                            />
+                          );
+                        })
+                      )}
+                    </div>
+                    <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-800 pt-2 text-[11px]">
+                      <input
+                        type="number"
+                        min={2}
+                        max={20}
+                        value={customRows}
+                        onChange={(e) => setCustomRows(Number(e.target.value))}
+                        className="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center text-slate-200 focus:border-indigo-500 focus:outline-none"
+                      />
+                      <span className="text-slate-500">×</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={12}
+                        value={customCols}
+                        onChange={(e) => setCustomCols(Number(e.target.value))}
+                        className="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center text-slate-200 focus:border-indigo-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => insertMarkdownTable(customRows, customCols)}
+                        className="ml-auto rounded bg-indigo-600 px-2 py-0.5 font-medium text-white hover:bg-indigo-500"
+                      >
+                        삽입
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
             <textarea
@@ -605,6 +730,21 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                         {children}
                       </h4>
                     ),
+                    input: ({ type, checked, disabled: _disabled, ...props }) => {
+                      if (type === 'checkbox') {
+                        const idx = checkboxRenderIndex++;
+                        return (
+                          <input
+                            type="checkbox"
+                            checked={Boolean(checked)}
+                            onChange={() => toggleTaskCheckbox(idx)}
+                            className="mr-1.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-600 align-middle accent-indigo-500"
+                            {...props}
+                          />
+                        );
+                      }
+                      return <input type={type} checked={checked} {...props} />;
+                    },
                     a: ({ href, children, ...props }) => {
                       const isFnRef =
                         href &&
