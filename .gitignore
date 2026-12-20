@@ -20,8 +20,9 @@ frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
 
-# Rust build artifacts
+# Rust build artifacts & compiled installers
 rust-server/target/
+installer/output/
 
 # OS / IDE
 .DS_Store
