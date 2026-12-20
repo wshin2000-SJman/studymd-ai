@@ -41,6 +41,32 @@ export function migrateChatHistory(oldNotePath: string, newNotePath: string): vo
   }
 }
 
+export function removeChatHistory(notePath: string): void {
+  if (!notePath) return;
+  try {
+    localStorage.removeItem(`${CHAT_STORAGE_PREFIX}${notePath}`);
+  } catch {
+    // ignore
+  }
+}
+
+export function removeFolderChatHistory(folderPath: string): void {
+  if (!folderPath) return;
+  try {
+    const prefix = `${CHAT_STORAGE_PREFIX}${folderPath}/`;
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k === `${CHAT_STORAGE_PREFIX}${folderPath}` || k.startsWith(prefix))) {
+        toRemove.push(k);
+      }
+    }
+    toRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore
+  }
+}
+
 function getStorageKey(notePath: string | null): string {
   return `${CHAT_STORAGE_PREFIX}${notePath || '__default__'}`;
 }
@@ -77,65 +103,6 @@ function saveStoredMessages(notePath: string | null, messages: ChatMessage[]): v
     // Ignore storage quota / private mode errors
   }
 }
-
-function extractTextContent(node: React.ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(extractTextContent).join('');
-  if (React.isValidElement(node) && node.props?.children) {
-    return extractTextContent(node.props.children);
-  }
-  return '';
-}
-
-const CodeBlock: React.FC<React.ComponentPropsWithoutRef<'pre'>> = ({
-  children,
-  className,
-  ...props
-}) => {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopyCode = async () => {
-    const text = extractTextContent(children).replace(/\n$/, '');
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Ignore clipboard permission errors
-    }
-  };
-
-  return (
-    <div className="group relative my-2">
-      <button
-        type="button"
-        onClick={handleCopyCode}
-        title="코드 복사"
-        className="absolute right-2 top-2 z-10 inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 text-[10px] text-slate-300 opacity-0 transition hover:border-indigo-500 hover:text-white group-hover:opacity-100 focus:opacity-100"
-      >
-        {copied ? (
-          <>
-            <Check className="h-3 w-3 text-emerald-400" />
-            복사됨
-          </>
-        ) : (
-          <>
-            <Copy className="h-3 w-3" />
-            복사
-          </>
-        )}
-      </button>
-      <pre className={className} {...props}>
-        {children}
-      </pre>
-    </div>
-  );
-};
-
-const MARKDOWN_COMPONENTS = {
-  pre: CodeBlock,
-};
 
 interface ChatMessageItemProps {
   message: ChatMessage;
@@ -357,13 +324,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
             setIsStreaming(false);
           },
           onError: (err) => {
+            flushPendingDelta();
             cancelRaf();
             pendingDeltaRef.current = '';
             streamingMsgIdRef.current = null;
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
-                  ? { ...m, content: `> ⚠️ **오류**: ${err}` }
+                  ? {
+                      ...m,
+                      content: m.content.trim()
+                        ? `${m.content}\n\n> ⚠️ **오류**: ${err}`
+                        : `> ⚠️ **오류**: ${err}`,
+                    }
                   : m
               )
             );
@@ -382,9 +355,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     };
 
     const handleCopy = useCallback(async (id: string, content: string) => {
-      await navigator.clipboard.writeText(content);
-      setCopiedId(id);
-      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+      try {
+        await navigator.clipboard.writeText(content);
+        setCopiedId(id);
+        setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+      } catch {
+        // Ignore clipboard permission errors
+      }
     }, []);
 
     const handleAddWhole = useCallback(

@@ -31,7 +31,12 @@ import {
 } from './api/client';
 import { Sidebar } from './components/Sidebar';
 import { NoteWorkspace } from './components/NoteWorkspace';
-import { ChatPanel, migrateChatHistory } from './components/ChatPanel';
+import {
+  ChatPanel,
+  migrateChatHistory,
+  removeChatHistory,
+  removeFolderChatHistory,
+} from './components/ChatPanel';
 import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { AboutModal } from './components/AboutModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -86,6 +91,8 @@ export default function App() {
   const contentRef = useRef<string>(content);
   const isDirtyRef = useRef<boolean>(isDirty);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightSaveRef = useRef<Promise<void> | null>(null);
+  const saveSeqRef = useRef<number>(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -189,23 +196,51 @@ export default function App() {
     };
   }, [loadNoteByPath, showToast, clearAutoSaveTimer]);
 
+  const waitForInFlightSave = useCallback(async () => {
+    if (inFlightSaveRef.current) {
+      await inFlightSaveRef.current;
+    }
+  }, []);
+
   const handleSaveNote = useCallback(
     async (overrideContent?: string) => {
       const targetPath = activeNotePathRef.current;
       if (!targetPath) return;
       clearAutoSaveTimer();
+
+      // Serialize overlapping saves so older writes never overwrite newer content
+      if (inFlightSaveRef.current) {
+        await inFlightSaveRef.current;
+        if (activeNotePathRef.current !== targetPath) return;
+      }
+
+      const seq = ++saveSeqRef.current;
       const body = overrideContent ?? contentRef.current;
       setIsSaving(true);
-      try {
-        await saveNote(targetPath, body);
-        if (activeNotePathRef.current === targetPath) {
-          setSavedContent(body);
+
+      const run = (async () => {
+        try {
+          await saveNote(targetPath, body);
+          if (activeNotePathRef.current === targetPath && saveSeqRef.current === seq) {
+            setSavedContent(body);
+          }
+          void refreshStats();
+        } catch (err) {
+          showToast(`저장 실패: ${(err as Error).message}`);
+        } finally {
+          if (saveSeqRef.current === seq) {
+            setIsSaving(false);
+          }
         }
-        void refreshStats();
-      } catch (err) {
-        showToast(`저장 실패: ${(err as Error).message}`);
+      })();
+
+      inFlightSaveRef.current = run;
+      try {
+        await run;
       } finally {
-        setIsSaving(false);
+        if (inFlightSaveRef.current === run) {
+          inFlightSaveRef.current = null;
+        }
       }
     },
     [clearAutoSaveTimer, refreshStats, showToast]
@@ -277,7 +312,9 @@ export default function App() {
         if (activeNotePathRef.current === notePath) {
           clearAutoSaveTimer();
         }
+        await waitForInFlightSave();
         await deleteNote(notePath);
+        removeChatHistory(notePath);
         const [nextList, statsData] = await Promise.all([
           listNotes(),
           getLibraryStats().catch(() => null),
@@ -330,7 +367,9 @@ export default function App() {
         clearAutoSaveTimer();
       }
       try {
+        await waitForInFlightSave();
         await deleteFolder(folderPath, hasChildren);
+        removeFolderChatHistory(folderPath);
         const [nextNotes, nextFolders, statsData] = await Promise.all([
           listNotes(),
           listFolders(),
@@ -360,6 +399,7 @@ export default function App() {
   const handleRenameNote = useCallback(
     async (oldPath: string, newName: string) => {
       try {
+        await waitForInFlightSave();
         if (activeNotePathRef.current === oldPath && isDirtyRef.current) {
           await handleSaveNote();
         }
@@ -387,6 +427,7 @@ export default function App() {
       if (newPath === notePath) return;
 
       try {
+        await waitForInFlightSave();
         if (activeNotePathRef.current === notePath && isDirtyRef.current) {
           await handleSaveNote();
         }

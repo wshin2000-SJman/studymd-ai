@@ -43,6 +43,16 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingDeltaRef = useRef('');
+  const rafRef = useRef<number | null>(null);
+
+  const flushDelta = () => {
+    rafRef.current = null;
+    const chunk = pendingDeltaRef.current;
+    if (!chunk) return;
+    pendingDeltaRef.current = '';
+    setAnswer((prev) => prev + chunk);
+  };
 
   const handleAsk = async (customQuestion?: string) => {
     const q = (customQuestion ?? question).trim();
@@ -51,6 +61,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
     setAnswer('');
     setError(null);
     setIsStreaming(true);
+    pendingDeltaRef.current = '';
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -64,9 +75,26 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
         insert_mode: insertMode === 'footnote' ? 'footnote' : 'below',
       },
       {
-        onDelta: (chunk) => setAnswer((prev) => prev + chunk),
-        onDone: () => setIsStreaming(false),
+        onDelta: (chunk) => {
+          pendingDeltaRef.current += chunk;
+          if (rafRef.current === null) {
+            rafRef.current = requestAnimationFrame(flushDelta);
+          }
+        },
+        onDone: () => {
+          if (rafRef.current !== null) {
+            cancelAnimationFrame(rafRef.current);
+            rafRef.current = null;
+          }
+          flushDelta();
+          setIsStreaming(false);
+        },
         onError: (err) => {
+          if (rafRef.current !== null) {
+            cancelAnimationFrame(rafRef.current);
+            rafRef.current = null;
+          }
+          flushDelta();
           setError(err);
           setIsStreaming(false);
         },
@@ -76,6 +104,10 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   };
 
   const handleClose = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     abortRef.current?.abort();
     onClose();
   };

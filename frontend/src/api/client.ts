@@ -282,6 +282,7 @@ async function consumeSseStream(
 
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let receivedDone = false;
 
   try {
     while (true) {
@@ -311,6 +312,7 @@ async function consumeSseStream(
             onError(evt.message || 'AI 응답 중 오류가 발생했습니다.');
             return;
           } else if (evt.type === 'done') {
+            receivedDone = true;
             onDone();
             return;
           }
@@ -318,6 +320,10 @@ async function consumeSseStream(
           // ignore malformed SSE chunk
         }
       }
+    }
+    if (!receivedDone) {
+      onError('응답 스트림이 완료되기 전에 연결이 끊겼습니다.');
+      return;
     }
     onDone();
   } catch (err) {

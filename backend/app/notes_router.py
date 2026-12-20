@@ -5,12 +5,12 @@ import secrets
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from .config import atomic_write_text, load_settings
+from .config import atomic_write_bytes, atomic_write_text, load_settings, retry_win_io
 
 router = APIRouter(prefix="/api/notes", tags=["notes"])
 
@@ -260,14 +260,22 @@ def _delete_folder_sync(folder_path: str, recursive: bool = False) -> dict:
             status_code=409,
             detail="폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.",
         )
-    if recursive:
-        shutil.rmtree(target)
-    else:
-        target.rmdir()
+    try:
+        if recursive:
+            retry_win_io(lambda: shutil.rmtree(target))
+        else:
+            retry_win_io(lambda: target.rmdir())
+    except PermissionError:
+        raise HTTPException(
+            status_code=409,
+            detail="다른 프로그램에서 폴더나 파일을 사용 중이어서 삭제할 수 없습니다.",
+        )
     return {"deleted": True, "path": folder_path}
 
 
 _FOOTNOTE_DEF_RE = re.compile(r"^\[\^[^\]]+\]:", re.MULTILINE)
+# Per-file stats cache: abs_path -> (mtime_ns, size, chars, chars_no_spaces, words, footnotes)
+_file_stats_cache: Dict[str, Tuple[int, int, int, int, int, int]] = {}
 
 
 def _compute_library_stats_sync() -> LibraryStats:
@@ -278,21 +286,44 @@ def _compute_library_stats_sync() -> LibraryStats:
     total_chars_no_spaces = 0
     total_words = 0
     total_footnotes = 0
+    seen_keys = set()
 
     for note in notes:
         if note.size > MAX_NOTE_BYTES:
             continue
         target = root / note.path
+        key = str(target)
+        seen_keys.add(key)
         try:
-            text = target.read_text(encoding="utf-8-sig")
+            st = target.stat()
         except OSError:
             continue
-        total_chars += len(text)
-        total_chars_no_spaces += len(re.sub(r"\s+", "", text))
-        stripped = text.strip()
-        if stripped:
-            total_words += len(stripped.split())
-        total_footnotes += len(_FOOTNOTE_DEF_RE.findall(text))
+
+        cached = _file_stats_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            _, _, chars, chars_no_sp, words, fns = cached
+        else:
+            try:
+                text = target.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            chars = len(text)
+            chars_no_sp = len(re.sub(r"\s+", "", text))
+            stripped = text.strip()
+            words = len(stripped.split()) if stripped else 0
+            fns = len(_FOOTNOTE_DEF_RE.findall(text)) if "[^" in text else 0
+            _file_stats_cache[key] = (st.st_mtime_ns, st.st_size, chars, chars_no_sp, words, fns)
+
+        total_chars += chars
+        total_chars_no_spaces += chars_no_sp
+        total_words += words
+        total_footnotes += fns
+
+    # Prune deleted files from cache
+    if len(_file_stats_cache) > len(seen_keys) + 64:
+        for stale in list(_file_stats_cache.keys()):
+            if stale not in seen_keys:
+                _file_stats_cache.pop(stale, None)
 
     return LibraryStats(
         total_notes=len(notes),
@@ -348,7 +379,8 @@ def _search_notes_sync(query: str, limit: int = 50) -> List[SearchMatch]:
     return matches
 
 
-def _detect_image_ext(data: bytes, filename: str) -> str:
+def _detect_image_ext(data: bytes) -> str:
+    """Strictly verify image format via magic bytes (never trust filename extension alone)."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -357,25 +389,32 @@ def _detect_image_ext(data: bytes, filename: str) -> str:
         return ".gif"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
-    ext = Path(filename or "").suffix.lower()
-    if ext in _ALLOWED_IMAGE_EXTS:
-        return ext
-    raise HTTPException(status_code=400, detail="지원하는 이미지 형식(PNG, JPG, GIF, WEBP)만 업로드할 수 있습니다.")
+    raise HTTPException(
+        status_code=400,
+        detail="유효한 이미지 파일(PNG, JPG, GIF, WEBP)만 업로드할 수 있습니다.",
+    )
 
 
-def _save_asset_sync(data: bytes, original_name: str) -> dict:
+def _save_asset_sync(data: bytes) -> dict:
     if not data:
         raise HTTPException(status_code=400, detail="빈 이미지 파일입니다.")
     if len(data) > MAX_IMAGE_BYTES:
         raise HTTPException(status_code=413, detail="이미지 크기는 최대 10MB까지 지원합니다.")
-    ext = _detect_image_ext(data, original_name)
+    ext = _detect_image_ext(data)
     root = _get_notes_root()
-    assets_dir = (root / "assets").resolve()
+    raw_assets_dir = root / "assets"
+    if raw_assets_dir.is_symlink():
+        raise HTTPException(status_code=400, detail="심볼릭 링크 assets 폴더는 지원하지 않습니다.")
+    assets_dir = raw_assets_dir.resolve()
+    try:
+        assets_dir.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="잘못된 assets 경로입니다.")
     assets_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"img_{stamp}_{secrets.token_hex(4)}{ext}"
+    filename = f"img_{stamp}_{secrets.token_hex(12)}{ext}"
     target = assets_dir / filename
-    target.write_bytes(data)
+    atomic_write_bytes(target, data)
     url = f"/api/notes/assets/{filename}"
     return {"filename": filename, "url": url, "markdown": f"![image]({url})"}
 
@@ -388,10 +427,14 @@ def _resolve_asset_path_sync(filename: str) -> Tuple[Path, str]:
     if not media_type:
         raise HTTPException(status_code=400, detail="허용되지 않은 파일 형식입니다.")
     root = _get_notes_root()
-    assets_dir = (root / "assets").resolve()
+    raw_assets_dir = root / "assets"
+    if raw_assets_dir.is_symlink():
+        raise HTTPException(status_code=400, detail="잘못된 assets 경로입니다.")
+    assets_dir = raw_assets_dir.resolve()
     candidate = (assets_dir / filename).resolve()
     try:
         candidate.relative_to(assets_dir)
+        candidate.relative_to(root)
     except ValueError:
         raise HTTPException(status_code=400, detail="잘못된 경로입니다.")
     if not candidate.exists() or not candidate.is_file() or candidate.is_symlink():
@@ -461,7 +504,10 @@ def _rename_note_sync(note_path: str, req: RenameNoteRequest) -> NoteContent:
     if dst.exists() and dst != src:
         raise HTTPException(status_code=409, detail="대상 이름의 노트가 이미 존재합니다.")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    src.rename(dst)
+    try:
+        retry_win_io(lambda: src.rename(dst))
+    except PermissionError:
+        raise HTTPException(status_code=409, detail="파일이 다른 프로그램에서 사용 중입니다.")
     rel = dst.relative_to(root).as_posix()
     stat = dst.stat()
     return NoteContent(
@@ -477,7 +523,10 @@ def _delete_note_sync(note_path: str) -> dict:
     target = _resolve_safe_path(note_path, root)
     if not target.exists():
         raise HTTPException(status_code=404, detail="노트를 찾을 수 없습니다.")
-    target.unlink()
+    try:
+        retry_win_io(lambda: target.unlink())
+    except PermissionError:
+        raise HTTPException(status_code=409, detail="파일이 다른 프로그램에서 사용 중이어서 삭제할 수 없습니다.")
     return {"deleted": True, "path": note_path}
 
 
@@ -501,7 +550,7 @@ async def upload_asset(file: UploadFile = File(...)):
     data = await file.read(MAX_IMAGE_BYTES + 1)
     if len(data) > MAX_IMAGE_BYTES:
         raise HTTPException(status_code=413, detail="이미지 크기는 최대 10MB까지 지원합니다.")
-    return await asyncio.to_thread(_save_asset_sync, data, file.filename or "image.png")
+    return await asyncio.to_thread(_save_asset_sync, data)
 
 
 @router.get("/assets/{filename}")

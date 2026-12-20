@@ -1,11 +1,15 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, TypeVar
 from pydantic import BaseModel, Field
+
+_T = TypeVar("_T")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_DIR.parent
@@ -135,6 +139,73 @@ def validate_notes_dir(path_str: str) -> Path:
     return resolved
 
 
+def retry_win_io(fn: Callable[[], _T], retries: int = 3, delay: float = 0.06) -> _T:
+    """Retry brief Windows file-lock PermissionErrors (e.g. antivirus/OneDrive indexing)."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            return fn()
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(delay * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _apply_owner_only_acl(path: Path) -> None:
+    if os.name == "nt":
+        username = os.environ.get("USERNAME", "").strip()
+        if username:
+            try:
+                subprocess.run(
+                    [
+                        "icacls",
+                        str(path),
+                        "/inheritance:r",
+                        "/grant:r",
+                        f"{username}:F",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except Exception:
+                pass
+    else:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write binary data atomically using a temporary file in the same directory and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        retry_win_io(lambda: os.replace(tmp_path, path))  # type: ignore[arg-type]
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def atomic_write_text(
     path: Path, content: str, encoding: str = "utf-8", restrict_permissions: bool = False
 ) -> None:
@@ -154,13 +225,10 @@ def atomic_write_text(
             tmp_file.write(content)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, path)
+        retry_win_io(lambda: os.replace(tmp_path, path))  # type: ignore[arg-type]
         tmp_path = None
         if restrict_permissions:
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            _apply_owner_only_acl(path)
     finally:
         if tmp_path is not None:
             try:

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
@@ -44,20 +44,30 @@ const SANITIZE_SCHEMA = {
   },
 };
 
+let katexCssLoaded = false;
+function ensureKatexCss() {
+  if (katexCssLoaded) return;
+  katexCssLoaded = true;
+  void import('katex/dist/katex.min.css');
+}
+
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkMath];
 // IMPORTANT: rehypeSanitize runs right after rehypeRaw (before rehypeKatex & rehypeHighlight)
 // so untrusted raw HTML is stripped while KaTeX math and syntax highlighting render cleanly.
 const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
   rehypeRaw,
   [rehypeSanitize, SANITIZE_SCHEMA],
-  rehypeKatex,
+  [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 200, throwOnError: false }],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 
 function preprocessHighlights(markdown: string): string {
-  // Convert ==text== to <mark>text</mark> outside fenced code blocks and inline code
+  // Fast path: skip line splitting if no highlight markers exist
+  if (!markdown.includes('==')) return markdown;
+  // Convert ==text== to <mark>text</mark> outside fenced code blocks, math blocks ($$), and inline code
   const lines = markdown.split(/\r?\n/);
   let inFence = false;
+  let inMathBlock = false;
   return lines
     .map((line) => {
       if (/^\s*(```|~~~)/.test(line)) {
@@ -65,9 +75,14 @@ function preprocessHighlights(markdown: string): string {
         return line;
       }
       if (inFence) return line;
-      // Split by inline code spans so we don't touch `==` inside code
+      if (/^\s*\$\$\s*$/.test(line)) {
+        inMathBlock = !inMathBlock;
+        return line;
+      }
+      if (inMathBlock) return line;
+      // Split by inline code spans and inline math ($...$) so we don't touch `==` inside them
       return line
-        .split(/(`[^`]*`)/g)
+        .split(/(`[^`]*`|\$[^$\n]+\$)/g)
         .map((segment, idx) =>
           idx % 2 === 1
             ? segment
@@ -146,7 +161,7 @@ const CALLOUT_STYLES: Record<
   },
 };
 
-const CodeBlock: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+const CodeBlock: React.FC<{ children?: React.ReactNode }> = React.memo(({ children }) => {
   const [copied, setCopied] = useState(false);
 
   let codeText = '';
@@ -198,7 +213,7 @@ const CodeBlock: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
       </pre>
     </div>
   );
-};
+});
 
 interface RichMarkdownProps {
   content: string;
@@ -210,6 +225,12 @@ interface RichMarkdownProps {
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
   ({ content, enableHeadingIds = false, onToggleCheckbox, onFootnoteClick }) => {
     const processed = useMemo(() => preprocessHighlights(content), [content]);
+
+    useEffect(() => {
+      if (content.includes('$')) {
+        ensureKatexCss();
+      }
+    }, [content]);
 
     const slugCount: Record<string, number> = {};
     let checkboxIndex = 0;

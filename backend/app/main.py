@@ -74,6 +74,8 @@ class SecurityMiddleware:
                 mutable.setdefault("X-Frame-Options", "DENY")
                 mutable.setdefault("Referrer-Policy", "no-referrer")
                 mutable.setdefault("Content-Security-Policy", CSP_HEADER)
+                if path.startswith("/assets/"):
+                    mutable.setdefault("Cache-Control", "public, max-age=31536000, immutable")
             await send(message)
 
         await self.app(scope, receive, send_with_security_headers)
@@ -151,10 +153,12 @@ def health():
 
 @app.get("/api/session")
 def get_session_token(request: Request):
-    """Return session token only for same-origin or explicit local dev origins."""
+    """Return session token only for browser same-origin or explicit allowed local dev origins."""
+    sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
     origin = request.headers.get("origin", "")
-    if origin and origin not in ALLOWED_ORIGINS:
-        raise HTTPException(status_code=403, detail="허용되지 않은 출처입니다.")
+    is_allowed_origin = bool(origin and origin in ALLOWED_ORIGINS)
+    if sec_fetch_site != "same-origin" and not is_allowed_origin:
+        raise HTTPException(status_code=403, detail="허용되지 않은 출처의 세션 요청입니다.")
     return JSONResponse(
         {"token": APP_SESSION_TOKEN},
         headers={"Cache-Control": "no-store"},

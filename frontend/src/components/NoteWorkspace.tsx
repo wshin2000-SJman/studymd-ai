@@ -1,4 +1,13 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Eye,
   Code2,
@@ -30,9 +39,13 @@ import {
 import { uploadNoteAsset } from '../api/client';
 import { extractFootnotes } from '../utils/markdown';
 import { ErrorBoundary } from './ErrorBoundary';
-import { MarkdownEditor, type CursorStatus, type MarkdownEditorHandle } from './MarkdownEditor';
+import type { CursorStatus, MarkdownEditorHandle } from './MarkdownEditor';
 import { RichMarkdown } from './RichMarkdown';
 import type { FollowUpSelection, TocItem } from '../types';
+
+const MarkdownEditor = lazy(() =>
+  import('./MarkdownEditor').then((m) => ({ default: m.MarkdownEditor }))
+);
 
 interface NoteWorkspaceProps {
   notePath: string | null;
@@ -111,6 +124,25 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   }, [notePath]);
 
   const deferredContent = useDeferredValue(content);
+  const [previewContent, setPreviewContent] = useState(content);
+
+  // Debounce heavy Markdown preview re-renders slightly in Split mode so rapid typing stays instant
+  useEffect(() => {
+    if (viewMode !== 'split') {
+      setPreviewContent(content);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPreviewContent(content);
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [content, viewMode]);
+
+  // Reset preview content immediately when switching notes
+  useEffect(() => {
+    setPreviewContent(contentRef.current);
+  }, [notePath]);
+
   const footnotesMap = useMemo(() => extractFootnotes(deferredContent), [deferredContent]);
 
   // Document statistics for status bar
@@ -122,11 +154,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     return { charsWithSpaces, charsNoSpaces, words, readMinutes };
   }, [deferredContent]);
 
-  // Document in-note search matches
+  // Document in-note search matches (uses deferredContent so typing stays smooth)
   const docSearchMatches = useMemo(() => {
     const q = docSearch.trim().toLowerCase();
     if (!q) return [] as number[];
-    const lower = content.toLowerCase();
+    const lower = deferredContent.toLowerCase();
     const positions: number[] = [];
     let from = 0;
     while (from < lower.length && positions.length < 500) {
@@ -136,7 +168,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       from = idx + Math.max(1, q.length);
     }
     return positions;
-  }, [content, docSearch]);
+  }, [deferredContent, docSearch]);
 
   // Sync top search input with CodeMirror 6 highlight query
   useEffect(() => {
@@ -843,16 +875,24 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             </div>
 
             <div className="min-h-0 flex-1">
-              <MarkdownEditor
-                key={notePath ?? '__empty__'}
-                ref={editorRef}
-                value={content}
-                onChange={onChangeContent}
-                onFocus={() => setSelectionPopup(null)}
-                onCursorChange={setCursorStatus}
-                onScrollFraction={handleEditorScrollFraction}
-                onPasteImage={handleImageUpload}
-              />
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center text-xs text-slate-500">
+                    에디터 로딩 중...
+                  </div>
+                }
+              >
+                <MarkdownEditor
+                  key={notePath ?? '__empty__'}
+                  ref={editorRef}
+                  value={content}
+                  onChange={onChangeContent}
+                  onFocus={() => setSelectionPopup(null)}
+                  onCursorChange={setCursorStatus}
+                  onScrollFraction={handleEditorScrollFraction}
+                  onPasteImage={handleImageUpload}
+                />
+              </Suspense>
             </div>
           </div>
         )}
@@ -878,7 +918,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 resetKey={deferredContent}
               >
                 <RichMarkdown
-                  content={deferredContent}
+                  content={previewContent}
                   enableHeadingIds
                   onToggleCheckbox={toggleTaskCheckbox}
                   onFootnoteClick={handleFootnoteClick}

@@ -39,6 +39,7 @@ export function extractToc(markdown: string): TocItem[] {
 }
 
 export function extractFootnotes(markdown: string): Record<string, string> {
+  if (!markdown.includes('[^')) return {};
   const map: Record<string, string> = {};
   const lines = markdown.split(/\r?\n/);
   let currentKey: string | null = null;
