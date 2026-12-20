@@ -1,0 +1,25 @@
+# Secrets & local user settings (NEVER commit API keys)
+backend/data/
+*.env
+.env
+.env.*
+*.bak
+*.tmp
+
+# Python
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

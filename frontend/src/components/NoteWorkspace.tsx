@@ -1,0 +1,456 @@
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
+import {
+  Eye,
+  Code2,
+  Columns2,
+  Save,
+  Sparkles,
+  Download,
+  Bookmark,
+  X,
+} from 'lucide-react';
+import { extractFootnotes, slugifyHeading } from '../utils/markdown';
+import { ErrorBoundary } from './ErrorBoundary';
+import type { TocItem } from '../types';
+
+const SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  tagNames: [
+    ...(defaultSchema.tagNames || []),
+    'details',
+    'summary',
+    'section',
+  ],
+  attributes: {
+    ...(defaultSchema.attributes || {}),
+    details: ['open'],
+    a: [
+      ...(defaultSchema.attributes?.a || []),
+      'dataFootnoteRef',
+      'dataFootnoteBackref',
+      'ariaDescribedBy',
+    ],
+    section: ['dataFootnotes', 'className'],
+  },
+};
+
+const REMARK_PLUGINS = [remarkGfm];
+const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
+  rehypeRaw,
+  [rehypeSanitize, SANITIZE_SCHEMA],
+];
+
+interface NoteWorkspaceProps {
+  noteName: string;
+  content: string;
+  isDirty: boolean;
+  isSaving: boolean;
+  jumpTarget: TocItem | null;
+  onChangeContent: (next: string) => void;
+  onSave: () => void;
+  onAskFollowUp: (selectedText: string) => void;
+}
+
+type ViewMode = 'preview' | 'split' | 'edit';
+
+function getTextFromChildren(children: React.ReactNode): string {
+  if (typeof children === 'string' || typeof children === 'number') {
+    return String(children);
+  }
+  if (Array.isArray(children)) {
+    return children.map(getTextFromChildren).join('');
+  }
+  if (React.isValidElement(children) && children.props?.children) {
+    return getTextFromChildren(children.props.children);
+  }
+  return '';
+}
+
+export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
+  noteName,
+  content,
+  isDirty,
+  isSaving,
+  jumpTarget,
+  onChangeContent,
+  onSave,
+  onAskFollowUp,
+}) => {
+  const [viewMode, setViewMode] = useState<ViewMode>('preview');
+  const [selectionPopup, setSelectionPopup] = useState<{
+    text: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [activeFootnote, setActiveFootnote] = useState<{
+    key: string;
+    body: string;
+  } | null>(null);
+
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const contentRef = useRef(content);
+  contentRef.current = content;
+
+  const deferredContent = useDeferredValue(content);
+  const footnotesMap = useMemo(
+    () => extractFootnotes(deferredContent),
+    [deferredContent]
+  );
+
+  // Handle Ctrl+S
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        onSave();
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [onSave]);
+
+  // Jump to TOC heading
+  useEffect(() => {
+    if (!jumpTarget) return;
+    if (viewMode === 'preview' || viewMode === 'split') {
+      const container = previewRef.current;
+      if (container) {
+        const el = container.querySelector(`[data-heading-id="${CSS.escape(jumpTarget.id)}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+    }
+    if (viewMode === 'edit' || viewMode === 'split') {
+      const textarea = editorRef.current;
+      if (textarea) {
+        const lines = contentRef.current.split('\n');
+        let charPos = 0;
+        for (let i = 0; i < Math.min(jumpTarget.line - 1, lines.length); i++) {
+          charPos += lines[i].length + 1;
+        }
+        textarea.focus();
+        textarea.setSelectionRange(charPos, charPos);
+      }
+    }
+  }, [jumpTarget, viewMode]);
+
+  const handlePreviewMouseUp = () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) {
+      setSelectionPopup(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text || text.length < 1) {
+      setSelectionPopup(null);
+      return;
+    }
+    const container = previewRef.current;
+    if (!container || !sel.anchorNode || !container.contains(sel.anchorNode)) {
+      setSelectionPopup(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    setSelectionPopup({
+      text,
+      x: Math.min(window.innerWidth - 180, Math.max(16, rect.left + rect.width / 2)),
+      y: Math.max(60, rect.top - 44),
+    });
+  };
+
+  const handleEditorAskSelection = () => {
+    const textarea = editorRef.current;
+    if (!textarea) return;
+    const selected = content.slice(textarea.selectionStart, textarea.selectionEnd).trim();
+    if (!selected) return;
+    onAskFollowUp(selected);
+  };
+
+  const handleExportMd = () => {
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${noteName || 'note'}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Track heading slug duplicates per render so IDs match extractToc()
+  const slugCount: Record<string, number> = {};
+  const nextHeadingId = (rawChildren: React.ReactNode) => {
+    const plain = getTextFromChildren(rawChildren).replace(/\[\^\d+\]/g, '').trim();
+    const base = slugifyHeading(plain) || 'heading';
+    const count = slugCount[base] || 0;
+    slugCount[base] = count + 1;
+    return count === 0 ? base : `${base}-${count}`;
+  };
+
+  return (
+    <section className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-950">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/50 px-4 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <h1 className="truncate text-sm font-semibold text-slate-100">
+            {noteName || '노트를 선택하세요'}
+          </h1>
+          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+            .md
+          </span>
+          {isDirty && (
+            <span className="text-[11px] text-amber-400">● 수정됨</span>
+          )}
+          {isSaving && (
+            <span className="text-[11px] text-indigo-400">저장 중...</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {/* View mode toggle */}
+          <div className="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('preview')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                viewMode === 'preview'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              미리보기
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('split')}
+              className={`hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition sm:inline-flex ${
+                viewMode === 'split'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              분할
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('edit')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                viewMode === 'edit'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              편집
+            </button>
+          </div>
+
+          {(viewMode === 'edit' || viewMode === 'split') && (
+            <button
+              type="button"
+              onClick={handleEditorAskSelection}
+              title="편집기에서 드래그한 텍스트로 추가 질문"
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              선택 질문
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onSave}
+            title="저장 (Ctrl+S)"
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+          >
+            <Save className="h-3.5 w-3.5" />
+            저장
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportMd}
+            title=".md 파일 다운로드"
+            className="rounded-md border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Hint bar in preview mode */}
+      {viewMode !== 'edit' && (
+        <div className="flex items-center justify-between border-b border-slate-900 bg-slate-950/80 px-4 py-1 text-[11px] text-slate-500">
+          <span>
+            💡 궁금한 단어나 문장을 드래그하면 <strong className="text-indigo-400">추가 질문 → 아래 삽입 또는 주석(각주)</strong>으로 바로 반영할 수 있습니다.
+          </span>
+        </div>
+      )}
+
+      {/* Workspace panes */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Markdown Editor */}
+        {(viewMode === 'edit' || viewMode === 'split') && (
+          <div
+            className={`flex h-full flex-col ${
+              viewMode === 'split' ? 'w-1/2 border-r border-slate-800' : 'w-full'
+            }`}
+          >
+            <textarea
+              ref={editorRef}
+              value={content}
+              onChange={(e) => onChangeContent(e.target.value)}
+              spellCheck={false}
+              placeholder="# 제목을 입력하고 마크다운으로 공부 내용을 정리해 보세요..."
+              className="h-full w-full resize-none bg-slate-950 p-5 font-mono text-sm leading-relaxed text-slate-200 placeholder-slate-600 focus:outline-none"
+            />
+          </div>
+        )}
+
+        {/* Markdown Preview */}
+        {(viewMode === 'preview' || viewMode === 'split') && (
+          <div
+            ref={previewRef}
+            onMouseUp={handlePreviewMouseUp}
+            onClick={() => {
+              const sel = window.getSelection();
+              if (!sel || sel.isCollapsed) setSelectionPopup(null);
+            }}
+            className={`markdown-body h-full overflow-y-auto px-6 py-6 ${
+              viewMode === 'split' ? 'w-1/2' : 'w-full'
+            }`}
+          >
+            <article className="prose prose-invert prose-slate mx-auto max-w-3xl prose-headings:scroll-mt-6 prose-a:text-indigo-400 prose-code:rounded prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-pre:border prose-pre:border-slate-800 prose-pre:bg-slate-900">
+              <ErrorBoundary
+                title="마크다운 미리보기 오류"
+                description="잘못된 마크다운 또는 HTML 구문으로 미리보기가 중단되었습니다. 편집 모드에서 구문을 수정하면 자동으로 복구됩니다."
+                resetKey={deferredContent}
+              >
+                <ReactMarkdown
+                  remarkPlugins={REMARK_PLUGINS}
+                  rehypePlugins={REHYPE_PLUGINS}
+                  components={{
+                    h1: ({ children, ...props }) => (
+                      <h1 data-heading-id={nextHeadingId(children)} {...props}>
+                        {children}
+                      </h1>
+                    ),
+                    h2: ({ children, ...props }) => (
+                      <h2 data-heading-id={nextHeadingId(children)} {...props}>
+                        {children}
+                      </h2>
+                    ),
+                    h3: ({ children, ...props }) => (
+                      <h3 data-heading-id={nextHeadingId(children)} {...props}>
+                        {children}
+                      </h3>
+                    ),
+                    h4: ({ children, ...props }) => (
+                      <h4 data-heading-id={nextHeadingId(children)} {...props}>
+                        {children}
+                      </h4>
+                    ),
+                    a: ({ href, children, ...props }) => {
+                      const isFnRef =
+                        href &&
+                        (href.includes('fn-') ||
+                          (props as Record<string, unknown>)['data-footnote-ref'] !== undefined);
+                      if (isFnRef && href) {
+                        const keyMatch = href.match(/fn-(.+)$/);
+                        const fnKey = keyMatch ? keyMatch[1] : getTextFromChildren(children).trim();
+                        return (
+                          <a
+                            href={href}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              const body = footnotesMap[fnKey];
+                              if (body) {
+                                setActiveFootnote({ key: fnKey, body });
+                              }
+                            }}
+                            title="클릭하여 주석 보기"
+                            {...props}
+                          >
+                            {children}
+                          </a>
+                        );
+                      }
+                      return (
+                        <a href={href} target="_blank" rel="noreferrer" {...props}>
+                          {children}
+                        </a>
+                      );
+                    },
+                  }}
+                >
+                  {deferredContent}
+                </ReactMarkdown>
+              </ErrorBoundary>
+            </article>
+          </div>
+        )}
+      </div>
+
+      {/* Floating selection button */}
+      {selectionPopup && (
+        <div
+          style={{
+            position: 'fixed',
+            left: `${selectionPopup.x}px`,
+            top: `${selectionPopup.y}px`,
+            transform: 'translateX(-50%)',
+          }}
+          className="z-40"
+        >
+          <button
+            type="button"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const selected = selectionPopup.text;
+              setSelectionPopup(null);
+              window.getSelection()?.removeAllRanges();
+              onAskFollowUp(selected);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/50 bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xl shadow-indigo-950/60 transition hover:bg-indigo-500"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            이 내용 추가 질문
+          </button>
+        </div>
+      )}
+
+      {/* Footnote popover card */}
+      {activeFootnote && (
+        <div className="absolute bottom-4 left-1/2 z-30 w-[92%] max-w-xl -translate-x-1/2 rounded-xl border border-indigo-500/40 bg-slate-900/95 p-4 shadow-2xl backdrop-blur">
+          <div className="mb-1.5 flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300">
+              <Bookmark className="h-3.5 w-3.5" />
+              주석 [^{activeFootnote.key}]
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveFootnote(null)}
+              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="prose prose-invert prose-sm max-w-none text-slate-200">
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{activeFootnote.body}</ReactMarkdown>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+});
+
+NoteWorkspace.displayName = 'NoteWorkspace';

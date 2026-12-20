@@ -1,0 +1,496 @@
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  BookMarked,
+  Settings,
+  PanelLeft,
+  PanelRight,
+  ListTree,
+  FileText,
+  MessageSquare,
+} from 'lucide-react';
+import {
+  createNote,
+  deleteNote,
+  getNote,
+  getSettings,
+  listNotes,
+  saveNote,
+} from './api/client';
+import { Sidebar } from './components/Sidebar';
+import { NoteWorkspace } from './components/NoteWorkspace';
+import { ChatPanel } from './components/ChatPanel';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  applyFollowUpToMarkdown,
+  extractToc,
+  findSurroundingContext,
+} from './utils/markdown';
+import type { AppSettings, InsertMode, NoteSummary, TocItem } from './types';
+
+const FollowUpModal = lazy(() =>
+  import('./components/FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [activeNotePath, setActiveNotePath] = useState<string | null>(null);
+  const [activeNoteName, setActiveNoteName] = useState<string>('');
+  const [content, setContent] = useState<string>('');
+  const [savedContent, setSavedContent] = useState<string>('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [showLeftPane, setShowLeftPane] = useState(true);
+  const [showRightPane, setShowRightPane] = useState(true);
+  const [mobileTab, setMobileTab] = useState<'sidebar' | 'note' | 'chat'>('note');
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [followUpText, setFollowUpText] = useState<string | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<TocItem | null>(null);
+
+  const isDirty = content !== savedContent;
+  const deferredContent = useDeferredValue(content);
+  const toc = useMemo(() => extractToc(deferredContent), [deferredContent]);
+
+  const activeNotePathRef = useRef<string | null>(activeNotePath);
+  const contentRef = useRef<string>(content);
+  const isDirtyRef = useRef<boolean>(isDirty);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  activeNotePathRef.current = activeNotePath;
+  contentRef.current = content;
+  isDirtyRef.current = isDirty;
+
+  const clearAutoSaveTimer = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  const loadNoteByPath = useCallback(
+    async (notePath: string) => {
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+
+      try {
+        const data = await getNote(notePath, controller.signal);
+        if (controller.signal.aborted) return;
+        setActiveNotePath(data.path);
+        setActiveNoteName(data.name);
+        setContent(data.content);
+        setSavedContent(data.content);
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        showToast(`노트 불러오기 실패: ${(err as Error).message}`);
+      }
+    },
+    [showToast]
+  );
+
+  const refreshNotes = useCallback(
+    async (selectFirstIfEmpty = false) => {
+      const list = await listNotes();
+      setNotes(list);
+      if (selectFirstIfEmpty && list.length > 0) {
+        await loadNoteByPath(list[0].path);
+      }
+    },
+    [loadNoteByPath]
+  );
+
+  // Initial load
+  useEffect(() => {
+    (async () => {
+      try {
+        const [cfg, list] = await Promise.all([getSettings(), listNotes()]);
+        setSettings(cfg);
+        setNotes(list);
+        if (list.length > 0) {
+          await loadNoteByPath(list[0].path);
+        }
+      } catch (err) {
+        showToast(`백엔드 연결 실패: ${(err as Error).message}`);
+      }
+    })();
+
+    return () => {
+      loadAbortRef.current?.abort();
+      clearAutoSaveTimer();
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [loadNoteByPath, showToast, clearAutoSaveTimer]);
+
+  const handleSaveNote = useCallback(
+    async (overrideContent?: string) => {
+      const targetPath = activeNotePathRef.current;
+      if (!targetPath) return;
+      clearAutoSaveTimer();
+      const body = overrideContent ?? contentRef.current;
+      setIsSaving(true);
+      try {
+        await saveNote(targetPath, body);
+        if (activeNotePathRef.current === targetPath) {
+          setSavedContent(body);
+        }
+      } catch (err) {
+        showToast(`저장 실패: ${(err as Error).message}`);
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [clearAutoSaveTimer, showToast]
+  );
+
+  // Debounced auto-save
+  useEffect(() => {
+    clearAutoSaveTimer();
+    if (!activeNotePath || !isDirty) return;
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      handleSaveNote();
+    }, 1200);
+    return clearAutoSaveTimer;
+  }, [activeNotePath, isDirty, content, handleSaveNote, clearAutoSaveTimer]);
+
+  // Warn before closing tab with unsaved changes
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
+
+  const handleSelectNote = useCallback(
+    async (nextPath: string) => {
+      if (nextPath === activeNotePathRef.current) {
+        setMobileTab('note');
+        return;
+      }
+      clearAutoSaveTimer();
+      if (isDirtyRef.current && activeNotePathRef.current) {
+        await handleSaveNote();
+      }
+      await loadNoteByPath(nextPath);
+      setMobileTab('note');
+    },
+    [clearAutoSaveTimer, handleSaveNote, loadNoteByPath]
+  );
+
+  const handleCreateNote = useCallback(
+    async (name: string) => {
+      try {
+        clearAutoSaveTimer();
+        if (isDirtyRef.current && activeNotePathRef.current) {
+          await handleSaveNote();
+        }
+        const created = await createNote(name);
+        await refreshNotes(false);
+        setActiveNotePath(created.path);
+        setActiveNoteName(created.name);
+        setContent(created.content);
+        setSavedContent(created.content);
+        setMobileTab('note');
+        showToast(`'${created.name}.md' 노트를 생성했습니다.`);
+      } catch (err) {
+        showToast(`생성 실패: ${(err as Error).message}`);
+      }
+    },
+    [clearAutoSaveTimer, handleSaveNote, refreshNotes, showToast]
+  );
+
+  const handleDeleteNote = useCallback(
+    async (notePath: string) => {
+      try {
+        if (activeNotePathRef.current === notePath) {
+          clearAutoSaveTimer();
+        }
+        await deleteNote(notePath);
+        const nextList = await listNotes();
+        setNotes(nextList);
+        if (activeNotePathRef.current === notePath) {
+          if (nextList.length > 0) {
+            await loadNoteByPath(nextList[0].path);
+          } else {
+            setActiveNotePath(null);
+            setActiveNoteName('');
+            setContent('');
+            setSavedContent('');
+          }
+        }
+        showToast('노트를 삭제했습니다.');
+      } catch (err) {
+        showToast(`삭제 실패: ${(err as Error).message}`);
+      }
+    },
+    [clearAutoSaveTimer, loadNoteByPath, showToast]
+  );
+
+  const handleAppendToNote = useCallback(
+    async (snippet: string) => {
+      if (!activeNotePathRef.current) {
+        showToast('먼저 왼쪽에서 노트를 선택하거나 생성해 주세요.');
+        return;
+      }
+      const next = `${contentRef.current.trimEnd()}\n\n${snippet.trim()}\n`;
+      setContent(next);
+      await handleSaveNote(next);
+      showToast('선택한 내용을 마크다운 노트에 추가했습니다.');
+    },
+    [handleSaveNote, showToast]
+  );
+
+  const handleApplyFollowUp = useCallback(
+    async (question: string, answer: string, mode: InsertMode) => {
+      if (!followUpText) return;
+      const { updatedMarkdown, footnoteNumber } = applyFollowUpToMarkdown(
+        contentRef.current,
+        followUpText,
+        question,
+        answer,
+        mode
+      );
+      setContent(updatedMarkdown);
+      setFollowUpText(null);
+      await handleSaveNote(updatedMarkdown);
+      showToast(
+        mode === 'footnote'
+          ? `주석 [^${footnoteNumber}]을(를) 노트에 추가했습니다.`
+          : '추가 질문 답변을 선택한 위치 아래에 삽입했습니다.'
+      );
+    },
+    [followUpText, handleSaveNote, showToast]
+  );
+
+  const handleRefreshNotes = useCallback(() => {
+    refreshNotes(false);
+  }, [refreshNotes]);
+
+  const handleJumpToHeading = useCallback((item: TocItem) => {
+    setJumpTarget({ ...item });
+    setMobileTab('note');
+  }, []);
+
+  const handleSaveCurrent = useCallback(() => {
+    handleSaveNote();
+  }, [handleSaveNote]);
+
+  const handleAskFollowUp = useCallback((selected: string) => {
+    setFollowUpText(selected);
+  }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    setShowSettings(true);
+  }, []);
+
+  const activeModel = settings?.model || 'gemini/gemini-2.5-flash';
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
+      {/* Top Navbar */}
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900 px-3.5">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShowLeftPane((v) => !v)}
+            title="목차/노트 사이드바 토글"
+            className="hidden rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 md:inline-flex"
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
+              <BookMarked className="h-4 w-4" />
+            </div>
+            <span className="text-sm font-bold tracking-tight text-slate-100">
+              StudyMD <span className="text-indigo-400">AI</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleOpenSettings}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-indigo-500 hover:text-white"
+          >
+            <Settings className="h-3.5 w-3.5 text-indigo-400" />
+            <span className="hidden sm:inline">API 키 / 설정</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowRightPane((v) => !v)}
+            title="AI 채팅창 토글"
+            className="hidden rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 md:inline-flex"
+          >
+            <PanelRight className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Pane Body (Responsive) */}
+      <main className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Sidebar (Notes + Real-time TOC) */}
+        <div
+          className={`${
+            mobileTab === 'sidebar' ? 'flex w-full' : 'hidden'
+          } ${showLeftPane ? 'md:flex md:w-64 lg:w-72' : 'md:hidden'} shrink-0`}
+        >
+          <Sidebar
+            notes={notes}
+            activeNotePath={activeNotePath}
+            toc={toc}
+            notesDir={settings?.notes_dir || ''}
+            onSelectNote={handleSelectNote}
+            onCreateNote={handleCreateNote}
+            onDeleteNote={handleDeleteNote}
+            onRefreshNotes={handleRefreshNotes}
+            onJumpToHeading={handleJumpToHeading}
+          />
+        </div>
+
+        {/* Center Markdown Workspace */}
+        <div
+          className={`${
+            mobileTab === 'note' ? 'flex' : 'hidden'
+          } min-w-0 flex-1 md:flex`}
+        >
+          <ErrorBoundary
+            title="워크스페이스 렌더링 오류"
+            description="노트를 표시하는 중 예기치 않은 오류가 발생했습니다."
+            resetKey={activeNotePath}
+          >
+            <NoteWorkspace
+              noteName={activeNoteName}
+              content={content}
+              isDirty={isDirty}
+              isSaving={isSaving}
+              jumpTarget={jumpTarget}
+              onChangeContent={setContent}
+              onSave={handleSaveCurrent}
+              onAskFollowUp={handleAskFollowUp}
+            />
+          </ErrorBoundary>
+        </div>
+
+        {/* Right AI Chat Panel */}
+        <div
+          className={`${
+            mobileTab === 'chat' ? 'flex w-full' : 'hidden'
+          } ${showRightPane ? 'md:flex md:w-[360px] lg:w-[420px]' : 'md:hidden'} shrink-0`}
+        >
+          <ChatPanel
+            activeModel={activeModel}
+            notePath={activeNotePath}
+            noteTitle={activeNoteName}
+            noteContent={deferredContent}
+            onAppendToNote={handleAppendToNote}
+            onOpenSettings={handleOpenSettings}
+          />
+        </div>
+      </main>
+
+      {/* Mobile Bottom Navigation (for Android/PWA readiness) */}
+      <nav className="flex h-12 shrink-0 items-center justify-around border-t border-slate-800 bg-slate-900 md:hidden">
+        <button
+          type="button"
+          onClick={() => setMobileTab('sidebar')}
+          className={`flex flex-col items-center gap-0.5 text-[10px] ${
+            mobileTab === 'sidebar' ? 'text-indigo-400' : 'text-slate-400'
+          }`}
+        >
+          <ListTree className="h-4 w-4" />
+          목차/노트
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab('note')}
+          className={`flex flex-col items-center gap-0.5 text-[10px] ${
+            mobileTab === 'note' ? 'text-indigo-400' : 'text-slate-400'
+          }`}
+        >
+          <FileText className="h-4 w-4" />
+          마크다운
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab('chat')}
+          className={`flex flex-col items-center gap-0.5 text-[10px] ${
+            mobileTab === 'chat' ? 'text-indigo-400' : 'text-slate-400'
+          }`}
+        >
+          <MessageSquare className="h-4 w-4" />
+          AI 채팅
+        </button>
+      </nav>
+
+      {/* Follow-up Modal (Lazy-loaded) */}
+      {followUpText && (
+        <Suspense fallback={null}>
+          <FollowUpModal
+            selectedText={followUpText}
+            surroundingContext={findSurroundingContext(content, followUpText)}
+            noteTitle={activeNoteName}
+            activeModel={activeModel}
+            onClose={() => setFollowUpText(null)}
+            onApply={handleApplyFollowUp}
+          />
+        </Suspense>
+      )}
+
+      {/* Settings Modal (Lazy-loaded) */}
+      {showSettings && settings && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            settings={settings}
+            onClose={() => setShowSettings(false)}
+            onSaved={async (updated) => {
+              setSettings(updated);
+              await refreshNotes(!activeNotePath);
+              showToast(`설정이 저장되었습니다 (${updated.model})`);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div className="fixed bottom-16 left-1/2 z-50 -translate-x-1/2 rounded-full border border-indigo-500/40 bg-slate-900/95 px-4 py-2 text-xs font-medium text-slate-100 shadow-2xl md:bottom-5">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

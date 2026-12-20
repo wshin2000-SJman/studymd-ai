@@ -1,0 +1,266 @@
+import asyncio
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import List, Tuple
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from .config import atomic_write_text, load_settings
+
+router = APIRouter(prefix="/api/notes", tags=["notes"])
+
+MAX_NOTE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_SCAN_DEPTH = 6
+MAX_NOTES_COUNT = 2000
+_IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".obsidian", ".trash"})
+
+_INVALID_WIN_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+class NoteSummary(BaseModel):
+    path: str
+    name: str
+    updated_at: str
+    size: int
+
+
+class NoteContent(BaseModel):
+    path: str
+    name: str
+    content: str
+    updated_at: str
+
+
+class CreateNoteRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(default="", max_length=MAX_NOTE_BYTES)
+
+
+class UpdateNoteRequest(BaseModel):
+    content: str = Field(..., max_length=MAX_NOTE_BYTES)
+
+
+class RenameNoteRequest(BaseModel):
+    new_name: str = Field(..., min_length=1, max_length=200)
+
+
+def _get_notes_root() -> Path:
+    settings = load_settings()
+    root = Path(settings.notes_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _validate_note_segments(raw_path: str) -> List[str]:
+    normalized = raw_path.strip().replace("\\", "/")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts:
+        raise HTTPException(status_code=400, detail="노트 이름이 비어 있습니다.")
+    if len(parts) > MAX_SCAN_DEPTH + 1:
+        raise HTTPException(status_code=400, detail="폴더 깊이가 너무 깊습니다.")
+
+    for segment in parts:
+        if segment in (".", ".."):
+            raise HTTPException(status_code=400, detail="잘못된 파일 경로입니다.")
+        if _INVALID_WIN_CHARS_RE.search(segment):
+            raise HTTPException(
+                status_code=400,
+                detail='파일 이름에 사용할 수 없는 문자가 포함되어 있습니다: <>:"|?*',
+            )
+        if segment.endswith(" ") or segment.endswith("."):
+            raise HTTPException(
+                status_code=400,
+                detail="파일 또는 폴더 이름은 공백이나 마침표(.)로 끝날 수 없습니다.",
+            )
+        stem = segment.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Windows 예약어('{stem}')는 파일 이름으로 사용할 수 없습니다.",
+            )
+    return parts
+
+
+def _resolve_safe_path(note_path: str, root: Path) -> Path:
+    parts = _validate_note_segments(note_path)
+    if not parts[-1].lower().endswith(".md"):
+        parts[-1] = f"{parts[-1]}.md"
+
+    # Reject symlinks at any segment inside root
+    probe = root
+    for seg in parts:
+        probe = probe / seg
+        if probe.is_symlink():
+            raise HTTPException(status_code=400, detail="심볼릭 링크 파일은 지원하지 않습니다.")
+
+    target = probe.resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="잘못된 파일 경로입니다.")
+    return target
+
+
+def _scan_markdown_files(root: Path) -> List[NoteSummary]:
+    notes: List[NoteSummary] = []
+    stack: List[Tuple[str, int]] = [(str(root), 0)]
+    root_str = str(root)
+
+    while stack and len(notes) < MAX_NOTES_COUNT:
+        current_dir, depth = stack.pop()
+        try:
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    if len(notes) >= MAX_NOTES_COUNT:
+                        break
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < MAX_SCAN_DEPTH and entry.name not in _IGNORED_DIRS:
+                                stack.append((entry.path, depth + 1))
+                        elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".md"):
+                            stat = entry.stat(follow_symlinks=False)
+                            rel = os.path.relpath(entry.path, root_str).replace("\\", "/")
+                            notes.append(
+                                NoteSummary(
+                                    path=rel,
+                                    name=Path(entry.name).stem,
+                                    updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                                    size=stat.st_size,
+                                )
+                            )
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    notes.sort(key=lambda item: item.updated_at, reverse=True)
+    return notes
+
+
+def _list_notes_sync() -> List[NoteSummary]:
+    root = _get_notes_root()
+    return _scan_markdown_files(root)
+
+
+def _read_note_sync(note_path: str) -> NoteContent:
+    root = _get_notes_root()
+    target = _resolve_safe_path(note_path, root)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="노트를 찾을 수 없습니다.")
+    stat = target.stat()
+    if stat.st_size > MAX_NOTE_BYTES:
+        raise HTTPException(status_code=413, detail="노트 파일 크기가 5MB를 초과하여 열 수 없습니다.")
+    rel = target.relative_to(root).as_posix()
+    content = target.read_text(encoding="utf-8-sig")
+    return NoteContent(
+        path=rel,
+        name=target.stem,
+        content=content,
+        updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+    )
+
+
+def _create_note_sync(req: CreateNoteRequest) -> NoteContent:
+    root = _get_notes_root()
+    target = _resolve_safe_path(req.name, root)
+    if target.exists():
+        raise HTTPException(status_code=409, detail="같은 이름의 노트가 이미 존재합니다.")
+    initial_content = req.content if req.content.strip() else f"# {target.stem}\n\n"
+    if len(initial_content.encode("utf-8")) > MAX_NOTE_BYTES:
+        raise HTTPException(status_code=413, detail="노트 크기가 5MB를 초과할 수 없습니다.")
+    atomic_write_text(target, initial_content, encoding="utf-8")
+    rel = target.relative_to(root).as_posix()
+    stat = target.stat()
+    return NoteContent(
+        path=rel,
+        name=target.stem,
+        content=initial_content,
+        updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+    )
+
+
+def _update_note_sync(note_path: str, req: UpdateNoteRequest) -> NoteContent:
+    root = _get_notes_root()
+    target = _resolve_safe_path(note_path, root)
+    if len(req.content.encode("utf-8")) > MAX_NOTE_BYTES:
+        raise HTTPException(status_code=413, detail="노트 크기가 5MB를 초과할 수 없습니다.")
+    atomic_write_text(target, req.content, encoding="utf-8")
+    rel = target.relative_to(root).as_posix()
+    stat = target.stat()
+    return NoteContent(
+        path=rel,
+        name=target.stem,
+        content=req.content,
+        updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+    )
+
+
+def _rename_note_sync(note_path: str, req: RenameNoteRequest) -> NoteContent:
+    root = _get_notes_root()
+    src = _resolve_safe_path(note_path, root)
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="원본 노트를 찾을 수 없습니다.")
+    dst = _resolve_safe_path(req.new_name, root)
+    if dst.exists() and dst != src:
+        raise HTTPException(status_code=409, detail="대상 이름의 노트가 이미 존재합니다.")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dst)
+    rel = dst.relative_to(root).as_posix()
+    stat = dst.stat()
+    return NoteContent(
+        path=rel,
+        name=dst.stem,
+        content=dst.read_text(encoding="utf-8-sig"),
+        updated_at=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+    )
+
+
+def _delete_note_sync(note_path: str) -> dict:
+    root = _get_notes_root()
+    target = _resolve_safe_path(note_path, root)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="노트를 찾을 수 없습니다.")
+    target.unlink()
+    return {"deleted": True, "path": note_path}
+
+
+@router.get("", response_model=List[NoteSummary])
+async def list_notes():
+    return await asyncio.to_thread(_list_notes_sync)
+
+
+@router.get("/{note_path:path}", response_model=NoteContent)
+async def read_note(note_path: str):
+    return await asyncio.to_thread(_read_note_sync, note_path)
+
+
+@router.post("", response_model=NoteContent)
+async def create_note(req: CreateNoteRequest):
+    return await asyncio.to_thread(_create_note_sync, req)
+
+
+@router.put("/{note_path:path}", response_model=NoteContent)
+async def update_note(note_path: str, req: UpdateNoteRequest):
+    return await asyncio.to_thread(_update_note_sync, note_path, req)
+
+
+@router.patch("/{note_path:path}/rename", response_model=NoteContent)
+async def rename_note(note_path: str, req: RenameNoteRequest):
+    return await asyncio.to_thread(_rename_note_sync, note_path, req)
+
+
+@router.delete("/{note_path:path}")
+async def delete_note(note_path: str):
+    return await asyncio.to_thread(_delete_note_sync, note_path)
