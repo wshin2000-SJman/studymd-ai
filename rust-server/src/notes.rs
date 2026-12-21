@@ -971,7 +971,25 @@ fn rename_via_temp(
 ) -> Result<(), RenameFailure> {
     // A visible `.md` name: if both the rename and the rollback fail, the note is still
     // listed in the library instead of vanishing as a hidden file.
-    let tmp = src.with_file_name(format!("{}~rename-{}.md", stem_of(src), rand::random::<u32>()));
+    // Never reuse an existing name (a unix rename would replace that file).
+    let stem = stem_of(src);
+    let mut tmp = None;
+    for _ in 0..16 {
+        let candidate = src.with_file_name(format!("{stem}~rename-{}.md", rand::random::<u32>()));
+        if fs::symlink_metadata(&candidate).is_err() {
+            tmp = Some(candidate);
+            break;
+        }
+    }
+    let Some(tmp) = tmp else {
+        return Err(RenameFailure {
+            error: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "임시 이름을 정하지 못했습니다.",
+            ),
+            stranded: None,
+        });
+    };
     if let Err(error) = retry_win_io(|| ren(src, &tmp)) {
         return Err(RenameFailure { error, stranded: None });
     }
@@ -980,6 +998,18 @@ fn rename_via_temp(
         return Err(RenameFailure { error, stranded });
     }
     Ok(())
+}
+
+/// The 409 text for a failed case-only rename; names the temp file if the note was left there.
+fn rename_failure_message(f: &RenameFailure, root: &Path) -> String {
+    let e = &f.error;
+    match &f.stranded {
+        Some(tmp) => {
+            let rel = rel_path(tmp, root, tmp.to_string_lossy().to_string());
+            format!("이름 변경 실패: {e}. 노트는 '{rel}'에 그대로 있습니다.")
+        }
+        None => format!("이름 변경 실패: {e}"),
+    }
 }
 
 fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
@@ -1006,15 +1036,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         }
         if case_only {
             if let Err(f) = rename_via_temp(&src, &dst, &mut |a, b| fs::rename(a, b)) {
-                let e = f.error;
-                let msg = match f.stranded {
-                    Some(tmp) => {
-                        let rel = rel_path(&tmp, root, tmp.to_string_lossy().to_string());
-                        format!("이름 변경 실패: {e}. 노트는 '{rel}'에 그대로 있습니다.")
-                    }
-                    None => format!("이름 변경 실패: {e}"),
-                };
-                return err_resp(StatusCode::CONFLICT, msg);
+                return err_resp(StatusCode::CONFLICT, rename_failure_message(&f, root));
             }
         } else {
             // std has no portable "rename without overwrite"; check again right before
@@ -1281,6 +1303,16 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("python~rename-") && notes[0].ends_with(".md"), "{notes:?}");
         assert_eq!(stranded, r.p().join(&notes[0]));
+        let msg = rename_failure_message(
+            &RenameFailure { error: std::io::Error::new(std::io::ErrorKind::Other, "locked"), stranded: Some(stranded) },
+            r.p(),
+        );
+        assert!(msg.contains(&format!("'{}'", notes[0])), "{msg}");
+        let plain = rename_failure_message(
+            &RenameFailure { error: std::io::Error::new(std::io::ErrorKind::Other, "locked"), stranded: None },
+            r.p(),
+        );
+        assert_eq!(plain, "이름 변경 실패: locked");
     }
 
     #[tokio::test]

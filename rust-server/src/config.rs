@@ -398,6 +398,23 @@ fn atomic_write_with(
     Ok(())
 }
 
+/// Exactly the name `atomic_write_with` creates: `.<file name>.<u32>.tmp`.
+/// Anything else (another app's `.x.tmp`, the old `.rename-<n>.tmp` that may hold a note) is kept.
+fn is_own_temp_name(name: &str) -> bool {
+    let Some(inner) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    match inner.rsplit_once('.') {
+        Some((file, num)) => {
+            !file.is_empty()
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && num.parse::<u32>().is_ok()
+        }
+        None => false,
+    }
+}
+
 /// Removes the app's own leftover atomic-write temp files (`.*.tmp`) older than `max_age`
 /// directly inside `dir` (not in subfolders). Returns how many were removed.
 pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
@@ -409,7 +426,7 @@ pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with('.') && name.ends_with(".tmp") && name.len() > ".tmp".len()) {
+        if !is_own_temp_name(&name) {
             continue;
         }
         // symlink_metadata: never follow a link; only plain files are removed.
@@ -1310,6 +1327,9 @@ mod tests {
         write_aged(&t.0.join(".fresh.md.1.tmp"), Duration::from_secs(60)); // too new
         write_aged(&t.0.join("visible.tmp"), old); // not dot-prefixed
         write_aged(&t.0.join(".hidden.txt"), old); // not .tmp
+        write_aged(&t.0.join(".rename-5.tmp"), old); // old rename temp: may hold a user note
+        write_aged(&t.0.join(".foo.tmp"), old); // another app's temp
+        write_aged(&t.0.join(".note.md.99999999999.tmp"), old); // number is not a u32
         write_aged(&t.0.join("note~rename-5.md"), old); // a user note
         write_aged(&t.0.join("note.md"), old);
         fs::create_dir_all(t.0.join(".dir.tmp")).unwrap(); // folder, never touched
@@ -1319,7 +1339,18 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(
             names_in(&t.0),
-            vec![".dir.tmp", ".fresh.md.1.tmp", ".hidden.txt", "note.md", "note~rename-5.md", "sub", "visible.tmp"]
+            vec![
+                ".dir.tmp",
+                ".foo.tmp",
+                ".fresh.md.1.tmp",
+                ".hidden.txt",
+                ".note.md.99999999999.tmp",
+                ".rename-5.tmp",
+                "note.md",
+                "note~rename-5.md",
+                "sub",
+                "visible.tmp"
+            ]
         );
         assert!(t.0.join("sub/.deep.md.7.tmp").exists());
         assert_eq!(cleanup_stale_temp_files(&t.0.join("missing"), day), 0);
