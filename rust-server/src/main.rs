@@ -377,7 +377,10 @@ fn content_type_for(path: &str) -> &'static str {
 fn gzip_required() -> Response {
     (
         StatusCode::NOT_ACCEPTABLE,
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::VARY, "Accept-Encoding"),
+        ],
         "This app needs a browser that accepts gzip.",
     )
         .into_response()
@@ -428,6 +431,7 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
                     [
                         (header::CONTENT_TYPE, mime),
                         (header::CONTENT_ENCODING, "gzip"),
+                        (header::VARY, "Accept-Encoding"),
                     ],
                     asset.bytes,
                 )
@@ -474,6 +478,7 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
                 (header::CONTENT_TYPE, mime),
                 (header::CONTENT_ENCODING, "gzip"),
                 (header::CACHE_CONTROL, "no-store"),
+                (header::VARY, "Accept-Encoding"),
             ],
             index_asset.bytes,
         )
