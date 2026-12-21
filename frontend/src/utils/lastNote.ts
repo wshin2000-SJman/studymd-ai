@@ -21,9 +21,14 @@ function mirror(): void {
 
 /** Cheap: stores a reference; the sessionStorage copy is written at most once a second. */
 export function setLastNote(path: string | null, text: string): void {
+  // A fresh/reset App starts empty: don't overwrite a stored non-empty note with it.
+  if (path === null && text === '' && memText) return;
   memPath = path;
   memText = text;
-  if (timer === null) timer = setTimeout(mirror, 1000);
+  if (timer === null) {
+    timer = setTimeout(mirror, 1000);
+    (timer as { unref?: () => void }).unref?.();
+  }
 }
 
 export function getLastNote(): { path: string | null; text: string } | null {

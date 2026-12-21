@@ -870,6 +870,7 @@ export default function App() {
   }, [settings, showToast]);
 
   const handleChangeContent = useCallback((next: string) => {
+    setLastNote(activeNotePathRef.current, next);
     setContent(next);
   }, []);
 
@@ -1052,7 +1053,7 @@ export default function App() {
       {followUpSelection && (
         <ErrorBoundary
           fallback={() => null}
-          onError={() => { setFollowUpSelection(null); showToast('이 부분을 표시하지 못했습니다.'); }}
+          onError={() => { setFollowUpSelection(null); showToast('이어서 묻기 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
         >
         <Suspense fallback={null}>
           <FollowUpModal
@@ -1077,7 +1078,7 @@ export default function App() {
       {showSettings && (
         <ErrorBoundary
           fallback={() => null}
-          onError={() => { setShowSettings(false); showToast('이 부분을 표시하지 못했습니다.'); }}
+          onError={() => { setShowSettings(false); showToast('설정 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
         >
         <Suspense fallback={null}>
           <SettingsModal

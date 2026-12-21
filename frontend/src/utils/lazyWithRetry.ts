@@ -1,14 +1,14 @@
-import React, { lazy, type ComponentType } from 'react';
+import React, { lazy, useState, type ComponentType } from 'react';
 
 /**
- * Builds a value with `make(load)`, and rebuilds it on the next `get()` after
- * `load` has rejected. React.lazy caches a rejected import forever, so a retry
- * needs a fresh lazy component.
+ * Pure decision logic. `current()` returns the same built value until
+ * `resetAfterFailure()` is called AND the loader has rejected since the build.
+ * Never call resetAfterFailure during render: do it once per mount/open.
  */
-export function retryable<T>(
+export function createRetryingLoader<T>(
   make: (load: () => Promise<any>) => T,
   loader: () => Promise<any>
-): () => T {
+): { current: () => T; resetAfterFailure: () => void } {
   let failed = false;
   const build = () =>
     make(() =>
@@ -17,23 +17,29 @@ export function retryable<T>(
         throw err;
       })
     );
-  let current = build();
-  return () => {
-    if (failed) {
-      failed = false;
-      current = build();
-    }
-    return current;
+  let cur = build();
+  return {
+    current: () => cur,
+    resetAfterFailure: () => {
+      if (failed) {
+        failed = false;
+        cur = build();
+      }
+    },
   };
 }
 
-/** React.lazy that tries the import again on the next render after a failure. */
+/** React.lazy that retries the import the next time the screen is opened (mounted) after a failure. */
 export function lazyWithRetry<C extends ComponentType<any>>(
   loader: () => Promise<{ default: C }>
 ): ComponentType<React.ComponentProps<C>> {
-  const get = retryable((load) => lazy(load), loader);
+  const r = createRetryingLoader((load) => lazy(load), loader);
   return function LazyWithRetry(props: React.ComponentProps<C>) {
-    const Comp = get() as ComponentType<any>;
+    // Chosen once per mount, so a re-render never starts a second import.
+    const [Comp] = useState(() => {
+      r.resetAfterFailure();
+      return r.current() as ComponentType<any>;
+    });
     return React.createElement(Comp, props);
   };
 }

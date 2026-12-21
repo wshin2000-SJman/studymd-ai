@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { getLastNote } from '../utils/lastNote';
 
 export const CRASH_TITLE = '화면에 오류가 생겼습니다.';
@@ -7,20 +7,30 @@ export const CRASH_BODY =
 
 export function CrashScreen({ reset }: { reset: () => void }) {
   const note = useRef(getLastNote()).current;
+  const [copied, setCopied] = useState<'ok' | 'fail' | null>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
   const copy = async () => {
     const text = note?.text ?? '';
     try {
       await navigator.clipboard.writeText(text);
+      setCopied('ok');
+      return;
     } catch {
+      /* fall through */
+    }
+    let ok = false;
+    try {
       const el = areaRef.current;
       if (el) {
         el.focus();
         el.select();
-        document.execCommand('copy');
+        ok = document.execCommand('copy');
       }
+    } catch {
+      ok = false;
     }
+    setCopied(ok ? 'ok' : 'fail');
   };
 
   return (
@@ -50,6 +60,11 @@ export function CrashScreen({ reset }: { reset: () => void }) {
           다시 시도
         </button>
       </div>
+      {copied && (
+        <p className="text-xs text-slate-400">
+          {copied === 'ok' ? '복사했습니다.' : '복사하지 못했습니다. 글을 직접 선택해 복사해 주세요.'}
+        </p>
+      )}
     </div>
   );
 }
