@@ -35,7 +35,7 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
 > **2026-12-21 Windows 확인 결과(이슈 #15)**: 자동 시험·빌드, 이름 바꾸기 잠김, 짧은 잠김 뒤 저장, 포터블, OneDrive는 정상.
 > 노트 저장·삭제와 설정 저장이 잠겼을 때 OS 오류 문구(os error 5)가 그대로 나오던 2건은 고쳤습니다.
 > Windows 자동 시험이 같은 상황을 매번 확인합니다(`locked_note_save_and_delete_say_another_program_has_it`, `settings_update_while_file_locked_is_503`).
-> 남은 것: 검은 창 깜빡임 눈으로 보기, 실행 중 업그레이드, 시작 실패 알림 창 브랜치(`feat/windows-startup-dialog`) 올리기.
+> 남은 것: 검은 창 깜빡임 눈으로 보기, 실행 중 업그레이드.
 
 - [ ] **검은 창이 뜨지 않는가**: 설치본을 실행할 때, 환경설정에서 API 키를 저장할 때 콘솔 창이 깜빡이지 않아야 합니다.
 - [ ] **실행 중 업그레이드** (이제 확인할 수 있음): 설치 파일이 시작 전에 켜져 있는 `MyTinyLibrary.exe`를 끄도록 바꿨습니다(`installer/MyTinyLibrary.iss`의 `PrepareToInstall`, `taskkill`). 예전 버전을 설치하고 앱을 켜 둔 채 새 설치 파일을 실행하면
@@ -53,7 +53,7 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
 
 ## 3. 아직 만들지 않은 것 (Windows에서 작업)
 
-- [ ] **앱이 켜지다 실패할 때 알림 창**: 지금은 Windows 릴리스에 콘솔이 없어서, 시작에 실패하면 아무 창도 뜨지 않고 `startup-error.log` 만 남습니다(데이터 폴더 → 실행 파일 옆 → 현재 폴더 → 임시 폴더 순).
+- [x] **앱이 켜지다 실패할 때 알림 창**: 지금은 Windows 릴리스에 콘솔이 없어서, 시작에 실패하면 아무 창도 뜨지 않고 `startup-error.log` 만 남습니다(데이터 폴더 → 실행 파일 옆 → 현재 폴더 → 임시 폴더 순).
   - 할 일: `rust-server/src/main.rs` 의 `startup_fail` 에서 Windows일 때 `MessageBoxW`(user32)로 "My Tiny Library를 시작하지 못했습니다. 자세한 내용: <로그 경로>"를 띄웁니다.
   - 새 크레이트 없이 `#[cfg(windows)] extern "system" { fn MessageBoxW(...) -> i32; }` + `#[link(name = "user32")]` 로 충분합니다.
   - 확인 방법: 데이터 폴더 자리에 같은 이름의 **파일**을 만들어 두고 실행 → 알림 창이 떠야 합니다.
