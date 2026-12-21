@@ -363,17 +363,7 @@ pub async fn update_settings(
         }
     }
     if let Some(fk) = req.free_keys {
-        for (k, v) in fk {
-            let k = k.trim().to_lowercase();
-            if !KNOWN_PROVIDERS.contains(&k.as_str()) {
-                continue;
-            }
-            if v {
-                settings.free_keys.insert(k, true);
-            } else {
-                settings.free_keys.remove(&k);
-            }
-        }
+        crate::config::apply_free_keys(&mut settings, &fk);
     }
     // Never send an old custom key to a new, different server.
     if custom_base_changed && !new_custom_key {

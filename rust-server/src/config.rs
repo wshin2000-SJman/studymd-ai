@@ -201,10 +201,29 @@ pub fn is_free(settings: &AppSettings, provider: &str, model_id: &str) -> bool {
         || (provider == "openrouter" && model_id.to_lowercase().ends_with(":free"))
 }
 
+/// Applies a free-key update: only known providers; true inserts, false removes.
+pub fn apply_free_keys(settings: &mut AppSettings, update: &HashMap<String, bool>) {
+    for (k, v) in update {
+        let k = k.trim().to_lowercase();
+        if !KNOWN_PROVIDERS.contains(&k.as_str()) {
+            continue;
+        }
+        if *v {
+            settings.free_keys.insert(k, true);
+        } else {
+            settings.free_keys.remove(&k);
+        }
+    }
+}
+
 /// Full model ids (with provider prefix) that have no free tier.
 pub fn paid_only_models() -> Vec<String> {
-    // 미확인: 2026-12-21 2차 자료 기준
-    vec!["gemini/gemini-4-neon".into(), "gemini/gemini-4-carbon".into()]
+    // 2026-12-21 구글 공식 가격표 기준(Free Tier "Not available"). argon·2.5-flash는 표에 없어 미확인 → 숨기지 않음.
+    vec![
+        "gemini/gemini-4-neon".into(),
+        "gemini/gemini-4-carbon".into(),
+        "gemini/gemini-3.1-pro-preview".into(),
+    ]
 }
 
 pub fn model_presets() -> HashMap<String, Vec<String>> {
@@ -213,11 +232,11 @@ pub fn model_presets() -> HashMap<String, Vec<String>> {
         "gemini".into(),
         vec![
             "gemini/gemini-3.8-flash".into(),
-            "gemini/gemini-3.1-pro-preview".into(),
             "gemini/gemini-4-hydrogen".into(),
             "gemini/gemini-4-argon".into(),
             "gemini/gemini-3.1-flash-lite".into(),
             "gemini/gemini-2.5-flash".into(),
+            "gemini/gemini-3.1-pro-preview".into(),
             "gemini/gemini-4-neon".into(),
             "gemini/gemini-4-carbon".into(),
         ],
@@ -792,6 +811,24 @@ mod tests {
     }
 
     #[test]
+    fn apply_free_keys_rules() {
+        let mut s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        let mut u = HashMap::new();
+        u.insert("bogus".to_string(), true);
+        u.insert(" Gemini ".to_string(), true);
+        u.insert("openrouter".to_string(), true);
+        apply_free_keys(&mut s, &u);
+        assert_eq!(s.free_keys.get("gemini"), Some(&true));
+        assert_eq!(s.free_keys.get("openrouter"), Some(&true));
+        assert!(!s.free_keys.contains_key("bogus"));
+        let mut u2 = HashMap::new();
+        u2.insert("GEMINI".to_string(), false);
+        apply_free_keys(&mut s, &u2);
+        assert!(!s.free_keys.contains_key("gemini"));
+        assert!(s.free_keys.contains_key("openrouter"));
+    }
+
+    #[test]
     fn is_free_rules() {
         let mut s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         s.free_keys.insert("gemini".into(), true);
@@ -812,7 +849,13 @@ mod tests {
 
     #[test]
     fn public_settings_expose_new_fields() {
-        let cm = ConfigManager::new();
+        // Built directly so the test never touches real user folders.
+        let cm = ConfigManager {
+            data_dir: PathBuf::from("/tmp/n/data"),
+            settings_file: PathBuf::from("/tmp/n/data/settings.json"),
+            default_notes_dir: PathBuf::from("/tmp/n"),
+            cache: RwLock::new(None),
+        };
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         let v = serde_json::to_value(cm.to_public(&s)).unwrap();
         assert!(v.get("free_keys").is_some());
