@@ -17,9 +17,9 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
 > **이제 PR마다 자동으로 돌아갑니다.** PR을 올리면 GitHub의 "PR checks"(`.github/workflows/ci.yml`)가 Windows 컴퓨터에서 `cargo test --locked`와 `cargo check --release --locked`를 돌립니다(경고도 오류로 침). 아래 표의 Windows 전용 코드가 처음으로 컴파일되는 곳이 바로 이 검사입니다. 태그를 올려 배포할 때도(`release.yml`) 시험을 먼저 통과해야 빌드합니다.
 > 그래서 이 절은 PR 검사가 초록색이면 끝난 것으로 봐도 됩니다. 빨간색이면 그 기록에서 오류 위치를 보고, 아래 표부터 확인하세요. Windows PC에서 직접 돌려 보고 싶을 때만 아래 명령을 씁니다.
 
-- [ ] `cd rust-server` → `cargo test` 가 모두 통과하는가
+- [x] `cd rust-server` → `cargo test` 가 모두 통과하는가
   - Windows는 파일 이름 대소문자를 가리지 않아서, 이름 충돌·대소문자만 바꾸기 시험이 맥과 다른 길로 갑니다.
-- [ ] `cargo build --release` 에서 경고·오류가 없는가
+- [x] `cargo build --release` 에서 경고·오류가 없는가
   - `#[cfg(windows)]` 코드는 맥에서 컴파일되지 않습니다. 오류가 나면 아래 위치부터 보세요.
 
 | 파일 | 함수 | 내용 |
@@ -32,6 +32,11 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
 
 ## 2. 손으로 확인
 
+> **2026-12-21 Windows 확인 결과(이슈 #15)**: 자동 시험·빌드, 이름 바꾸기 잠김, 짧은 잠김 뒤 저장, 포터블, OneDrive는 정상.
+> 노트 저장·삭제와 설정 저장이 잠겼을 때 OS 오류 문구(os error 5)가 그대로 나오던 2건은 고쳤습니다.
+> Windows 자동 시험이 같은 상황을 매번 확인합니다(`locked_note_save_and_delete_say_another_program_has_it`, `settings_update_while_file_locked_is_503`).
+> 남은 것: 검은 창 깜빡임 눈으로 보기, 실행 중 업그레이드, 시작 실패 알림 창 브랜치(`feat/windows-startup-dialog`) 올리기.
+
 - [ ] **검은 창이 뜨지 않는가**: 설치본을 실행할 때, 환경설정에서 API 키를 저장할 때 콘솔 창이 깜빡이지 않아야 합니다.
 - [ ] **실행 중 업그레이드** (이제 확인할 수 있음): 설치 파일이 시작 전에 켜져 있는 `MyTinyLibrary.exe`를 끄도록 바꿨습니다(`installer/MyTinyLibrary.iss`의 `PrepareToInstall`, `taskkill`). 예전 버전을 설치하고 앱을 켜 둔 채 새 설치 파일을 실행하면
   - "My Tiny Library가 실행 중입니다. 설치를 계속하면 앱을 닫습니다. 저장하지 않은 글이 있으면 먼저 저장해 주세요." 창이 뜨는가,
@@ -41,10 +46,10 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
   - 노트(`문서\MyTinyLibrary` 등)와 설정(API 키)이 그대로인가,
   - 제어판의 버전과 `MyTinyLibrary.exe` 파일 속성의 버전이 새 버전(예: 1.0.4)인가.
   - 참고: 같은 이름의 포터블 `MyTinyLibrary.exe`가 켜져 있어도 함께 꺼집니다(노트는 그대로).
-- [ ] **파일 잠김 재시도**: 노트 파일을 다른 프로그램(예: 워드패드)으로 연 채 앱에서 저장하거나 이름을 바꿀 때, 바로 실패하지 않고 약 1초 안에 다시 시도하는가. 계속 잠겨 있으면 "다른 프로그램이 파일을 쓰고 있습니다."가 나오는가.
-- [ ] **설정 파일 잠김**: `%APPDATA%\MyTinyLibrary\data\settings.json`(포터블은 실행 파일 옆 `data\settings.json`)을 잠근 상태에서 설정을 저장하면 "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다…"가 나오고 파일 내용이 그대로인가.
-- [ ] **OneDrive 폴더**: 노트 폴더를 OneDrive 안에 두고 저장·이름 바꾸기·삭제가 정상인가.
-- [ ] **포터블 실행**: `MyTinyLibrary.exe` 옆에 빈 `portable.txt` 를 두고 USB나 바탕화면 폴더에서 실행했을 때, 노트·설정이 그 폴더의 `notes`·`data` 에 생기는가.
+- [x] **파일 잠김 재시도**: 노트 파일을 다른 프로그램(예: 워드패드)으로 연 채 앱에서 저장하거나 이름을 바꿀 때, 바로 실패하지 않고 약 1초 안에 다시 시도하는가. 계속 잠겨 있으면 "다른 프로그램이 파일을 쓰고 있습니다."가 나오는가.
+- [x] **설정 파일 잠김**: `%APPDATA%\MyTinyLibrary\data\settings.json`(포터블은 실행 파일 옆 `data\settings.json`)을 잠근 상태에서 설정을 저장하면 "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다…"가 나오고 파일 내용이 그대로인가.
+- [x] **OneDrive 폴더**: 노트 폴더를 OneDrive 안에 두고 저장·이름 바꾸기·삭제가 정상인가.
+- [x] **포터블 실행**: `MyTinyLibrary.exe` 옆에 빈 `portable.txt` 를 두고 USB나 바탕화면 폴더에서 실행했을 때, 노트·설정이 그 폴더의 `notes`·`data` 에 생기는가.
 
 ## 3. 아직 만들지 않은 것 (Windows에서 작업)
 
