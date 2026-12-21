@@ -240,6 +240,10 @@ pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase
     let (domain, ips): (Option<String>, Vec<IpAddr>) = match parsed.host() {
         Some(Host::Ipv4(ip)) => (None, vec![IpAddr::V4(ip)]),
         Some(Host::Ipv6(ip)) => (None, vec![IpAddr::V6(ip)]),
+        Some(Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => (
+            Some("localhost".to_string()),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        ),
         Some(Host::Domain(d)) => {
             let d = d.to_ascii_lowercase();
             let ips: Vec<IpAddr> = (d.as_str(), port)
@@ -259,11 +263,28 @@ pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase
     })
 }
 
-async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
-    tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_private))
+/// A slow or offline resolver (e.g. a dropped VPN) must not hold the request for the OS timeout.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TIMEOUT_MSG: &str =
+    "API Base URL 호스트를 찾는 데 시간이 너무 오래 걸립니다. 주소와 네트워크를 확인해 주세요.";
+
+async fn with_dns_timeout<T>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = Result<T, Response>>,
+) -> Result<T, Response> {
+    tokio::time::timeout(limit, fut)
         .await
-        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "주소 검증 중 오류가 발생했습니다."))?
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))
+        .unwrap_or_else(|_| Err(err_resp(StatusCode::BAD_REQUEST, DNS_TIMEOUT_MSG)))
+}
+
+async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
+    with_dns_timeout(DNS_TIMEOUT, async move {
+        tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_private))
+            .await
+            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "주소 검증 중 오류가 발생했습니다."))?
+            .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))
+    })
+    .await
 }
 
 /// HTTP client that can only connect to the addresses checked during validation
@@ -385,9 +406,12 @@ pub async fn update_settings(
         settings.api_keys.insert("custom".into(), String::new());
     }
 
-    match state.config.save(&settings) {
-        Ok(saved) => Json(state.config.to_public(&saved)).into_response(),
-        Err(msg) => err_resp(StatusCode::BAD_REQUEST, msg),
+    // Saving waits for the disk (and on Windows for icacls): keep it off the async runtime.
+    let st = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || st.config.save(&settings)).await {
+        Ok(Ok(saved)) => Json(state.config.to_public(&saved)).into_response(),
+        Ok(Err(msg)) => err_resp(StatusCode::BAD_REQUEST, msg),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "설정 저장 중 오류가 발생했습니다."),
     }
 }
 
@@ -1729,6 +1753,44 @@ mod tests {
         let lines = lb.push(b"a\nb\n\nc").unwrap();
         assert_eq!(lines, vec!["a", "b", ""]);
         assert_eq!(lb.finish(), Some("c".into()));
+    }
+
+    #[test]
+    fn line_buffer_rejects_overlong_line() {
+        let mut lb = LineBuffer::default();
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..8 {
+            assert!(lb.push(&chunk).unwrap().is_empty());
+        }
+        assert!(lb.push(b"y").is_err(), "more than 8 MB without a newline");
+        // The buffer is reset: the next line works again.
+        assert_eq!(lb.push(b"ok\n").unwrap(), vec!["ok"]);
+    }
+
+    #[test]
+    fn localhost_base_skips_dns() {
+        let v = validate_api_base("http://localhost:11434/", true).unwrap();
+        assert_eq!(v.url, "http://localhost:11434");
+        assert_eq!(v.domain.as_deref(), Some("localhost"));
+        let addrs: Vec<String> = v.addrs.iter().map(|a| a.to_string()).collect();
+        assert_eq!(addrs, vec!["127.0.0.1:11434", "[::1]:11434"]);
+        // Still only for providers that allow local addresses.
+        assert!(validate_api_base("http://LOCALHOST:8080", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn slow_dns_times_out() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<_, Response>(())
+        };
+        let r = with_dns_timeout(Duration::from_millis(20), slow).await;
+        let resp = r.unwrap_err();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["detail"], DNS_TIMEOUT_MSG);
+        assert!(with_dns_timeout(Duration::from_secs(1), async { Ok::<_, Response>(7) }).await.is_ok());
     }
 
     fn ip(s: &str) -> IpAddr {

@@ -415,7 +415,7 @@ fn is_own_temp_name(name: &str) -> bool {
     }
 }
 
-/// Removes the app's own leftover atomic-write temp files (`.*.tmp`) older than `max_age`
+/// Removes the app's own leftover atomic-write temp files (`.<name>.<u32>.tmp`) older than `max_age`
 /// directly inside `dir` (not in subfolders). Returns how many were removed.
 pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -449,6 +449,16 @@ pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
     removed
 }
 
+/// Windows: start a child process without a console window. The app itself has none
+/// (`windows_subsystem`), so Windows would otherwise open a new one that flashes on screen.
+#[cfg(windows)]
+pub(crate) fn no_console_window(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+/// Runs `icacls` and waits for it: call from blocking code (`spawn_blocking`), not an async task.
 #[cfg(windows)]
 fn apply_owner_only_acl(path: &Path) {
     let user = std::env::var("USERNAME").unwrap_or_default();
@@ -462,7 +472,7 @@ fn apply_owner_only_acl(path: &Path) {
         _ => user.to_string(),
     };
     let grant = format!("{principal}:F");
-    let result = Command::new("icacls")
+    let result = no_console_window(&mut Command::new("icacls"))
         .arg(path)
         .args(["/inheritance:r", "/grant:r", grant.as_str()])
         .stdout(Stdio::null())
@@ -689,6 +699,19 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
+    /// A manager whose data lives in `root/data` and notes in `root/notes` (tests in other modules).
+    #[cfg(test)]
+    pub(crate) fn for_test(root: &Path) -> Self {
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        Self {
+            settings_file: data.join("settings.json"),
+            data_dir: data,
+            default_notes_dir: root.join("notes"),
+            cache: RwLock::new(None),
+        }
+    }
+
     pub fn new() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -989,14 +1012,7 @@ mod tests {
     }
 
     fn cm_in(t: &TmpDir) -> ConfigManager {
-        let data = t.0.join("data");
-        fs::create_dir_all(&data).unwrap();
-        ConfigManager {
-            settings_file: data.join("settings.json"),
-            data_dir: data,
-            default_notes_dir: t.0.join("notes"),
-            cache: RwLock::new(None),
-        }
+        ConfigManager::for_test(&t.0)
     }
 
     fn backups(cm: &ConfigManager) -> Vec<String> {
