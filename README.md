@@ -194,6 +194,12 @@ studymd-ai/
 
 ---
 
+## 글꼴
+
+화면의 영문·한글은 모두 **D2Coding**(NAVER, SIL Open Font License 1.1)으로 표시합니다. 글꼴을 프로그램 안에 넣어 두어 Windows·macOS·Linux 어디서나 같은 모양으로 보입니다. 라이선스 전문: `frontend/src/assets/fonts/D2Coding-OFL.txt`
+
+---
+
 ## 제작자
 
 - **Wonseup Shin** — [https://wsshin.vercel.app/](https://wsshin.vercel.app/)

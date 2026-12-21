@@ -89,7 +89,7 @@ const markdownHighlightStyle = HighlightStyle.define([
   { tag: t.emphasis, fontStyle: 'italic', color: 'rgb(var(--c-slate-200))' },
   { tag: t.strikethrough, textDecoration: 'line-through', color: 'rgb(var(--c-slate-500))' },
   { tag: [t.link, t.url], color: 'rgb(var(--c-accent-400))', textDecoration: 'underline' },
-  { tag: t.monospace, color: 'rgb(var(--c-accent-300))', fontFamily: '"JetBrains Mono", Consolas, monospace' },
+  { tag: t.monospace, color: 'rgb(var(--c-accent-300))', fontFamily: '"D2Coding", monospace' },
   { tag: t.quote, color: 'rgb(var(--c-slate-400))', fontStyle: 'italic' },
   { tag: [t.processingInstruction, t.meta, t.punctuation], color: 'rgb(var(--c-slate-500))' },
   { tag: t.keyword, color: 'rgb(var(--c-accent-400))' },
@@ -134,7 +134,7 @@ const editorTheme = EditorView.theme({
   },
   '.cm-scroller': {
     overflow: 'auto',
-    fontFamily: '"JetBrains Mono", "Pretendard", Consolas, monospace',
+    fontFamily: '"D2Coding", monospace',
     lineHeight: '1.7',
     padding: '12px 0',
   },
