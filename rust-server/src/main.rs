@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::config::{atomic_write_bytes, ConfigManager};
+use crate::config::{atomic_write_bytes, cleanup_stale_temp_files, ConfigManager};
 use crate::notes::StatsCache;
 
 const CSP_HEADER: &str = "default-src 'self'; \
@@ -629,6 +629,17 @@ async fn main() {
             }
         }
         Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
+    }
+
+    // Leftover temp files from a crash or kill during a save (the app's own `.*.tmp` only).
+    {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let notes_root = std::path::PathBuf::from(&config.load().notes_dir);
+        let data_dir = config.data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_stale_temp_files(&notes_root, day) + cleanup_stale_temp_files(&data_dir, day)
+        })
+        .await;
     }
 
     let http_client = reqwest::Client::builder()

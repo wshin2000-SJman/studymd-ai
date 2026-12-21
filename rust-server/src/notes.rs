@@ -20,6 +20,10 @@ const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 20;
 const MAX_NOTES_COUNT: usize = 20_000;
 const TRASH_DIR: &str = ".trash";
+/// Shown when a note is not valid UTF-8 (e.g. an old CP949 file). Never lossy-decode:
+/// a later save would corrupt the file.
+pub(crate) const NON_UTF8_MSG: &str =
+    "UTF-8이 아닌 파일이라 열 수 없습니다. 메모장 등에서 UTF-8로 다시 저장해 주세요.";
 const RESERVED_TOP: &[&str] = &[
     "node_modules",
     "__pycache__",
@@ -39,6 +43,9 @@ pub struct NoteSummary {
     pub name: String,
     pub updated_at: String,
     pub size: u64,
+    /// Internal only (stats cache key); not part of the API.
+    #[serde(skip)]
+    pub mtime_ns: u128,
 }
 
 #[derive(Debug, Serialize)]
@@ -305,6 +312,7 @@ fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
                         name: stem,
                         updated_at: format_mtime(&meta),
                         size: meta.len(),
+                        mtime_ns: mtime_ns(&meta),
                     });
                 }
             }
@@ -391,11 +399,9 @@ pub async fn get_library_stats(State(state): State<Arc<AppState>>) -> Response {
             let target = root.join(&note.path);
             let key = target.to_string_lossy().to_string();
             seen.insert(key.clone());
-            let Ok(meta) = fs::metadata(&target) else {
-                continue;
-            };
-            let mt = mtime_ns(&meta);
-            let sz = meta.len();
+            // Size and mtime come from the scan; no extra metadata call per note.
+            let mt = note.mtime_ns;
+            let sz = note.size;
 
             let cached = cache.read().ok().and_then(|g| g.get(&key).copied());
             let stat = if let Some(c) = cached {
@@ -743,10 +749,24 @@ fn stem_of(target: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn note_response(target: &Path, root: &Path, fallback: String, content: String) -> Response {
-    let (updated_at, mtime) = match fs::metadata(target) {
-        Ok(m) => (format_mtime(&m), mtime_ms(&m)),
-        Err(_) => (Local::now().to_rfc3339(), 0),
+fn note_response(
+    target: &Path,
+    root: &Path,
+    fallback: String,
+    content: String,
+    meta: Option<&fs::Metadata>,
+) -> Response {
+    let fresh;
+    let meta = match meta {
+        Some(m) => Some(m),
+        None => {
+            fresh = fs::metadata(target).ok();
+            fresh.as_ref()
+        }
+    };
+    let (updated_at, mtime) = match meta {
+        Some(m) => (format_mtime(m), mtime_ms(m)),
+        None => (Local::now().to_rfc3339(), 0),
     };
     Json(NoteContent {
         path: rel_path(target, root, fallback),
@@ -774,12 +794,23 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
         && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
+/// Runs blocking file work off the async worker threads.
+async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| {
+        err_resp(StatusCode::INTERNAL_SERVER_ERROR, "서버 오류가 발생했습니다.")
+    })
+}
+
 pub async fn read_note(
     State(state): State<Arc<AppState>>,
     AxumPath(note_path): AxumPath<String>,
 ) -> Response {
     let root = get_notes_root(&state);
-    let target = match resolve_safe_note_path(&note_path, &root) {
+    blocking(move || read_note_at(&root, note_path)).await
+}
+
+fn read_note_at(root: &Path, note_path: String) -> Response {
+    let target = match resolve_safe_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -795,18 +826,17 @@ pub async fn read_note(
             "노트 파일 크기가 5MB를 초과하여 열 수 없습니다.",
         );
     }
-    let Ok(raw) = fs::read_to_string(&target) else {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "노트 읽기에 실패했습니다.");
+    let raw = match fs::read_to_string(&target) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, NON_UTF8_MSG);
+        }
+        Err(_) => {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "노트 읽기에 실패했습니다.");
+        }
     };
     let content = raw.trim_start_matches('\u{feff}').to_string();
-    Json(NoteContent {
-        path: rel_path(&target, &root, note_path),
-        name: stem_of(&target),
-        content,
-        updated_at: format_mtime(&meta),
-        mtime: mtime_ms(&meta),
-    })
-    .into_response()
+    note_response(&target, root, note_path, content, Some(&meta))
 }
 
 pub async fn create_note(
@@ -814,7 +844,11 @@ pub async fn create_note(
     Json(req): Json<CreateNoteRequest>,
 ) -> Response {
     let root = get_notes_root(&state);
-    let target = match resolve_safe_note_path(&req.name, &root) {
+    blocking(move || create_note_at(&root, req)).await
+}
+
+fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
+    let target = match resolve_safe_note_path(&req.name, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -849,7 +883,7 @@ pub async fn create_note(
         let _ = fs::remove_file(&target);
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
     }
-    note_response(&target, &root, req.name, initial)
+    note_response(&target, root, req.name, initial, None)
 }
 
 pub async fn update_note(
@@ -858,7 +892,11 @@ pub async fn update_note(
     Json(req): Json<UpdateNoteRequest>,
 ) -> Response {
     let root = get_notes_root(&state);
-    let target = match resolve_safe_note_path(&note_path, &root) {
+    blocking(move || update_note_at(&root, note_path, req)).await
+}
+
+fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Response {
+    let target = match resolve_safe_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -867,6 +905,7 @@ pub async fn update_note(
     }
     // One save at a time: the conflict check and the write must not interleave,
     // or two saves with the same base_mtime could both pass and one would be lost.
+    // Held on a blocking thread (see `update_note`), so waiting here never stalls the runtime.
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Saving never creates files (creation is POST /api/notes only).
     let meta = match fs::metadata(&target) {
@@ -896,8 +935,9 @@ pub async fn update_note(
     if let Err(e) = atomic_write_bytes(&target, req.content.as_bytes(), false) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 저장 실패: {e}"));
     }
+    let resp = note_response(&target, root, note_path, req.content, None);
     drop(_guard);
-    note_response(&target, &root, note_path, req.content)
+    resp
 }
 
 /// Serialises note saves (see `update_note`). Held only for a quick file write.
@@ -908,16 +948,49 @@ pub async fn rename_note(
     AxumPath(raw_path): AxumPath<String>,
     Json(req): Json<RenameNoteRequest>,
 ) -> Response {
-    let note_path = raw_path.strip_suffix("/rename").unwrap_or(&raw_path);
     let root = get_notes_root(&state);
-    let src = match resolve_safe_note_path(note_path, &root) {
+    blocking(move || {
+        let note_path = raw_path.strip_suffix("/rename").unwrap_or(&raw_path);
+        rename_note_at(&root, note_path, req.new_name)
+    })
+    .await
+}
+
+/// Where the note ended up when a two-step rename could not finish or be undone.
+struct RenameFailure {
+    error: std::io::Error,
+    stranded: Option<PathBuf>,
+}
+
+/// Case-only rename in two steps through a temporary name, so the file system records
+/// the new letter case. `ren` does the actual renames (injected in tests).
+fn rename_via_temp(
+    src: &Path,
+    dst: &Path,
+    ren: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), RenameFailure> {
+    // A visible `.md` name: if both the rename and the rollback fail, the note is still
+    // listed in the library instead of vanishing as a hidden file.
+    let tmp = src.with_file_name(format!("{}~rename-{}.md", stem_of(src), rand::random::<u32>()));
+    if let Err(error) = retry_win_io(|| ren(src, &tmp)) {
+        return Err(RenameFailure { error, stranded: None });
+    }
+    if let Err(error) = retry_win_io(|| ren(&tmp, dst)) {
+        let stranded = retry_win_io(|| ren(&tmp, src)).err().map(|_| tmp);
+        return Err(RenameFailure { error, stranded });
+    }
+    Ok(())
+}
+
+fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
+    let src = match resolve_safe_note_path(note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
     if !src.is_file() {
         return err_resp(StatusCode::NOT_FOUND, "원본 노트를 찾을 수 없습니다.");
     }
-    let dst = match resolve_safe_note_path(&req.new_name, &root) {
+    let dst = match resolve_safe_note_path(&new_name, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -931,25 +1004,27 @@ pub async fn rename_note(
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let res = if case_only {
-            // Two steps through a temporary name so the file system records the new case.
-            let tmp = src.with_file_name(format!(".rename-{}.tmp", rand::random::<u32>()));
-            retry_win_io(|| fs::rename(&src, &tmp)).and_then(|_| {
-                retry_win_io(|| fs::rename(&tmp, &dst)).map_err(|e| {
-                    let _ = fs::rename(&tmp, &src);
-                    e
-                })
-            })
+        if case_only {
+            if let Err(f) = rename_via_temp(&src, &dst, &mut |a, b| fs::rename(a, b)) {
+                let e = f.error;
+                let msg = match f.stranded {
+                    Some(tmp) => {
+                        let rel = rel_path(&tmp, root, tmp.to_string_lossy().to_string());
+                        format!("이름 변경 실패: {e}. 노트는 '{rel}'에 그대로 있습니다.")
+                    }
+                    None => format!("이름 변경 실패: {e}"),
+                };
+                return err_resp(StatusCode::CONFLICT, msg);
+            }
         } else {
             // std has no portable "rename without overwrite"; check again right before
             // renaming to keep the window as small as possible.
             if dst.exists() {
                 return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
             }
-            retry_win_io(|| fs::rename(&src, &dst))
-        };
-        if let Err(e) = res {
-            return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {e}"));
+            if let Err(e) = retry_win_io(|| fs::rename(&src, &dst)) {
+                return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {e}"));
+            }
         }
     }
 
@@ -957,7 +1032,7 @@ pub async fn rename_note(
         .unwrap_or_default()
         .trim_start_matches('\u{feff}')
         .to_string();
-    note_response(&dst, &root, req.new_name, content)
+    note_response(&dst, root, new_name, content, None)
 }
 
 pub async fn delete_note(
@@ -1041,5 +1116,204 @@ mod tests {
         let dest2 = move_to_trash(&root, &root.join("n.md")).unwrap();
         assert_ne!(dest, dest2);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Test notes root under target/ (the notes-dir policy rejects macOS /var temp dirs).
+    struct Root(PathBuf);
+    impl Root {
+        fn new() -> Self {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!("notes-{}", rand::random::<u64>()));
+            fs::create_dir_all(&p).unwrap();
+            Root(fs::canonicalize(&p).unwrap())
+        }
+        fn p(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn parts(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn upd(content: &str, base_mtime: Option<i64>, force: bool) -> UpdateNoteRequest {
+        UpdateNoteRequest { content: content.into(), base_mtime, force }
+    }
+
+    fn case_insensitive(dir: &Path) -> bool {
+        let probe = dir.join("CaseProbe.md");
+        fs::write(&probe, "x").unwrap();
+        let yes = dir.join("caseprobe.md").exists();
+        let _ = fs::remove_file(&probe);
+        yes
+    }
+
+    fn listed(root: &Path) -> Vec<String> {
+        let mut v: Vec<String> = scan_markdown_files(root).0.into_iter().map(|n| n.path).collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn update_conflict_force_missing_and_size() {
+        let r = Root::new();
+        fs::write(r.p().join("n.md"), "v1").unwrap();
+        let (st, body) = parts(read_note_at(r.p(), "n".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        let mtime = body["mtime"].as_i64().unwrap();
+
+        // Stale base_mtime -> 409 with the current mtime, file untouched.
+        let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v2", Some(mtime - 5000), false))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(body["current_mtime"].as_i64(), Some(mtime));
+        assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "v1");
+
+        // force overrides the check.
+        let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v3", Some(mtime - 5000), true))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "v3");
+        let new_mtime = body["mtime"].as_i64().unwrap();
+        assert_eq!(new_mtime, mtime_ms(&fs::metadata(r.p().join("n.md")).unwrap()));
+
+        // Matching base_mtime saves.
+        let (st, _) = parts(update_note_at(r.p(), "n".into(), upd("v4", Some(new_mtime), false))).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Missing file -> 404 and nothing is created.
+        let (st, _) = parts(update_note_at(r.p(), "gone".into(), upd("x", None, false))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(!r.p().join("gone.md").exists());
+
+        // Size limit.
+        let big = "a".repeat(MAX_NOTE_BYTES + 1);
+        let (st, _) = parts(update_note_at(r.p(), "n".into(), upd(&big, None, true))).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "v4");
+    }
+
+    #[tokio::test]
+    async fn create_writes_and_refuses_existing_names() {
+        let r = Root::new();
+        let req = |name: &str, content: &str| CreateNoteRequest { name: name.into(), content: content.into() };
+        let (st, body) = parts(create_note_at(r.p(), req("sub/A", "hello"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["path"], "sub/A.md");
+        assert_eq!(fs::read_to_string(r.p().join("sub/A.md")).unwrap(), "hello");
+
+        let (st, _) = parts(create_note_at(r.p(), req("sub/A", "other"))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(fs::read_to_string(r.p().join("sub/A.md")).unwrap(), "hello");
+
+        if case_insensitive(r.p()) {
+            let (st, _) = parts(create_note_at(r.p(), req("sub/a", "other"))).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(fs::read_to_string(r.p().join("sub/A.md")).unwrap(), "hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_conflict_subfolder_and_case_only() {
+        let r = Root::new();
+        fs::write(r.p().join("a.md"), "A").unwrap();
+        fs::write(r.p().join("b.md"), "B").unwrap();
+
+        let (st, _) = parts(rename_note_at(r.p(), "a", "b".into())).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(fs::read_to_string(r.p().join("a.md")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(r.p().join("b.md")).unwrap(), "B");
+
+        let (st, body) = parts(rename_note_at(r.p(), "a", "new/deep/a".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["path"], "new/deep/a.md");
+        assert_eq!(fs::read_to_string(r.p().join("new/deep/a.md")).unwrap(), "A");
+
+        let (st, body) = parts(rename_note_at(r.p(), "b", "B".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["path"], "B.md");
+        assert_eq!(listed(r.p()), vec!["B.md", "new/deep/a.md"]);
+        assert_eq!(fs::read_to_string(r.p().join("B.md")).unwrap(), "B");
+    }
+
+    #[test]
+    fn failed_case_rename_never_hides_the_note() {
+        let r = Root::new();
+        let src = r.p().join("python.md");
+        let dst = r.p().join("Python.md");
+
+        // Step 2 fails, rollback works: the note is back under its old name.
+        fs::write(&src, "keep").unwrap();
+        let mut calls = 0;
+        let res = rename_via_temp(&src, &dst, &mut |a, b| {
+            calls += 1;
+            if calls == 2 {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "locked"))
+            } else {
+                fs::rename(a, b)
+            }
+        });
+        let f = res.err().expect("must fail");
+        assert!(f.stranded.is_none());
+        assert_eq!(listed(r.p()), vec!["python.md"]);
+
+        // Step 2 and the rollback both fail: the note stays visible under the temp name.
+        let mut calls = 0;
+        let res = rename_via_temp(&src, &dst, &mut |a, b| {
+            calls += 1;
+            if calls == 1 {
+                fs::rename(a, b)
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "locked"))
+            }
+        });
+        let f = res.err().expect("must fail");
+        let stranded = f.stranded.expect("temp path reported");
+        assert_eq!(fs::read_to_string(&stranded).unwrap(), "keep");
+        let notes = listed(r.p());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("python~rename-") && notes[0].ends_with(".md"), "{notes:?}");
+        assert_eq!(stranded, r.p().join(&notes[0]));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_note_is_422_with_clear_message() {
+        let r = Root::new();
+        // "한글" in CP949
+        fs::write(r.p().join("old.md"), [0xC7u8, 0xD1, 0xB1, 0xDB]).unwrap();
+        let (st, body) = parts(read_note_at(r.p(), "old".into())).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["detail"], NON_UTF8_MSG);
+        assert_eq!(
+            NON_UTF8_MSG,
+            "UTF-8이 아닌 파일이라 열 수 없습니다. 메모장 등에서 UTF-8로 다시 저장해 주세요."
+        );
+    }
+
+    #[test]
+    fn path_validation_rejects_windows_names_and_symlinks() {
+        let r = Root::new();
+        for bad in ["COM1.md", "nul.md", "con.txt", "sub/LPT9", "a.", "dir./x", "dir /x"] {
+            assert!(resolve_safe_note_path(bad, r.p()).is_err(), "{bad}");
+            assert!(resolve_safe_folder_path(bad, r.p()).is_err(), "{bad}");
+        }
+        // The whole path is trimmed first, so "a " means "a"; a space inside a path is rejected.
+        assert!(resolve_safe_note_path("a ", r.p()).is_ok());
+        assert!(resolve_safe_note_path("COM10", r.p()).is_ok());
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(r.p().join("real")).unwrap();
+            std::os::unix::fs::symlink(r.p().join("real"), r.p().join("link")).unwrap();
+            assert!(resolve_safe_note_path("link/n", r.p()).is_err());
+            assert!(resolve_safe_folder_path("link/sub", r.p()).is_err());
+            assert!(resolve_safe_note_path("real/n", r.p()).is_ok());
+        }
     }
 }

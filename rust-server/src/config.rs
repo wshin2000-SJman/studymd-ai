@@ -328,6 +328,16 @@ where
 /// Writes `data` to a temp file next to `path`, then renames it over `path`.
 /// With `restrict_acl`, the temp file is created owner-only *before* any data is written.
 pub fn atomic_write_bytes(path: &Path, data: &[u8], restrict_acl: bool) -> std::io::Result<()> {
+    atomic_write_with(path, data, restrict_acl, &mut |a, b| fs::rename(a, b))
+}
+
+/// `atomic_write_bytes` with the final rename injected (tests simulate a failing rename).
+fn atomic_write_with(
+    path: &Path,
+    data: &[u8],
+    restrict_acl: bool,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -374,11 +384,52 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], restrict_acl: bool) -> std::
         }
     }
 
-    if let Err(e) = retry_win_io(|| fs::rename(&tmp_path, path)) {
+    if let Err(e) = retry_win_io(|| rename(&tmp_path, path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
+    // Make the rename itself durable (a power cut could otherwise bring back the old file).
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+        }
+    }
     Ok(())
+}
+
+/// Removes the app's own leftover atomic-write temp files (`.*.tmp`) older than `max_age`
+/// directly inside `dir` (not in subfolders). Returns how many were removed.
+pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with('.') && name.ends_with(".tmp") && name.len() > ".tmp".len()) {
+            continue;
+        }
+        // symlink_metadata: never follow a link; only plain files are removed.
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if old && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(windows)]
@@ -1198,5 +1249,79 @@ mod tests {
         assert!(cm.try_load().is_err());
         fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_original_and_removes_temp() {
+        let t = TmpDir::new();
+        let target = t.0.join("note.md");
+        fs::write(&target, "original").unwrap();
+        let err = atomic_write_with(&target, b"new", false, &mut |_, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "boom"))
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(names_in(&t.0), vec!["note.md"]);
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_keeps_permissions() {
+        let t = TmpDir::new();
+        let target = t.0.join("note.md");
+        fs::write(&target, "original").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        atomic_write_bytes(&target, b"new", false).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(names_in(&t.0), vec!["note.md"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+    }
+
+    fn write_aged(path: &Path, age: Duration) {
+        fs::write(path, "x").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn temp_cleanup_removes_only_old_own_temp_files() {
+        let t = TmpDir::new();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let old = day + Duration::from_secs(3600);
+        write_aged(&t.0.join(".note.md.123.tmp"), old); // removed
+        write_aged(&t.0.join(".settings.json.9.tmp"), old); // removed
+        write_aged(&t.0.join(".fresh.md.1.tmp"), Duration::from_secs(60)); // too new
+        write_aged(&t.0.join("visible.tmp"), old); // not dot-prefixed
+        write_aged(&t.0.join(".hidden.txt"), old); // not .tmp
+        write_aged(&t.0.join("note~rename-5.md"), old); // a user note
+        write_aged(&t.0.join("note.md"), old);
+        fs::create_dir_all(t.0.join(".dir.tmp")).unwrap(); // folder, never touched
+        fs::create_dir_all(t.0.join("sub")).unwrap();
+        write_aged(&t.0.join("sub/.deep.md.7.tmp"), old); // shallow only
+        let removed = cleanup_stale_temp_files(&t.0, day);
+        assert_eq!(removed, 2);
+        assert_eq!(
+            names_in(&t.0),
+            vec![".dir.tmp", ".fresh.md.1.tmp", ".hidden.txt", "note.md", "note~rename-5.md", "sub", "visible.tmp"]
+        );
+        assert!(t.0.join("sub/.deep.md.7.tmp").exists());
+        assert_eq!(cleanup_stale_temp_files(&t.0.join("missing"), day), 0);
     }
 }
