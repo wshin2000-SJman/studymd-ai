@@ -240,10 +240,14 @@ pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase
     let (domain, ips): (Option<String>, Vec<IpAddr>) = match parsed.host() {
         Some(Host::Ipv4(ip)) => (None, vec![IpAddr::V4(ip)]),
         Some(Host::Ipv6(ip)) => (None, vec![IpAddr::V6(ip)]),
-        Some(Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => (
-            Some("localhost".to_string()),
-            vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
-        ),
+        Some(Host::Domain(d))
+            if d.eq_ignore_ascii_case("localhost") || d.eq_ignore_ascii_case("localhost.") =>
+        {
+            (
+                Some(d.to_ascii_lowercase()),
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+            )
+        }
         Some(Host::Domain(d)) => {
             let d = d.to_ascii_lowercase();
             let ips: Vec<IpAddr> = (d.as_str(), port)
@@ -1774,6 +1778,10 @@ mod tests {
         assert_eq!(v.domain.as_deref(), Some("localhost"));
         let addrs: Vec<String> = v.addrs.iter().map(|a| a.to_string()).collect();
         assert_eq!(addrs, vec!["127.0.0.1:11434", "[::1]:11434"]);
+        // Trailing dot (fully qualified name) is the same host.
+        let v = validate_api_base("http://localhost.:11434", true).unwrap();
+        assert_eq!(v.addrs.len(), 2);
+        assert!(v.addrs.iter().all(|a| a.ip().is_loopback()));
         // Still only for providers that allow local addresses.
         assert!(validate_api_base("http://LOCALHOST:8080", false).is_err());
     }

@@ -832,7 +832,7 @@ impl ConfigManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // First run: create the defaults file.
                 let d = defaults();
-                let _ = self.save(&d);
+                let _ = self.save_defaults(&d);
                 return Ok(d);
             }
             Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
@@ -853,7 +853,7 @@ impl ConfigManager {
                 let d = defaults();
                 // Only replace the file when the unparsable original is safely backed up.
                 if backup(&self.settings_file).is_ok() {
-                    let _ = self.save(&d);
+                    let _ = self.save_defaults(&d);
                     prune_settings_backups(&self.settings_file, 3);
                 }
                 return Ok(d);
@@ -874,7 +874,19 @@ impl ConfigManager {
         Ok(settings)
     }
 
+    /// Explicit save (update_settings, run in `spawn_blocking`): owner-only file on every platform.
     pub fn save(&self, settings: &AppSettings) -> Result<AppSettings, String> {
+        self.save_with(settings, true)
+    }
+
+    /// Defaults written by `load()` (first run, or after a corrupt file was backed up). `load()` runs
+    /// inside async handlers, so on Windows the icacls step is skipped: the defaults hold no API keys,
+    /// and the next explicit `save` restricts the file. Unix still creates it as 0600 (no process).
+    fn save_defaults(&self, settings: &AppSettings) -> Result<AppSettings, String> {
+        self.save_with(settings, cfg!(not(windows)))
+    }
+
+    fn save_with(&self, settings: &AppSettings, restrict_acl: bool) -> Result<AppSettings, String> {
         let valid_dir = self.validate_notes_dir(&settings.notes_dir)?;
         fs::create_dir_all(&valid_dir).map_err(|e| format!("노트 폴더 생성 실패: {e}"))?;
 
@@ -882,7 +894,7 @@ impl ConfigManager {
         to_save.notes_dir = valid_dir.to_string_lossy().to_string();
         to_save.migrate_legacy_base();
         let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&self.settings_file, json.as_bytes(), true)
+        atomic_write_bytes(&self.settings_file, json.as_bytes(), restrict_acl)
             .map_err(|e| format!("설정 저장 실패: {e}"))?;
 
         let mtime = fs::metadata(&self.settings_file)
@@ -1265,6 +1277,28 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert_eq!(fs::read(cm.data_dir.join(&b[0])).unwrap(), vec![0xff, 0xfe, 0xfa, b'{']);
         assert!(serde_json::from_str::<AppSettings>(&fs::read_to_string(&cm.settings_file).unwrap()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_file_is_owner_only_on_every_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        // Defaults written by load() on first run (Windows skips only the icacls step there).
+        let d = cm.load();
+        assert_eq!(mode(&cm.settings_file), 0o600);
+        // Explicit save (update_settings).
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o644)).unwrap();
+        cm.save(&d).unwrap();
+        assert_eq!(mode(&cm.settings_file), 0o600);
+        // Defaults written by load() after a corrupt file was backed up.
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o644)).unwrap();
+        *cm.cache.write().unwrap() = None;
+        cm.load();
+        assert_eq!(mode(&cm.settings_file), 0o600);
     }
 
     #[cfg(unix)]

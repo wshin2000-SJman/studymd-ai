@@ -552,7 +552,8 @@ fn write_startup_error_log(dirs: &[std::path::PathBuf], msg: &str) -> Option<std
 }
 
 /// The Windows app has no console, so a startup failure would otherwise vanish without a trace:
-/// report it on stderr and in `startup-error.log` (data folder, else next to the app), then exit 1.
+/// report it on stderr and in `startup-error.log` (data folder, else next to the app, the current
+/// folder or the temp folder), then exit 1.
 fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
     let msg = format!("My Tiny Library를 시작하지 못했습니다: {detail}");
     eprintln!("{msg}");
@@ -564,6 +565,7 @@ fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
         .into_iter()
         .chain(exe_dir)
         .chain(std::env::current_dir().ok())
+        .chain(std::iter::once(std::env::temp_dir()))
         .collect();
     if let Some(p) = write_startup_error_log(&dirs, &msg) {
         eprintln!("오류 내용을 저장했습니다: {}", p.display());
@@ -714,8 +716,10 @@ async fn main() {
             let path = instance_path.clone();
             let written =
                 tokio::task::spawn_blocking(move || atomic_write_bytes(&path, &bytes, true)).await;
-            if let Ok(Err(e)) = written {
-                eprintln!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}");
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}"),
+                Err(e) => eprintln!("[경고] 실행 정보 파일(instance.json) 저장 작업이 멈췄습니다: {e}"),
             }
         }
         Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
