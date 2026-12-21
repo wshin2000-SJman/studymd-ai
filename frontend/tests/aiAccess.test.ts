@@ -73,7 +73,8 @@ test('isPaidOnly', () => {
   assert.equal(isPaidOnly(s, 'gemini/gemini-4-neon'), true);
   assert.equal(isPaidOnly(s, 'gemini-3.8-flash'), false);
   assert.equal(isPaidOnly(mk(), 'gemini-4-neon'), false);
-  assert.equal(isPaidOnly(mk({ provider: 'openrouter', paid_only_models: ['gemini/gemini-4-neon'] }), 'gemini/gemini-4-neon'), false);
+  const viaOpenRouter = mk({ provider: 'openrouter', paid_only_models: ['gemini/gemini-4-neon'] });
+  assert.equal(isPaidOnly(viaOpenRouter, 'gemini/gemini-4-neon'), false);
 });
 
 test('hasPaidOnlyInfo is per provider', () => {

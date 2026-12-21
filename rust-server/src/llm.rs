@@ -32,6 +32,7 @@ const DEFAULT_OLLAMA_BASE: &str = "http://localhost:11434";
 
 const TRUNCATED_NOTICE: &str = "\n\n> ⚠️ 답변이 길이 제한으로 잘렸습니다.";
 const SAFETY_NOTICE: &str = "\n\n> ⚠️ AI 안전 정책 때문에 답변이 중간에 멈췄습니다.";
+const PAUSE_NOTICE: &str = "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)";
 pub(crate) const NO_SEARCH_LINE: &str = "(이번 답은 웹 검색 없이 작성되었습니다)";
 pub(crate) const SEARCH_DENIED_MSG: &str =
     "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.";
@@ -463,16 +464,18 @@ pub(crate) fn retry_delay(status: u16, attempt: u32) -> Option<Duration> {
     }
 }
 
-/// Extra guidance for 403/429 when web search was on.
+/// Extra guidance for 400/402/403/429 when web search was on.
 pub(crate) fn search_error_hint(status: u16, body_detail: &str, web_search: bool) -> Option<&'static str> {
-    if !web_search || !matches!(status, 403 | 429) {
+    if !web_search || !matches!(status, 400 | 402 | 403 | 429) {
         return None;
     }
     let d = body_detail.to_lowercase();
     if ["search", "grounding", "tool"].iter().any(|k| d.contains(k)) {
         Some(SEARCH_DENIED_MSG)
-    } else {
+    } else if matches!(status, 403 | 429) {
         Some(SEARCH_OFF_HINT)
+    } else {
+        None
     }
 }
 
@@ -1008,15 +1011,25 @@ pub(crate) fn search_footer(
         links.push(format!("[{t}]({u})"));
         seen.push(u);
     }
-    if links.is_empty() {
+    let mut qs: Vec<String> = Vec::new();
+    for q in queries {
+        let q = clean_text(q);
+        if !q.is_empty() && !qs.contains(&q) {
+            qs.push(q);
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !links.is_empty() {
+        parts.push(format!("출처: {}", links.join(", ")));
+    }
+    if !qs.is_empty() {
+        parts.push(format!("검색어: {}", qs.join(", ")));
+    }
+    if parts.is_empty() {
         return None;
     }
-    let mut out = format!("\n\n출처: {}", links.join(", "));
-    let qs: Vec<String> = queries.iter().map(|q| clean_text(q)).filter(|q| !q.is_empty()).collect();
-    if !qs.is_empty() {
-        out.push_str(&format!("\n검색어: {}", qs.join(", ")));
-    }
-    Some(out)
+    // two spaces + newline = markdown hard break
+    Some(format!("\n\n{}", parts.join("  \n")))
 }
 
 fn sse_data(line: &str) -> Option<Value> {
@@ -1116,6 +1129,7 @@ pub(crate) fn parse_anthropic_line(line: &str, out: &mut Vec<StreamEvent>) {
         Some("message_delta") => match v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
             Some("max_tokens") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
             Some("refusal") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
+            Some("pause_turn") => out.push(StreamEvent::Notice(PAUSE_NOTICE)),
             _ => {}
         },
         _ => {}
@@ -1643,6 +1657,11 @@ mod tests {
 
     #[test]
     fn search_error_hint_rules() {
+        assert_eq!(search_error_hint(400, "web search not enabled", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(402, "web search plugin needs credits", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(400, "bad request", true), None);
+        assert_eq!(search_error_hint(402, "no credits", true), None);
+        assert_eq!(search_error_hint(400, "web search not enabled", false), None);
         assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(SEARCH_DENIED_MSG));
         assert_eq!(search_error_hint(429, "Tool use quota", true), Some(SEARCH_DENIED_MSG));
         assert_eq!(search_error_hint(429, "quota exceeded", true), Some(SEARCH_OFF_HINT));
@@ -1877,6 +1896,10 @@ mod tests {
         parse_anthropic_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#, &mut ev);
         parse_anthropic_line(r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#, &mut ev);
         parse_anthropic_line("event: ping", &mut ev);
+        let mut pv = Vec::new();
+        parse_anthropic_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#, &mut pv);
+        assert_eq!(pv, vec![StreamEvent::Notice(PAUSE_NOTICE)]);
+        assert_eq!(PAUSE_NOTICE, "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)");
         assert_eq!(ev[0], StreamEvent::Delta("a".into()));
         assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
         assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("Overloaded")));
@@ -2024,7 +2047,18 @@ mod tests {
         );
         assert_eq!(
             search_footer(true, true, false, &[src("A", "https://a.com")], &["a".to_string(), "b".to_string()]),
-            Some("\n\n출처: [A](https://a.com)\n검색어: a, b".to_string())
+            Some("\n\n출처: [A](https://a.com)  \n검색어: a, b".to_string())
+        );
+        // no link survived but queries exist: just the query line
+        assert_eq!(
+            search_footer(true, true, false, &[], &["a".to_string()]),
+            Some("\n\n검색어: a".to_string())
+        );
+        assert_eq!(search_footer(true, true, false, &[], &[]), None);
+        // duplicate queries are shown once
+        assert_eq!(
+            search_footer(true, true, false, &[], &["a".to_string(), " a ".to_string(), "A".to_string(), "a".to_string()]),
+            Some("\n\n검색어: a, A".to_string())
         );
     }
 
@@ -2038,7 +2072,7 @@ mod tests {
             &["x]\n[y".to_string(), "  ".to_string(), "ok".to_string()],
         )
         .unwrap();
-        assert_eq!(f, "\n\n출처: [ab bx/b](https://a.com)\n검색어: x y, ok");
+        assert_eq!(f, "\n\n출처: [ab bx/b](https://a.com)  \n검색어: x y, ok");
         let long = "가".repeat(100);
         let f = search_footer(true, true, false, &[src(&long, "https://a.com")], &[]).unwrap();
         let expect = format!("\n\n출처: [{}…](https://a.com)", "가".repeat(80));

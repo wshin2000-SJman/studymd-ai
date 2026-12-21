@@ -3,7 +3,7 @@ import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw, Palette
 import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
-import { effectiveProvider, hasPaidOnlyInfo as hasPaidOnlyInfoFor, isPaidOnly } from '../utils/aiAccess';
+import { effectiveProvider, hasPaidOnlyInfo, isPaidOnly } from '../utils/aiAccess';
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -88,7 +88,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const presets = settings.presets[provider] || [];
   const showingLive = liveModels.length > 0;
   const providerSettings: AppSettings = { ...settings, provider };
-  const hasPaidOnlyInfo = hasPaidOnlyInfoFor(settings, provider);
+  const paidInfoKnown = hasPaidOnlyInfo(settings, provider);
   const isPresetPaidOnly = (m: string) => isPaidOnly(providerSettings, m);
   const freeKeyOn = freeKeys[provider] === true;
   const hidePaidPresets = !showingLive && freeKeyOn;
@@ -394,7 +394,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     {preset}
-                    {!showingLive && hasPaidOnlyInfo && (
+                    {!showingLive && paidInfoKnown && (
                       <span
                         className={`ml-1.5 text-[11px] ${
                           isPresetPaidOnly(preset) ? 'text-amber-400' : 'text-emerald-400'
