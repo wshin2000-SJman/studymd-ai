@@ -1,3 +1,7 @@
+// Windows release builds open no console window: the app runs in the background
+// and stops by itself a few minutes after its window is closed.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod config;
 mod llm;
 mod notes;
@@ -17,8 +21,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -73,6 +78,49 @@ pub struct AppState {
     pub dev_mode: bool,
     pub port: u16,
     pub sse_semaphore: Arc<Semaphore>,
+    pub started: Instant,
+    /// Seconds since `started` when the app window last checked in.
+    pub last_seen_secs: AtomicU64,
+    pub had_client: AtomicBool,
+}
+
+impl AppState {
+    fn touch(&self) {
+        self.last_seen_secs
+            .store(self.started.elapsed().as_secs(), Ordering::Relaxed);
+    }
+}
+
+/// Stop once the window has been closed for this long (the page checks in every 30s;
+/// background windows may be throttled to once a minute).
+const IDLE_EXIT_AFTER: Duration = Duration::from_secs(180);
+/// If no window ever connects (e.g. the browser failed to open), stop after this long.
+const NO_CLIENT_EXIT_AFTER: Duration = Duration::from_secs(600);
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(15);
+
+fn idle_limit_reached(idle: Duration, had_client: bool) -> bool {
+    idle > if had_client { IDLE_EXIT_AFTER } else { NO_CLIENT_EXIT_AFTER }
+}
+
+fn spawn_idle_watchdog(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut last_tick = Instant::now();
+        loop {
+            tokio::time::sleep(IDLE_CHECK_EVERY).await;
+            let now = Instant::now();
+            // A long gap means the computer was asleep: don't count that as idle time.
+            if now.duration_since(last_tick) > IDLE_CHECK_EVERY * 4 {
+                state.touch();
+            }
+            last_tick = now;
+            let seen = Duration::from_secs(state.last_seen_secs.load(Ordering::Relaxed));
+            let idle = state.started.elapsed().saturating_sub(seen);
+            if idle_limit_reached(idle, state.had_client.load(Ordering::Relaxed)) {
+                println!("창이 닫혀 있어 My Tiny Library를 종료합니다.");
+                std::process::exit(0);
+            }
+        }
+    });
 }
 
 #[derive(Serialize, Deserialize)]
@@ -246,11 +294,23 @@ async fn security_middleware(
         headers
             .entry(header::CACHE_CONTROL)
             .or_insert(HeaderValue::from_static("public, max-age=31536000, immutable"));
+    } else {
+        // Files without a version hash in their name (icons, manifest): always revalidate, so a
+        // copy cached from another version or another program on this port is never reused.
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-cache"));
     }
     resp
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Response {
+async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // The app page checks in with this header; other callers (e.g. a second launch
+    // probing whether we're alive) only keep an already-connected app alive.
+    if headers.contains_key("x-mtl-heartbeat") {
+        state.had_client.store(true, Ordering::Relaxed);
+    }
+    state.touch();
     let settings = state.config.load();
     Json(serde_json::json!({
         "status": "ok",
@@ -544,7 +604,15 @@ async fn main() {
         dev_mode,
         port,
         sse_semaphore: Arc::new(Semaphore::new(4)),
+        started: Instant::now(),
+        last_seen_secs: AtomicU64::new(0),
+        had_client: AtomicBool::new(false),
     });
+    // Without a console window there is nothing to close, so stop when the app window is gone.
+    // Not with --no-browser or the dev server, where the user stops it by hand.
+    if !no_browser && !dev_mode {
+        spawn_idle_watchdog(Arc::clone(&state));
+    }
 
     let app = Router::new()
         .route("/api/health", get(health))
@@ -586,7 +654,11 @@ async fn main() {
     if dev_mode {
         println!("  [개발 모드] MTL_DEV=1: 세션 쿠키 확인을 건너뜁니다.");
     }
-    println!("  종료하려면 이 창을 닫거나 Ctrl+C를 누르세요.");
+    if no_browser || dev_mode {
+        println!("  종료하려면 Ctrl+C를 누르세요.");
+    } else {
+        println!("  앱 창을 닫으면 몇 분 뒤 스스로 종료됩니다.");
+    }
     println!("============================================");
 
     if !no_browser {
@@ -604,6 +676,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_exit_limits() {
+        assert!(!idle_limit_reached(Duration::from_secs(60), true));
+        assert!(idle_limit_reached(Duration::from_secs(181), true));
+        // Before any window connects, wait longer.
+        assert!(!idle_limit_reached(Duration::from_secs(300), false));
+        assert!(idle_limit_reached(Duration::from_secs(601), false));
+    }
 
     #[test]
     fn host_header_parsing() {

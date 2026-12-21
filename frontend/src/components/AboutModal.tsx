@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { X, ExternalLink, User, Globe } from 'lucide-react';
+import logo512 from '../assets/logo-512.png';
 
 interface AboutModalProps {
   onClose: () => void;
@@ -37,7 +38,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
         {/* Mascot Icon */}
         <div className="mx-auto mb-4 h-36 w-36 overflow-hidden rounded-2xl border-2 border-slate-700/80 shadow-xl">
           <img
-            src="/icon-512.png?v=mtl3"
+            src={logo512}
             alt="My Tiny Library"
             className="h-full w-full object-cover"
           />
