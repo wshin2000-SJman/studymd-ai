@@ -5,6 +5,7 @@ import {
   UNSUPPORTED_MSG,
   effectiveProvider,
   isFreeTarget,
+  hasPaidOnlyInfo,
   isPaidOnly,
   webSearchBlockReason,
 } from '../src/utils/aiAccess.ts';
@@ -72,4 +73,12 @@ test('isPaidOnly', () => {
   assert.equal(isPaidOnly(s, 'gemini-3.8-flash'), false);
   assert.equal(isPaidOnly(mk(), 'gemini-4-neon'), false);
   assert.equal(isPaidOnly(mk({ provider: 'openrouter', paid_only_models: ['gemini/gemini-4-neon'] }), 'gemini/gemini-4-neon'), false);
+});
+
+test('hasPaidOnlyInfo is per provider', () => {
+  const s = mk({ paid_only_models: ['gemini/gemini-4-neon'] });
+  assert.equal(hasPaidOnlyInfo(s, 'gemini'), true);
+  assert.equal(hasPaidOnlyInfo(s, 'Gemini'), true);
+  assert.equal(hasPaidOnlyInfo(s, 'openai'), false);
+  assert.equal(hasPaidOnlyInfo(mk(), 'gemini'), false);
 });

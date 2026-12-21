@@ -86,3 +86,9 @@ export function isPaidOnly(settings: AppSettings, model: string): boolean {
   const fl = full.toLowerCase();
   return list.some((x) => x.toLowerCase() === fl);
 }
+
+/** True when the paid-only list knows at least one model of this provider (so free/paid tags are meaningful). */
+export function hasPaidOnlyInfo(settings: AppSettings, provider: string): boolean {
+  const prefix = `${provider.trim().toLowerCase()}/`;
+  return (settings.paid_only_models ?? []).some((x) => x.toLowerCase().startsWith(prefix));
+}
