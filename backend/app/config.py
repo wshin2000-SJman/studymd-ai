@@ -29,13 +29,13 @@ KNOWN_PROVIDERS = ("gemini", "openai", "anthropic", "openrouter", "ollama", "cus
 MODEL_PRESETS: Dict[str, List[str]] = {
     "gemini": [
         "gemini/gemini-3.8-flash",
-        "gemini/gemini-3.1-pro-preview",
-        "gemini/gemini-4-neon",
-        "gemini/gemini-4-carbon",
         "gemini/gemini-4-hydrogen",
         "gemini/gemini-4-argon",
         "gemini/gemini-3.1-flash-lite",
         "gemini/gemini-2.5-flash",
+        "gemini/gemini-3.1-pro-preview",
+        "gemini/gemini-4-neon",
+        "gemini/gemini-4-carbon",
     ],
     "openai": [
         "openai/gpt-6.2-sol",
