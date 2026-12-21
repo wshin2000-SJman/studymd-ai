@@ -553,12 +553,10 @@ fn write_startup_error_log(dirs: &[std::path::PathBuf], msg: &str) -> Option<std
 
 #[cfg(any(windows, test))]
 fn startup_fail_dialog_text(detail: &str, log_path: Option<&Path>) -> String {
+    let head = format!("My Tiny Library를 시작하지 못했습니다.\n\n{detail}");
     match log_path {
-        Some(p) => format!(
-            "My Tiny Library를 시작하지 못했습니다. 자세한 내용: {}",
-            p.display()
-        ),
-        None => format!("My Tiny Library를 시작하지 못했습니다. ({detail})"),
+        Some(p) => format!("{head}\n\n기록 파일: {}", p.display()),
+        None => head,
     }
 }
 
@@ -1205,15 +1203,15 @@ mod tests {
     }
 
     #[test]
-    fn startup_fail_dialog_includes_log_path_or_detail() {
+    fn startup_fail_dialog_shows_reason_and_log_path() {
         let log = Path::new(r"C:\tmp\startup-error.log");
         assert_eq!(
             startup_fail_dialog_text("포트 오류", Some(log)),
-            r"My Tiny Library를 시작하지 못했습니다. 자세한 내용: C:\tmp\startup-error.log"
+            "My Tiny Library를 시작하지 못했습니다.\n\n포트 오류\n\n기록 파일: C:\\tmp\\startup-error.log"
         );
         assert_eq!(
             startup_fail_dialog_text("포트 오류", None),
-            "My Tiny Library를 시작하지 못했습니다. (포트 오류)"
+            "My Tiny Library를 시작하지 못했습니다.\n\n포트 오류"
         );
     }
 }

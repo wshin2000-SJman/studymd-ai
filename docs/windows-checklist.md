@@ -53,8 +53,8 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
 
 ## 3. 아직 만들지 않은 것 (Windows에서 작업)
 
-- [x] **앱이 켜지다 실패할 때 알림 창**: 지금은 Windows 릴리스에 콘솔이 없어서, 시작에 실패하면 아무 창도 뜨지 않고 `startup-error.log` 만 남습니다(데이터 폴더 → 실행 파일 옆 → 현재 폴더 → 임시 폴더 순).
-  - 할 일: `rust-server/src/main.rs` 의 `startup_fail` 에서 Windows일 때 `MessageBoxW`(user32)로 "My Tiny Library를 시작하지 못했습니다. 자세한 내용: <로그 경로>"를 띄웁니다.
+- [x] **앱이 켜지다 실패할 때 알림 창** (PR #17에서 만듦): 예전에는 Windows 릴리스에 콘솔이 없어서, 시작에 실패하면 아무 창도 뜨지 않고 `startup-error.log` 만 남았습니다(데이터 폴더 → 실행 파일 옆 → 현재 폴더 → 임시 폴더 순). 이제 실패 이유와 기록 파일 위치를 알림 창으로 보여 줍니다.
+  - 할 일: `rust-server/src/main.rs` 의 `startup_fail` 에서 Windows일 때 `MessageBoxW`(user32)로 실패 이유와 기록 파일 위치(`startup-error.log`)를 띄웁니다.
   - 새 크레이트 없이 `#[cfg(windows)] extern "system" { fn MessageBoxW(...) -> i32; }` + `#[link(name = "user32")]` 로 충분합니다.
   - 확인 방법: 데이터 폴더 자리에 같은 이름의 **파일**을 만들어 두고 실행 → 알림 창이 떠야 합니다.
 
