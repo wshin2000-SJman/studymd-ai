@@ -1,6 +1,7 @@
 # My Tiny Library — 작업 메모
 
 ## 알아둔 함정
+- Python 백엔드는 v1.0.4에서 지웠다. 서버는 rust-server 하나다.
 - 이 맥에는 node가 없다. 화면 빌드·시험은 도커로 한다(`node:22-alpine`, node_modules는 도커 볼륨 `studymd-nm`을 `/app/node_modules`에 붙인다). Rust는 2026-12-21부터 맥에 있다(`~/.cargo/bin/cargo`, PATH에는 없음).
 - 맥에서 서버를 직접 띄우면(`.app` 밖) 노트·설정이 `rust-server/target/release/notes`·`data`에 생긴다. 시험 노트는 거기에 둔다.
 - KaTeX·highlight.js는 노트에 수식(`$`)이나 언어가 붙은 코드 블록이 있을 때만 불러온다(`markdownExtrasNeeded`). `vite.config.ts`의 markdown-vendor 묶음에 다시 넣지 않는다.

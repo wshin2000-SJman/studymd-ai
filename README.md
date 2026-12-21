@@ -19,7 +19,7 @@
 AI 채팅으로 공부하다 보면 좋은 설명을 듣고도 대화가 위로 흘러가 버려, 나중에 마크다운 노트로 다시 옮겨 정리하는 과정이 매우 번거롭습니다.  
 **My Tiny Library**는 **로컬 `.md` 노트 편집기**와 **멀티 AI 채팅**을 한 화면에 결합해, 대화 속 핵심만 바로 노트에 담고 노트를 읽다가 궁금한 단어는 그 자리에서 추가 질문해 **본문 아래** 또는 **표준 마크다운 주석(`[^1]`)**으로 즉시 기록할 수 있는 개인 학습용 데스크톱 앱입니다.
 
-- **초경량 단독 실행 (약 `3.6 MB` / 설치 파일 약 `4.2 MB`)**: Python이나 Node.js를 설치할 필요가 전혀 없습니다.
+- **초경량 단독 실행 (약 `(측정 예정)` / 설치 파일 약 `(측정 예정)`)**: Python이나 Node.js를 설치할 필요가 전혀 없습니다.
 - **100% 로컬 `.md` 파일 저장**: 노트는 내 PC의 평범한 `.md` 파일입니다. Obsidian 볼트 폴더를 노트 폴더로 지정해 함께 쓸 수 있습니다.
 - **눈이 편한 4가지 테마**: 기본 **웜 페이퍼(세피아)**, **웜 다크(차콜)**, **에버포레스트**, **기본 다크**를 설정창에서 실시간 미리보기로 전환할 수 있습니다.
 - **웹 검색으로 답하기**: 채팅에서 스위치를 켜면 Gemini·Claude·OpenRouter가 웹을 검색해 답합니다. 무료 키로 표시한 공급자에서는 막혀 있습니다.
@@ -31,11 +31,11 @@ AI 채팅으로 공부하다 보면 좋은 설명을 듣고도 대화가 위로 
 > **먼저 알아 두세요**: 이 앱은 무료 오픈소스라 Windows 코드 서명과 Apple 공증(Notarization, 애플의 사전 검사)을 받지 않았습니다. 그래서 처음 실행할 때 경고가 뜰 수 있습니다. 실행 전에 아래 **[내려받은 파일 확인하기](#내려받은-파일-확인하기-sha256)** 로 파일이 진짜인지 먼저 확인해 주세요.
 
 ### Windows
-- **설치 파일 (추천)**: [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 **`MyTinyLibrary-Setup-*.exe`** (약 4.2 MB)를 다운로드해 실행합니다.
+- **설치 파일 (추천)**: [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 **`MyTinyLibrary-Setup-*.exe`** (약 (측정 예정))를 다운로드해 실행합니다.
   - 한국어·영어·일본어 설치 마법사를 지원하며, 지금 로그인한 사용자 계정에만 설치되므로 관리자 권한이 필요 없습니다.
   - 서명되지 않은 앱이라 "Windows의 PC 보호" 창이 뜨면 **추가 정보 → 실행**을 누르면 됩니다.
   - 제거는 Windows **설정 → 앱**에서 합니다. 제거할 때 **"설정과 API 키도 삭제할까요?"** 라고 묻고, [예]를 누를 때만 설정 파일을 지웁니다. **작성한 노트는 어느 쪽을 골라도 지우지 않습니다.**
-- **무설치 포터블**: **`MyTinyLibrary.exe`** (약 3.6 MB)만 받아 원하는 폴더에서 더블클릭으로 바로 실행할 수 있습니다.
+- **무설치 포터블**: **`MyTinyLibrary.exe`** (약 (측정 예정))만 받아 원하는 폴더에서 더블클릭으로 바로 실행할 수 있습니다.
 - **저장 위치 (Windows)**
   - 노트: `문서\MyTinyLibrary` (`%USERPROFILE%\Documents\MyTinyLibrary`)
   - 설정·API 키: `%APPDATA%\MyTinyLibrary\data\settings.json`
@@ -160,26 +160,6 @@ Copy-Item target\release\MyTinyLibrary.exe ..\MyTinyLibrary.exe -Force
 powershell -ExecutionPolicy Bypass -File ..\installer\build_installer.ps1 -Version 1.2.3
 ```
 
-### (선택) Python 백엔드로 실행하기 — 개발·확장용
-배포되는 앱은 Rust 서버이며, `backend/`의 Python(FastAPI + LiteLLM) 서버는 개발·실험용입니다. Windows 기준 순서입니다.
-
-```powershell
-# 0) 위 1)번처럼 frontend\dist 를 먼저 만들어 둡니다.
-
-# 1) 가상환경 만들기 (Python 3.11 이상, 3.12 권장)
-cd backend
-python -m venv .venv
-
-# 2) 필요한 패키지 설치 (requirements.txt 에 버전이 정확히 고정되어 있습니다)
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-
-# 3) 저장소 맨 위 폴더에서 실행 → 준비되면 브라우저가 자동으로 열립니다
-cd ..
-.\start.bat
-```
-- 기본 주소는 `http://127.0.0.1:8000` 이며, 다른 포트를 쓰려면 실행 전에 포트를 정해 둡니다(PowerShell: `$env:PORT = 8010`, 명령 프롬프트: `set PORT=8010`).
-- Python 백엔드는 설정과 API 키를 `backend\data\settings.json`에, 노트는 기본으로 저장소의 `notes\` 폴더에 저장합니다.
-
 ---
 
 ## 프로젝트 구조
@@ -188,9 +168,7 @@ cd ..
 studymd-ai/
 ├── frontend/          # React + TypeScript + Tailwind CSS + CodeMirror 6 + KaTeX
 ├── rust-server/       # 초경량 단독 실행 Rust(Axum) 서버 & 멀티 LLM 스트리밍 라우터
-├── backend/           # (선택) Python FastAPI + LiteLLM 개발/확장용 백엔드
-├── installer/         # Inno Setup 6 Windows 설치 마법사 스크립트 (KR/EN/JP)
-└── notes/             # 시작하기 노트 (Python 백엔드의 기본 노트 폴더)
+└── installer/         # Inno Setup 6 Windows 설치 마법사 스크립트 (KR/EN/JP)
 ```
 
 ---
