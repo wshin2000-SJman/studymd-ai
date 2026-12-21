@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
-use crate::config::{looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS};
+use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS, WEB_SEARCH_PROVIDERS};
 use crate::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +46,8 @@ pub struct ChatStreamRequest {
     pub note_title: Option<String>,
     pub note_context: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +60,8 @@ pub struct FollowUpStreamRequest {
     #[serde(default = "default_insert_mode")]
     pub insert_mode: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 fn default_insert_mode() -> String {
@@ -713,11 +717,43 @@ struct LlmTarget {
     model_id: String,
     api_key: String,
     base: Option<ValidatedBase>,
+    free: bool,
+    web_search: bool,
+}
+
+pub(crate) const FREE_BLOCK_MSG: &str =
+    "무료 API에서는 웹 검색을 쓸 수 없습니다. 설정에서 '무료 키' 표시를 끄거나 유료 키를 쓰세요.";
+
+fn unsupported_msg(label: &str) -> String {
+    format!("지금 고른 AI({label})는 이 앱에서 웹 검색을 지원하지 않습니다.")
+}
+
+pub(crate) fn provider_label(provider: &str) -> &'static str {
+    match provider {
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        "anthropic" => "Claude",
+        "openrouter" => "OpenRouter",
+        "ollama" => "Ollama",
+        _ => "사용자 지정",
+    }
+}
+
+/// Returns the user-facing refusal when web search can't be used (unsupported first, then free key).
+pub(crate) fn web_search_block(provider: &str, free: bool) -> Option<String> {
+    if !WEB_SEARCH_PROVIDERS.contains(&provider) {
+        Some(unsupported_msg(provider_label(provider)))
+    } else if free {
+        Some(FREE_BLOCK_MSG.to_string())
+    } else {
+        None
+    }
 }
 
 async fn resolve_target(
     state: &AppState,
     model_override: Option<&str>,
+    web_search: bool,
 ) -> Result<LlmTarget, Response> {
     let settings = state.config.load();
     let full_model = model_override
@@ -739,6 +775,13 @@ async fn resolve_target(
         model_id = normalize_gemini_model(&model_id).ok_or_else(|| {
             err_resp(StatusCode::BAD_REQUEST, "Gemini 모델 이름에 사용할 수 없는 문자가 있습니다.")
         })?;
+    }
+
+    let free = is_free(&settings, &provider, &model_id);
+    if web_search {
+        if let Some(msg) = web_search_block(&provider, free) {
+            return Err(err_resp(StatusCode::BAD_REQUEST, msg));
+        }
     }
 
     let api_key = settings
@@ -776,6 +819,8 @@ async fn resolve_target(
         model_id,
         api_key,
         base,
+        free,
+        web_search,
     })
 }
 
@@ -1077,6 +1122,64 @@ async fn pump_stream(
     Ok(())
 }
 
+/// Builds the provider-specific JSON request body (adds the provider's search tool when asked).
+fn request_body(target: &LlmTarget, system_prompt: &str, messages: &[(String, String)]) -> Value {
+    match target.provider.as_str() {
+        "gemini" => {
+            let contents: Vec<Value> = messages
+                .iter()
+                .map(|(role, text)| {
+                    let g_role = if role == "assistant" { "model" } else { "user" };
+                    json!({ "role": g_role, "parts": [{ "text": text }] })
+                })
+                .collect();
+            let mut body = json!({
+                "system_instruction": { "parts": [{ "text": system_prompt }] },
+                "contents": contents
+            });
+            if target.web_search {
+                body["tools"] = json!([{ "google_search": {} }]);
+            }
+            body
+        }
+        "anthropic" => {
+            let msgs: Vec<Value> = messages
+                .iter()
+                .map(|(r, c)| json!({ "role": r, "content": c }))
+                .collect();
+            let mut body = json!({
+                "model": target.model_id,
+                "max_tokens": 4096,
+                "system": system_prompt,
+                "messages": msgs,
+                "stream": true
+            });
+            if target.web_search {
+                // 2025 tool version: returns plain web_search_tool_result blocks (newer versions default to code-execution results).
+                body["tools"] = json!([{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }]);
+            }
+            body
+        }
+        provider => {
+            // ollama, openai, openrouter, custom: chat-style body
+            let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
+            for (r, c) in messages {
+                msgs.push(json!({ "role": r, "content": c }));
+            }
+            let mut body = json!({
+                "model": target.model_id,
+                "messages": msgs,
+                "stream": true
+            });
+            if target.web_search && provider == "openrouter" {
+                // "web" plugin: results arrive as url_citation annotations in the streamed delta.
+                body["plugins"] = json!([{ "id": "web", "max_results": 5 }]);
+            }
+            body
+        }
+    }
+}
+
 async fn run_provider_stream(
     shared_client: &reqwest::Client,
     target: &LlmTarget,
@@ -1093,6 +1196,7 @@ async fn run_provider_stream(
         None => shared_client,
     };
 
+    let body = request_body(target, system_prompt, messages);
     let (builder, label, wait, idle, parse): (
         reqwest::RequestBuilder,
         &str,
@@ -1105,17 +1209,6 @@ async fn run_provider_stream(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
                 target.model_id
             );
-            let contents: Vec<Value> = messages
-                .iter()
-                .map(|(role, text)| {
-                    let g_role = if role == "assistant" { "model" } else { "user" };
-                    json!({ "role": g_role, "parts": [{ "text": text }] })
-                })
-                .collect();
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": system_prompt }] },
-                "contents": contents
-            });
             let b = client
                 .post(url)
                 .header("x-goog-api-key", &target.api_key)
@@ -1123,17 +1216,6 @@ async fn run_provider_stream(
             (b, "Gemini", FIRST_RESPONSE_TIMEOUT, IDLE_TIMEOUT, parse_gemini_line)
         }
         "anthropic" => {
-            let msgs: Vec<Value> = messages
-                .iter()
-                .map(|(r, c)| json!({ "role": r, "content": c }))
-                .collect();
-            let body = json!({
-                "model": target.model_id,
-                "max_tokens": 4096,
-                "system": system_prompt,
-                "messages": msgs,
-                "stream": true
-            });
             let b = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", &target.api_key)
@@ -1147,15 +1229,6 @@ async fn run_provider_stream(
                 .as_ref()
                 .map(|b| b.url.as_str())
                 .unwrap_or(DEFAULT_OLLAMA_BASE);
-            let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
-            for (r, c) in messages {
-                msgs.push(json!({ "role": r, "content": c }));
-            }
-            let body = json!({
-                "model": target.model_id,
-                "messages": msgs,
-                "stream": true
-            });
             let b = client.post(format!("{base}/api/chat")).json(&body);
             (b, "Ollama", OLLAMA_TIMEOUT, OLLAMA_TIMEOUT, parse_ollama_line)
         }
@@ -1169,15 +1242,6 @@ async fn run_provider_stream(
                 },
                 _ => "https://api.openai.com/v1/chat/completions".to_string(),
             };
-            let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
-            for (r, c) in messages {
-                msgs.push(json!({ "role": r, "content": c }));
-            }
-            let body = json!({
-                "model": target.model_id,
-                "messages": msgs,
-                "stream": true
-            });
             let mut b = client.post(url).json(&body);
             if !target.api_key.is_empty() {
                 b = b.bearer_auth(&target.api_key);
@@ -1243,7 +1307,7 @@ pub async fn chat_stream(
         Err(msg) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, msg),
     };
 
-    let target = match resolve_target(&state, req.model.as_deref()).await {
+    let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1273,7 +1337,7 @@ pub async fn followup_stream(
     if req.selected_text.len() > MAX_MESSAGE_BYTES || req.question.len() > MAX_MESSAGE_BYTES {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "메시지 길이가 허용 범위를 초과했습니다.");
     }
-    let target = match resolve_target(&state, req.model.as_deref()).await {
+    let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1539,4 +1603,44 @@ mod tests {
         assert_eq!(extract_error_detail(b"<html>502</html>"), None);
         assert_eq!(extract_error_detail(b""), None);
     }
+    fn target(provider: &str, web_search: bool) -> LlmTarget {
+        LlmTarget {
+            provider: provider.into(),
+            model_id: "m".into(),
+            api_key: "k".into(),
+            base: None,
+            free: false,
+            web_search,
+        }
+    }
+
+    #[test]
+    fn web_search_block_rules() {
+        assert_eq!(web_search_block("gemini", true).as_deref(), Some(FREE_BLOCK_MSG));
+        let m = web_search_block("openai", false).unwrap();
+        assert_eq!(m, unsupported_msg("OpenAI"));
+        assert!(m.contains("OpenAI"));
+        assert_eq!(web_search_block("anthropic", false), None);
+        assert_eq!(web_search_block("ollama", true).unwrap(), unsupported_msg("Ollama"));
+        assert_eq!(provider_label("custom"), "사용자 지정");
+        assert_eq!(provider_label("anthropic"), "Claude");
+    }
+
+    #[test]
+    fn request_body_adds_search_tools() {
+        let msgs = vec![("user".to_string(), "hi".to_string())];
+        let g = request_body(&target("gemini", true), "sys", &msgs);
+        assert_eq!(g["tools"], json!([{"google_search": {}}]));
+        let a = request_body(&target("anthropic", true), "sys", &msgs);
+        assert_eq!(a["tools"][0]["name"], "web_search");
+        assert_eq!(a["tools"][0]["max_uses"], 5);
+        assert!(a["tools"][0]["type"].as_str().unwrap().starts_with("web_search_"));
+        let o = request_body(&target("openrouter", true), "sys", &msgs);
+        assert_eq!(o["plugins"], json!([{"id": "web", "max_results": 5}]));
+        for p in ["gemini", "anthropic", "openrouter"] {
+            let b = request_body(&target(p, false), "sys", &msgs);
+            assert!(b.get("tools").is_none() && b.get("plugins").is_none(), "{p}");
+        }
+    }
+
 }
