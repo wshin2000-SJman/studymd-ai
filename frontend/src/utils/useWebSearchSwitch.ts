@@ -24,15 +24,16 @@ function saveWebSearch(on: boolean): void {
 export function useWebSearchSwitch(
   settings: AppSettings,
   model: string,
-  onToast: (msg: string) => void
+  onToast: (msg: string) => void,
+  settingsLoaded: boolean
 ) {
   const [on, setOn] = useState(loadWebSearch);
   const blockReason = webSearchBlockReason(settings, model);
   const lastToastedRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (blockReason === null) lastToastedRef.current = null;
-    const { turnOff, toast } = webSearchAutoOff(on, blockReason, lastToastedRef.current);
+    if (settingsLoaded && blockReason === null) lastToastedRef.current = null;
+    const { turnOff, toast } = webSearchAutoOff(on, blockReason, lastToastedRef.current, settingsLoaded);
     if (turnOff) {
       setOn(false);
       saveWebSearch(false);
@@ -42,9 +43,10 @@ export function useWebSearchSwitch(
       onToast(toast);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings, model]);
+  }, [settings, model, settingsLoaded]);
 
   const toggle = useCallback(() => {
+    if (!settingsLoaded) return;
     if (blockReason !== null) {
       onToast(blockReason);
       return;
@@ -52,12 +54,12 @@ export function useWebSearchSwitch(
     const next = !on;
     setOn(next);
     saveWebSearch(next);
-  }, [blockReason, on, onToast]);
+  }, [blockReason, on, onToast, settingsLoaded]);
 
   return {
-    on: on && blockReason === null,
-    blockReason,
-    unsupported: blockReason !== null && blockReason !== FREE_BLOCK_MSG,
+    on: settingsLoaded && on && blockReason === null,
+    blockReason: settingsLoaded ? blockReason : null,
+    unsupported: settingsLoaded && blockReason !== null && blockReason !== FREE_BLOCK_MSG,
     toggle,
   };
 }

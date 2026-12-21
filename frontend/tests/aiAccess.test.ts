@@ -90,3 +90,14 @@ test('webSearchAutoOff: only when switch is on and blocked; same reason toasts o
   assert.deepEqual(webSearchAutoOff(true, FREE_BLOCK_MSG, null), { turnOff: true, toast: FREE_BLOCK_MSG });
   assert.deepEqual(webSearchAutoOff(true, FREE_BLOCK_MSG, FREE_BLOCK_MSG), { turnOff: true, toast: null });
 });
+
+test('webSearchAutoOff: does nothing before settings are loaded', () => {
+  assert.deepEqual(webSearchAutoOff(true, UNSUPPORTED_MSG('Gemini'), null, false), {
+    turnOff: false,
+    toast: null,
+  });
+  assert.deepEqual(webSearchAutoOff(true, UNSUPPORTED_MSG('Gemini'), null, true), {
+    turnOff: true,
+    toast: UNSUPPORTED_MSG('Gemini'),
+  });
+});

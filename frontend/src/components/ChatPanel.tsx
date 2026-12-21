@@ -19,6 +19,7 @@ import type { AppSettings, ChatMessage } from '../types';
 interface ChatPanelProps {
   activeModel: string;
   settings: AppSettings;
+  settingsLoaded: boolean;
   onToast: (msg: string) => void;
   notePath: string | null;
   /** Changes only when a different note is opened (rename/move keep it). */
@@ -214,6 +215,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
   ({
     activeModel,
     settings,
+    settingsLoaded,
     onToast,
     notePath,
     noteSessionKey,
@@ -228,7 +230,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     const [input, setInput] = useState('');
     const [includeNoteContext, setIncludeNoteContext] = useState(loadIncludeNote);
     const [isStreaming, setIsStreaming] = useState(false);
-    const webSearch = useWebSearchSwitch(settings, activeModel, onToast);
+    const webSearch = useWebSearchSwitch(settings, activeModel, onToast, settingsLoaded);
     const [statusLine, setStatusLine] = useState<string | null>(null);
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [addedId, setAddedId] = useState<string | null>(null);

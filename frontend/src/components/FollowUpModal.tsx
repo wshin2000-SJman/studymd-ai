@@ -20,6 +20,7 @@ interface FollowUpModalProps {
   noteTitle: string;
   activeModel: string;
   settings: AppSettings;
+  settingsLoaded: boolean;
   onToast: (msg: string) => void;
   onClose: () => void;
   onApply: (question: string, answer: string, mode: InsertMode) => void;
@@ -38,6 +39,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   noteTitle,
   activeModel,
   settings,
+  settingsLoaded,
   onToast,
   onClose,
   onApply,
@@ -48,7 +50,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusLine, setStatusLine] = useState<string | null>(null);
-  const webSearch = useWebSearchSwitch(settings, activeModel, onToast);
+  const webSearch = useWebSearchSwitch(settings, activeModel, onToast, settingsLoaded);
   const abortRef = useRef<AbortController | null>(null);
   const pendingDeltaRef = useRef('');
   const rafRef = useRef<number | null>(null);
@@ -84,7 +86,10 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
         web_search: webSearch.on,
       },
       {
-        onStatus: (message) => setStatusLine(message),
+        onStatus: (message) => {
+          if (abortRef.current !== controller || controller.signal.aborted) return;
+          setStatusLine(message);
+        },
         onDelta: (chunk) => {
           setStatusLine(null);
           pendingDeltaRef.current += chunk;
