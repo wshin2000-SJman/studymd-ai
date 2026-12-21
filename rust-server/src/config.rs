@@ -186,6 +186,10 @@ pub struct PublicSettings {
     pub free_keys: HashMap<String, bool>,
     pub web_search_providers: Vec<String>,
     pub paid_only_models: Vec<String>,
+    /// Set once (GET /api/settings) after a broken settings.json was backed up and reset:
+    /// the backup's file name, e.g. `settings.json.bak-20261221-101500`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_reset_backup: Option<String>,
 }
 
 /// Providers that support the web search switch.
@@ -714,6 +718,8 @@ pub struct ConfigManager {
     pub settings_file: PathBuf,
     pub default_notes_dir: PathBuf,
     cache: RwLock<Option<(Option<SystemTime>, AppSettings)>>,
+    /// Backup file name from the last reset of a broken settings.json, until the UI has been told.
+    reset_backup: std::sync::Mutex<Option<String>>,
 }
 
 impl ConfigManager {
@@ -727,6 +733,7 @@ impl ConfigManager {
             data_dir: data,
             default_notes_dir: root.join("notes"),
             cache: RwLock::new(None),
+            reset_backup: std::sync::Mutex::new(None),
         }
     }
 
@@ -771,6 +778,7 @@ impl ConfigManager {
             settings_file,
             default_notes_dir,
             cache: RwLock::new(None),
+            reset_backup: std::sync::Mutex::new(None),
         }
     }
 
@@ -901,13 +909,21 @@ impl ConfigManager {
             None => {
                 let d = defaults();
                 // Only replace the file when the unparsable original is safely backed up.
-                if backup(&self.settings_file).is_ok() {
+                if let Ok(backup_path) = backup(&self.settings_file) {
                     prune_settings_backups(&self.settings_file, 3);
                     // Still the same broken bytes? A save may have replaced them meanwhile.
                     if fs::read(&self.settings_file).ok().as_deref() != Some(&bytes[..]) {
                         return Ok(None);
                     }
-                    let _ = self.save_defaults(&d);
+                    if self.save_defaults(&d).is_ok() {
+                        let name = backup_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        if let Ok(mut g) = self.reset_backup.lock() {
+                            *g = Some(name);
+                        }
+                    }
                 }
                 return Ok(Some(d));
             }
@@ -959,6 +975,11 @@ impl ConfigManager {
         Ok(to_save)
     }
 
+    /// The reset backup name, returned only once (then forgotten).
+    pub fn take_reset_backup(&self) -> Option<String> {
+        self.reset_backup.lock().ok().and_then(|mut g| g.take())
+    }
+
     pub fn to_public(&self, settings: &AppSettings) -> PublicSettings {
         let mut masked = HashMap::new();
         let mut has = HashMap::new();
@@ -979,6 +1000,7 @@ impl ConfigManager {
             free_keys: settings.free_keys.clone(),
             web_search_providers: WEB_SEARCH_PROVIDERS.iter().map(|s| s.to_string()).collect(),
             paid_only_models: paid_only_models(),
+            settings_reset_backup: None,
         }
     }
 }
@@ -1129,6 +1151,19 @@ mod tests {
         let contents: Vec<String> = b.iter().map(|n| fs::read_to_string(cm.data_dir.join(n)).unwrap()).collect();
         assert!(!contents.contains(&"{ not json".to_string()));
         assert!(contents.contains(&"bad 3".to_string()));
+    }
+
+    #[test]
+    fn reset_backup_name_is_reported_once() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        assert_eq!(cm.take_reset_backup(), None);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        cm.load();
+        let name = cm.take_reset_backup().expect("backup name");
+        assert_eq!(backups(&cm), vec![name.clone()]);
+        assert!(!name.contains('/') && !name.contains('\\'), "file name only: {name}");
+        assert_eq!(cm.take_reset_backup(), None);
     }
 
     #[test]
@@ -1292,6 +1327,7 @@ mod tests {
             settings_file: PathBuf::from("/tmp/n/data/settings.json"),
             default_notes_dir: PathBuf::from("/tmp/n"),
             cache: RwLock::new(None),
+            reset_backup: std::sync::Mutex::new(None),
         };
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         let v = serde_json::to_value(cm.to_public(&s)).unwrap();

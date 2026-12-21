@@ -1088,6 +1088,21 @@ mod tests {
         assert!(!my_notes.join("new-note.md").exists());
     }
 
+    #[tokio::test]
+    async fn settings_reset_is_reported_once() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        std::fs::write(t.0.join("data/settings.json"), "{ not json").unwrap();
+        let app = build_app(test_state(&t));
+        let req = || get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap();
+        let first = body_json(app.clone().oneshot(req()).await.unwrap()).await;
+        let name = first["settings_reset_backup"].as_str().expect("backup name").to_string();
+        assert!(name.starts_with("settings.json.bak-"), "{name}");
+        assert!(t.0.join("data").join(&name).is_file());
+        let second = body_json(app.oneshot(req()).await.unwrap()).await;
+        assert!(second.get("settings_reset_backup").is_none(), "{second}");
+    }
+
     // ---- Startup error log ----
 
     #[test]

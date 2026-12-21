@@ -312,7 +312,10 @@ fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
 
 pub async fn read_settings(State(state): State<Arc<AppState>>) -> Response {
     let settings = state.config.load();
-    Json(state.config.to_public(&settings)).into_response()
+    let mut public = state.config.to_public(&settings);
+    // Tell the UI once that a broken settings file was backed up and reset.
+    public.settings_reset_backup = state.config.take_reset_backup();
+    Json(public).into_response()
 }
 
 pub async fn update_settings(
