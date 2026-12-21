@@ -325,7 +325,7 @@ pub async fn update_settings(
     let _settings_guard = state.settings_lock.lock().await;
     // A settings file that exists but cannot be read must not be replaced by defaults + this change.
     let Ok(mut settings) = state.config.try_load() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, crate::config::SETTINGS_BUSY_MSG);
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, crate::config::settings_busy_msg());
     };
     if let Some(p) = req.provider {
         let p = p.trim().to_lowercase();
@@ -414,10 +414,10 @@ pub async fn update_settings(
     let st = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || st.config.save(&settings)).await {
         Ok(Ok(saved)) => Json(state.config.to_public(&saved)).into_response(),
-        Ok(Err(msg)) if msg == crate::config::SETTINGS_BUSY_MSG => {
-            err_resp(StatusCode::SERVICE_UNAVAILABLE, msg)
+        Ok(Err(crate::config::SaveError::Busy)) => {
+            err_resp(StatusCode::SERVICE_UNAVAILABLE, crate::config::settings_busy_msg())
         }
-        Ok(Err(msg)) => err_resp(StatusCode::BAD_REQUEST, msg),
+        Ok(Err(crate::config::SaveError::Other(msg))) => err_resp(StatusCode::BAD_REQUEST, msg),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "설정 저장 중 오류가 발생했습니다."),
     }
 }

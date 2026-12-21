@@ -64,6 +64,8 @@ p{margin:0;color:#5c4f42}
 <main>
 <h1>앱 아이콘으로 다시 열어 주세요</h1>
 <p>보안을 위해 My Tiny Library는 앱 아이콘(또는 실행 파일)으로 열었을 때만 화면을 보여 줍니다. 이 창을 닫고 앱 아이콘을 다시 눌러 주세요.</p>
+<h1 style="margin-top:2rem">Please reopen the app from its icon</h1>
+<p>For security, My Tiny Library only shows its screen when it is opened from the app icon (or the executable). Close this window and click the app icon again.</p>
 </main>
 </body>
 </html>
@@ -119,7 +121,7 @@ fn spawn_idle_watchdog(state: Arc<AppState>) {
             let seen = Duration::from_secs(state.last_seen_secs.load(Ordering::Relaxed));
             let idle = state.started.elapsed().saturating_sub(seen);
             if idle_limit_reached(idle, state.had_client.load(Ordering::Relaxed)) {
-                println!("창이 닫혀 있어 My Tiny Library를 종료합니다.");
+                println!("{}", both!("창이 닫혀 있어 My Tiny Library를 종료합니다.", "The window is closed, so My Tiny Library is exiting."));
                 std::process::exit(0);
             }
         }
@@ -277,7 +279,7 @@ async fn security_middleware(
             if !(header_ok || cookie_ok || dev_asset) {
                 return (
                     StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "detail": "유효한 세션 토큰이 필요합니다." })),
+                    Json(serde_json::json!({ "detail": crate::tr!("유효한 세션 토큰이 필요합니다.", "A valid session token is required.") })),
                 )
                     .into_response();
             }
@@ -343,7 +345,7 @@ async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Respon
     if !sfs.eq_ignore_ascii_case("same-origin") && !is_allowed_origin(origin, origin_port) {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "detail": "허용되지 않은 출처의 세션 요청입니다." })),
+            Json(serde_json::json!({ "detail": crate::tr!("허용되지 않은 출처의 세션 요청입니다.", "Session request from a disallowed origin.") })),
         )
             .into_response();
     }
@@ -351,7 +353,7 @@ async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Respon
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "detail": "앱 아이콘으로 다시 열어 주세요." })),
+            Json(serde_json::json!({ "detail": crate::tr!("앱 아이콘으로 다시 열어 주세요.", "Please reopen the app from its icon.") })),
         )
             .into_response();
     }
@@ -411,7 +413,7 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
     if raw_path == "api" || raw_path.starts_with("api/") {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "detail": "없는 API 주소입니다." })),
+            Json(serde_json::json!({ "detail": crate::tr!("없는 API 주소입니다.", "No such API endpoint.") })),
         )
             .into_response();
     }
@@ -558,7 +560,7 @@ const STARTUP_FAIL_HEAD: &str = "My Tiny Library를 시작하지 못했습니다
 fn startup_fail_dialog_text(detail: &str, log_path: Option<&Path>) -> String {
     let head = format!("{STARTUP_FAIL_HEAD}\n\n{detail}");
     match log_path {
-        Some(p) => format!("{head}\n\n기록 파일: {}", p.display()),
+        Some(p) => format!("{head}\n\n기록 파일 / Log file: {}", p.display()),
         None => head,
     }
 }
@@ -789,11 +791,11 @@ async fn main() {
                 tokio::task::spawn_blocking(move || atomic_write_bytes(&path, &bytes, true)).await;
             match written {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}"),
-                Err(e) => eprintln!("[경고] 실행 정보 파일(instance.json) 저장 작업이 멈췄습니다: {e}"),
+                Ok(Err(e)) => eprintln!("{}", both!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}", "[warning] Could not save the run-info file (instance.json): {e}")),
+                Err(e) => eprintln!("{}", both!("[경고] 실행 정보 파일(instance.json) 저장 작업이 멈췄습니다: {e}", "[warning] Saving the run-info file (instance.json) stalled: {e}")),
             }
         }
-        Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
+        Err(e) => eprintln!("{}", both!("[경고] 실행 정보를 만들지 못했습니다: {e}", "[warning] Could not create the run info: {e}")),
     }
 
     let http_client = reqwest::Client::builder()
@@ -801,10 +803,13 @@ async fn main() {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_else(|e| {
-            startup_fail(Some(&data_dir), &both!(
+            startup_fail(
+                Some(&data_dir),
+                &both!(
                     "인터넷 연결 준비(HTTP 클라이언트)에 실패했습니다: {e}",
                     "Could not set up the internet connection (HTTP client): {e}"
-                ))
+                ),
+            )
         });
 
     let state = Arc::new(AppState {
@@ -847,18 +852,18 @@ async fn main() {
     let url = format!("http://127.0.0.1:{port}");
     let launch_url = format!("{url}/?launch={launch_secret}");
     println!("============================================");
-    println!("  My Tiny Library (초경량 단독 실행 버전)");
-    println!("  주소: {url}");
+    println!("  My Tiny Library (초경량 단독 실행 버전 / lightweight standalone)");
+    println!("  주소 / Address: {url}");
     if no_browser {
-        println!("  브라우저에서 이 주소로 여세요: {launch_url}");
+        println!("  브라우저에서 이 주소로 여세요 / Open this address in your browser: {launch_url}");
     }
     if dev_mode {
-        println!("  [개발 모드] MTL_DEV=1: 세션 쿠키 확인을 건너뜁니다.");
+        println!("  [개발 모드 / Dev mode] MTL_DEV=1: 세션 쿠키 확인을 건너뜁니다. / Session cookie check is skipped.");
     }
     if no_browser || dev_mode {
-        println!("  종료하려면 Ctrl+C를 누르세요.");
+        println!("  종료하려면 Ctrl+C를 누르세요. / Press Ctrl+C to quit.");
     } else {
-        println!("  앱 창을 닫으면 몇 분 뒤 스스로 종료됩니다.");
+        println!("  앱 창을 닫으면 몇 분 뒤 스스로 종료됩니다. / Closing the app window quits the server after a few minutes.");
     }
     println!("============================================");
 
@@ -870,7 +875,7 @@ async fn main() {
     }
 
     if let Err(e) = axum::serve(listener, app).await {
-        eprintln!("서버 오류: {e}");
+        eprintln!("{}", both!("서버 오류: {e}", "Server error: {e}"));
     }
 }
 
@@ -1146,7 +1151,7 @@ mod tests {
         let resp = send(&t, req).await;
         drop(lock);
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body_json(resp).await["detail"], crate::config::SETTINGS_BUSY_MSG);
+        assert_eq!(body_json(resp).await["detail"], crate::config::settings_busy_msg());
         assert_eq!(std::fs::read(&file).unwrap(), original);
     }
 
@@ -1176,7 +1181,7 @@ mod tests {
         let resp = send(&t, req).await;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body_json(resp).await["detail"], crate::config::SETTINGS_BUSY_MSG);
+        assert_eq!(body_json(resp).await["detail"], crate::config::settings_busy_msg());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         assert!(!t.0.join("notes/new-note.md").exists(), "nothing written to the default folder");
         assert!(!my_notes.join("new-note.md").exists());
@@ -1222,7 +1227,7 @@ mod tests {
         let log = Path::new(r"C:\tmp\startup-error.log");
         assert_eq!(
             startup_fail_dialog_text("포트 오류", Some(log)),
-            "My Tiny Library를 시작하지 못했습니다.\nMy Tiny Library could not start.\n\n포트 오류\n\n기록 파일: C:\\tmp\\startup-error.log"
+            "My Tiny Library를 시작하지 못했습니다.\nMy Tiny Library could not start.\n\n포트 오류\n\n기록 파일 / Log file: C:\\tmp\\startup-error.log"
         );
         assert_eq!(
             startup_fail_dialog_text("포트 오류", None),

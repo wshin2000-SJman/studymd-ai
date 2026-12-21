@@ -52,8 +52,6 @@ pub fn tr_for(l: Lang, ko: &'static str, en: &'static str) -> &'static str {
     }
 }
 
-// Used by the string-conversion tasks that follow.
-#[allow(dead_code)]
 pub fn tr(ko: &'static str, en: &'static str) -> &'static str {
     tr_for(current(), ko, en)
 }

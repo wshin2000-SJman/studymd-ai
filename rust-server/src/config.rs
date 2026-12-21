@@ -9,7 +9,37 @@ use std::sync::RwLock;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const WELCOME_NOTE: &str = r#"# My Tiny Library 시작하기
+const WELCOME_NOTE: &str = r#"# Getting Started with My Tiny Library
+
+Welcome! **My Tiny Library** is a Markdown study app: you chat with an AI, and what you learn piles up as **local `.md` files**, growing into a library of your own.
+
+> [!tip] A warm paper theme that's easy on the eyes
+> The default theme is **Warm Paper (sepia)**, made for long reading sessions. In the **API Keys / Settings** window at the top right you can switch to Warm Dark, Evergreen or Default Dark at any time.
+
+## What you can do
+
+### 1. Set an API key and switch between AIs
+Click the **API Keys / Settings (gear)** button at the top right and enter an API key for the AI you want (Gemini, OpenAI, Anthropic, OpenRouter, Ollama and more). You can start right away.
+
+### 2. Move only what you want from the AI chat into a note
+- Click **Add to note** under an AI answer to append the whole answer to the end of the current note.
+- **Drag just the sentence or paragraph you want** in an answer, then click the **Add selection to note** button that appears to keep only the key part.
+
+### 3. Ask a follow-up while reading a note
+In the Markdown preview, drag a word or sentence you're curious about. For example, drag a concept like ==transformer attention mechanism==[^en1] and an **Ask about this** button appears.
+
+---
+
+## Today's study checklist
+- [ ] Enter an AI API key in Settings
+- [ ] Ask the AI chat on the right about a topic you're curious about
+- [ ] Drag a word in the text, ask a follow-up, and attach the answer as an annotation
+
+[^en1]: In a Transformer model, this is the core mechanism where each token of the input sequence computes its relevance (weight) to every other token in order to understand context.
+
+---
+
+# My Tiny Library 시작하기
 
 환영합니다! **My Tiny Library**는 AI와 대화하며 공부한 내용을 **로컬 `.md` 파일**로 차곡차곡 쌓아 나만의 도서관을 키워가는 마크다운 학습 앱입니다.
 
@@ -327,13 +357,15 @@ pub(crate) fn is_transient_lock(e: &std::io::Error) -> bool {
     }
 }
 
-pub(crate) const FILE_LOCKED_MSG: &str = "다른 프로그램이 파일을 쓰고 있습니다.";
+pub(crate) fn file_locked_msg() -> &'static str {
+    crate::i18n::tr("다른 프로그램이 파일을 쓰고 있습니다.", "Another program is using the file.")
+}
 
 /// Text for a file error shown to the user: a lock by another program (still there after
 /// `retry_win_io`) gets plain words; anything else keeps the OS text.
 pub(crate) fn file_error_text(e: &std::io::Error) -> String {
     if is_transient_lock(e) {
-        FILE_LOCKED_MSG.into()
+        file_locked_msg().into()
     } else {
         e.to_string()
     }
@@ -497,7 +529,7 @@ fn apply_owner_only_acl(path: &Path) {
     let user = std::env::var("USERNAME").unwrap_or_default();
     let user = user.trim();
     if user.is_empty() {
-        eprintln!("[경고] 사용자 이름을 알 수 없어 설정 파일 권한을 제한하지 못했습니다.");
+        eprintln!("{}", crate::both!("[경고] 사용자 이름을 알 수 없어 설정 파일 권한을 제한하지 못했습니다.", "[warning] Could not restrict the settings file permissions: the user name is unknown."));
         return;
     }
     let principal = match std::env::var("USERDOMAIN") {
@@ -513,8 +545,8 @@ fn apply_owner_only_acl(path: &Path) {
         .status();
     match result {
         Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("[경고] 설정 파일 권한 제한(icacls)에 실패했습니다: {status}"),
-        Err(e) => eprintln!("[경고] 설정 파일 권한 제한(icacls)을 실행하지 못했습니다: {e}"),
+        Ok(status) => eprintln!("{}", crate::both!("[경고] 설정 파일 권한 제한(icacls)에 실패했습니다: {status}", "[warning] Restricting the settings file permissions (icacls) failed: {status}")),
+        Err(e) => eprintln!("{}", crate::both!("[경고] 설정 파일 권한 제한(icacls)을 실행하지 못했습니다: {e}", "[warning] Could not run icacls to restrict the settings file permissions: {e}")),
     }
 }
 
@@ -590,7 +622,7 @@ pub(crate) fn check_notes_dir_policy(
     data_dir: &Path,
 ) -> Result<(), String> {
     if path.parent().is_none() {
-        return Err("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.".into());
+        return Err(crate::tr!("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.", "A drive root can't be used as the notes folder."));
     }
     let normal_parts: Vec<String> = path
         .components()
@@ -600,30 +632,30 @@ pub(crate) fn check_notes_dir_policy(
         })
         .collect();
     let Some(first) = normal_parts.first() else {
-        return Err("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.".into());
+        return Err(crate::tr!("드라이브 루트 폴더는 노트 폴더로 지정할 수 없습니다.", "A drive root can't be used as the notes folder."));
     };
     if FORBIDDEN_WIN_ROOT_DIRS.contains(&first.as_str()) {
-        return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
+        return Err(crate::tr!("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.", "A system directory can't be used as the notes folder."));
     }
     #[cfg(unix)]
     {
         if FORBIDDEN_UNIX_ROOT_DIRS.contains(&first.as_str()) {
-            return Err("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.".into());
+            return Err(crate::tr!("시스템 디렉터리는 노트 폴더로 지정할 수 없습니다.", "A system directory can't be used as the notes folder."));
         }
     }
     if normal_parts.len() == 1 && PROFILE_ROOT_DIRS.contains(&first.as_str()) {
-        return Err("사용자 폴더 전체(또는 드라이브 목록 폴더)는 노트 폴더로 지정할 수 없습니다.".into());
+        return Err(crate::tr!("사용자 폴더 전체(또는 드라이브 목록 폴더)는 노트 폴더로 지정할 수 없습니다.", "The whole Users folder (or a drive's profile list folder) can't be used as the notes folder."));
     }
     if let Some(home) = home {
         if is_same_or_ancestor(path, home) {
-            return Err(
-                "홈 폴더 전체는 노트 폴더로 지정할 수 없습니다. 그 안에 폴더를 하나 만들어 지정해 주세요."
-                    .into(),
-            );
+            return Err(crate::tr!(
+                "홈 폴더 전체는 노트 폴더로 지정할 수 없습니다. 그 안에 폴더를 하나 만들어 지정해 주세요.",
+                "Your whole home folder can't be used as the notes folder. Create a folder inside it and use that instead."
+            ));
         }
     }
     if is_same_or_ancestor(path, data_dir) || is_same_or_ancestor(data_dir, path) {
-        return Err("앱 설정 폴더(또는 그 상위·하위 폴더)는 노트 폴더로 지정할 수 없습니다.".into());
+        return Err(crate::tr!("앱 설정 폴더(또는 그 상위·하위 폴더)는 노트 폴더로 지정할 수 없습니다.", "The app settings folder (or a folder above or inside it) can't be used as the notes folder."));
     }
     Ok(())
 }
@@ -715,12 +747,12 @@ fn migrate_legacy_settings(exe_dir: &Path, new_settings: &Path) {
     match serde_json::to_string_pretty(&value) {
         Ok(text) => {
             if let Err(e) = atomic_write_bytes(new_settings, text.as_bytes(), true) {
-                eprintln!("[경고] 이전 설정을 새 위치로 옮기지 못했습니다: {e}");
+                eprintln!("{}", crate::both!("[경고] 이전 설정을 새 위치로 옮기지 못했습니다: {e}", "[warning] Could not move the old settings to the new location: {e}"));
             } else {
-                println!("이전 설정을 새 위치로 옮겼습니다: {}", new_settings.display());
+                println!("{}", crate::both!("이전 설정을 새 위치로 옮겼습니다: {}", "Moved the old settings to the new location: {}", new_settings.display()));
             }
         }
-        Err(e) => eprintln!("[경고] 이전 설정을 읽지 못했습니다: {e}"),
+        Err(e) => eprintln!("{}", crate::both!("[경고] 이전 설정을 읽지 못했습니다: {e}", "[warning] Could not read the old settings: {e}")),
     }
 }
 
@@ -796,10 +828,10 @@ impl ConfigManager {
     pub fn validate_notes_dir(&self, raw: &str) -> Result<PathBuf, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err("유효하지 않은 노트 폴더 경로입니다.".into());
+            return Err(crate::tr!("유효하지 않은 노트 폴더 경로입니다.", "That isn't a valid notes folder path."));
         }
         if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
-            return Err("네트워크(UNC) 경로는 노트 폴더로 지정할 수 없습니다.".into());
+            return Err(crate::tr!("네트워크(UNC) 경로는 노트 폴더로 지정할 수 없습니다.", "A network (UNC) path can't be used as the notes folder."));
         }
         let home = home_dir();
         let expanded = if trimmed == "~" {
@@ -819,10 +851,10 @@ impl ConfigManager {
             .components()
             .any(|c| matches!(c, Component::ParentDir))
         {
-            return Err("노트 폴더 경로에 '..'는 쓸 수 없습니다.".into());
+            return Err(crate::tr!("노트 폴더 경로에 '..'는 쓸 수 없습니다.", "The notes folder path can't contain '..'."));
         }
         if !expanded.is_absolute() {
-            return Err("노트 폴더는 전체 경로로 입력해 주세요.".into());
+            return Err(crate::tr!("노트 폴더는 전체 경로로 입력해 주세요.", "Please enter the full path for the notes folder."));
         }
 
         let clean_path = canonicalize_lenient(&expanded);
@@ -872,7 +904,7 @@ impl ConfigManager {
         // Still changing under us: nothing written; writers refuse, `load` uses cache/defaults.
         Err(std::io::Error::new(
             std::io::ErrorKind::Other,
-            "settings.json이 계속 바뀌고 있습니다.",
+            crate::tr!("settings.json이 계속 바뀌고 있습니다.", "settings.json keeps changing."),
         ))
     }
 
@@ -969,31 +1001,33 @@ impl ConfigManager {
     }
 
     /// Explicit save (update_settings, run in `spawn_blocking`): owner-only file on every platform.
-    pub fn save(&self, settings: &AppSettings) -> Result<AppSettings, String> {
+    pub fn save(&self, settings: &AppSettings) -> Result<AppSettings, SaveError> {
         self.save_with(settings, true)
     }
 
     /// Defaults written by `load()` (first run, or after a corrupt file was backed up). `load()` runs
     /// inside async handlers, so on Windows the icacls step is skipped: the defaults hold no API keys,
     /// and the next explicit `save` restricts the file. Unix still creates it as 0600 (no process).
-    fn save_defaults(&self, settings: &AppSettings) -> Result<AppSettings, String> {
+    fn save_defaults(&self, settings: &AppSettings) -> Result<AppSettings, SaveError> {
         self.save_with(settings, cfg!(not(windows)))
     }
 
-    fn save_with(&self, settings: &AppSettings, restrict_acl: bool) -> Result<AppSettings, String> {
-        let valid_dir = self.validate_notes_dir(&settings.notes_dir)?;
-        fs::create_dir_all(&valid_dir).map_err(|e| format!("노트 폴더 생성 실패: {e}"))?;
+    fn save_with(&self, settings: &AppSettings, restrict_acl: bool) -> Result<AppSettings, SaveError> {
+        let valid_dir = self.validate_notes_dir(&settings.notes_dir).map_err(SaveError::Other)?;
+        fs::create_dir_all(&valid_dir).map_err(|e| {
+            SaveError::Other(crate::tr!("노트 폴더 생성 실패: {e}", "Couldn't create the notes folder: {e}"))
+        })?;
 
         let mut to_save = settings.clone();
         to_save.notes_dir = valid_dir.to_string_lossy().to_string();
         to_save.migrate_legacy_base();
-        let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&to_save).map_err(|e| SaveError::Other(e.to_string()))?;
         atomic_write_bytes(&self.settings_file, json.as_bytes(), restrict_acl).map_err(|e| {
             // Locked by another program: same answer as an unreadable file (503, try again).
             if is_transient_lock(&e) {
-                SETTINGS_BUSY_MSG.to_string()
+                SaveError::Busy
             } else {
-                format!("설정 저장 실패: {e}")
+                SaveError::Other(crate::tr!("설정 저장 실패: {e}", "Couldn't save settings: {e}"))
             }
         })?;
 
@@ -1039,11 +1073,22 @@ impl ConfigManager {
 static UNREADABLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const SETTINGS_UNREADABLE_LOG: &str =
-    "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다)";
+    "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다) / settings.json could not be read; running with defaults for now (the file is left untouched)";
 
 /// 503 text when a save or a new file is refused because settings.json cannot be read right now.
-pub const SETTINGS_BUSY_MSG: &str =
-    "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.";
+pub(crate) fn settings_busy_msg() -> &'static str {
+    crate::i18n::tr(
+        "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.",
+        "Settings couldn't be read right now, so nothing was saved. Please try again in a moment.",
+    )
+}
+
+/// Why `save` failed: `Busy` = settings.json is locked by another program (503, try again).
+#[derive(Debug)]
+pub enum SaveError {
+    Busy,
+    Other(String),
+}
 
 /// Copy the settings file to `settings.json.bak-YYYYMMDD-HHMMSS` (`-1`, `-2`, ... if that
 /// name exists). Returns the backup path; never overwrites an existing backup.
@@ -1119,6 +1164,15 @@ fn prune_settings_backups(path: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_note_has_english_first_then_korean() {
+        assert!(WELCOME_NOTE.starts_with("# Getting Started with My Tiny Library"));
+        let ko = WELCOME_NOTE.find("# My Tiny Library 시작하기").expect("Korean section");
+        assert!(ko > WELCOME_NOTE.find("Welcome!").unwrap());
+        assert!(WELCOME_NOTE.contains("[^1]: 트랜스포머(Transformer)"));
+        assert!(WELCOME_NOTE.contains("[^en1]: In a Transformer model"));
+    }
 
     struct TmpDir(PathBuf);
     impl TmpDir {
