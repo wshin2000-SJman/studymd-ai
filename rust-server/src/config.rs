@@ -329,6 +329,18 @@ pub(crate) fn is_transient_lock(e: &std::io::Error) -> bool {
     }
 }
 
+pub(crate) const FILE_LOCKED_MSG: &str = "다른 프로그램이 파일을 쓰고 있습니다.";
+
+/// Text for a file error shown to the user: a lock by another program (still there after
+/// `retry_win_io`) gets plain words; anything else keeps the OS text.
+pub(crate) fn file_error_text(e: &std::io::Error) -> String {
+    if is_transient_lock(e) {
+        FILE_LOCKED_MSG.into()
+    } else {
+        e.to_string()
+    }
+}
+
 /// Runs `f` up to 5 times while it fails with a transient lock error
 /// (waits 100, 200, 300, 400 ms in between: about 1 s in total).
 pub fn retry_win_io<T, F>(mut f: F) -> std::io::Result<T>
@@ -978,8 +990,14 @@ impl ConfigManager {
         to_save.notes_dir = valid_dir.to_string_lossy().to_string();
         to_save.migrate_legacy_base();
         let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&self.settings_file, json.as_bytes(), restrict_acl)
-            .map_err(|e| format!("설정 저장 실패: {e}"))?;
+        atomic_write_bytes(&self.settings_file, json.as_bytes(), restrict_acl).map_err(|e| {
+            // Locked by another program: same answer as an unreadable file (503, try again).
+            if is_transient_lock(&e) {
+                SETTINGS_BUSY_MSG.to_string()
+            } else {
+                format!("설정 저장 실패: {e}")
+            }
+        })?;
 
         let mtime = fs::metadata(&self.settings_file)
             .ok()

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
-use crate::config::{atomic_write_bytes, is_transient_lock, retry_win_io, SETTINGS_BUSY_MSG};
+use crate::config::{atomic_write_bytes, file_error_text, is_transient_lock, retry_win_io, FILE_LOCKED_MSG, SETTINGS_BUSY_MSG};
 use crate::llm::err_resp;
 use crate::AppState;
 
@@ -550,7 +550,7 @@ pub async fn create_folder(
         return err_resp(StatusCode::CONFLICT, "같은 이름의 파일이 이미 존재합니다.");
     }
     if let Err(e) = fs::create_dir_all(&target) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("폴더 생성 실패: {e}"));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("폴더 생성 실패: {}", file_error_text(&e)));
     }
     let rel = target
         .strip_prefix(&root)
@@ -627,7 +627,7 @@ fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Respon
         retry_win_io(|| fs::remove_dir(&target))
     };
     if let Err(e) = res {
-        return err_resp(StatusCode::CONFLICT, format!("폴더 삭제 실패: {e}"));
+        return err_resp(StatusCode::CONFLICT, format!("폴더 삭제 실패: {}", file_error_text(&e)));
     }
     Json(serde_json::json!({ "deleted": true, "path": folder_path, "moved_to_trash": has_children }))
         .into_response()
@@ -704,7 +704,7 @@ pub async fn upload_asset(
     let target = raw_assets.join(&filename);
 
     if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {e}"));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {}", file_error_text(&e)));
     }
     let url = format!("/api/notes/assets/{filename}");
     Json(serde_json::json!({
@@ -895,7 +895,7 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
     }
     if let Some(parent) = target.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {}", file_error_text(&e)));
         }
     }
     // Claim the name exclusively so two creations can never overwrite each other.
@@ -905,12 +905,12 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
             return err_resp(StatusCode::CONFLICT, "같은 이름의 노트가 이미 존재합니다.");
         }
         Err(e) => {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {}", file_error_text(&e)));
         }
     }
     if let Err(e) = atomic_write_bytes(&target, initial.as_bytes(), false) {
         let _ = fs::remove_file(&target);
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {e}"));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {}", file_error_text(&e)));
     }
     note_response(&target, root, req.name, initial, None)
 }
@@ -965,7 +965,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         }
     }
     if let Err(e) = atomic_write_bytes(&target, req.content.as_bytes(), false) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 저장 실패: {e}"));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 저장 실패: {}", file_error_text(&e)));
     }
     let resp = note_response(&target, root, note_path, req.content, None);
     drop(_guard);
@@ -1039,7 +1039,7 @@ fn rename_via_temp(
 fn rename_error_text(e: &std::io::Error) -> String {
     // Windows: PermissionDenied / 32 / 33 mean another program has the file open.
     if is_transient_lock(e) {
-        return "다른 프로그램이 파일을 쓰고 있습니다.".into();
+        return FILE_LOCKED_MSG.into();
     }
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => "파일 권한이 없어 바꿀 수 없습니다.".into(),
@@ -1127,7 +1127,7 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
         return err_resp(StatusCode::NOT_FOUND, "노트를 찾을 수 없습니다.");
     }
     if let Err(e) = move_to_trash(root, &target) {
-        return err_resp(StatusCode::CONFLICT, format!("노트 삭제 실패: {e}"));
+        return err_resp(StatusCode::CONFLICT, format!("노트 삭제 실패: {}", file_error_text(&e)));
     }
     Json(serde_json::json!({ "deleted": true, "path": note_path, "moved_to_trash": true })).into_response()
 }
@@ -1240,6 +1240,38 @@ mod tests {
         let mut v: Vec<String> = scan_markdown_files(root).0.into_iter().map(|n| n.path).collect();
         v.sort();
         v
+    }
+
+    /// Windows: a note held open by another program (no sharing) cannot be saved or
+    /// deleted; after the ~1 s retry the user gets plain words, and the file is kept.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_note_save_and_delete_say_another_program_has_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let r = Root::new();
+        let file = r.p().join("n.md");
+        fs::write(&file, "v1").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v2", None, true))).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["detail"], format!("노트 저장 실패: {FILE_LOCKED_MSG}"));
+        let (st, body) = parts(delete_note_at(r.p(), "n".into())).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(body["detail"], format!("노트 삭제 실패: {FILE_LOCKED_MSG}"));
+        drop(lock);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+    }
+
+    #[test]
+    fn file_error_text_keeps_other_errors() {
+        let e = std::io::Error::new(std::io::ErrorKind::Other, "disk full");
+        assert_eq!(file_error_text(&e), "disk full");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        if cfg!(windows) {
+            assert_eq!(file_error_text(&denied), FILE_LOCKED_MSG);
+        } else {
+            assert_eq!(file_error_text(&denied), denied.to_string());
+        }
     }
 
     #[tokio::test]

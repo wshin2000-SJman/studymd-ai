@@ -1056,6 +1056,35 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), original);
     }
 
+    /// Windows: settings.json read once (cached), then locked by another program.
+    /// Saving must answer 503 with the "try again" text and leave the file alone.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn settings_update_while_file_locked_is_503() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let file = t.0.join("data/settings.json");
+        let original = b"{\"provider\":\"gemini\",\"model\":\"gemini/keep-me\"}";
+        std::fs::write(&file, original).unwrap();
+        let resp = send(&t, get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let req = axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"model":"gemini/other"}"#))
+            .unwrap();
+        let resp = send(&t, req).await;
+        drop(lock);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["detail"], crate::config::SETTINGS_BUSY_MSG);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn create_note_refused_when_settings_unreadable() {

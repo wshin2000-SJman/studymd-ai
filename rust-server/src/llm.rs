@@ -414,6 +414,9 @@ pub async fn update_settings(
     let st = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || st.config.save(&settings)).await {
         Ok(Ok(saved)) => Json(state.config.to_public(&saved)).into_response(),
+        Ok(Err(msg)) if msg == crate::config::SETTINGS_BUSY_MSG => {
+            err_resp(StatusCode::SERVICE_UNAVAILABLE, msg)
+        }
         Ok(Err(msg)) => err_resp(StatusCode::BAD_REQUEST, msg),
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "설정 저장 중 오류가 발생했습니다."),
     }
