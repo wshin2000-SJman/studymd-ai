@@ -35,6 +35,8 @@ const SAFETY_NOTICE: &str = "\n\n> ⚠️ AI 안전 정책 때문에 답변이 �
 pub(crate) const NO_SEARCH_LINE: &str = "(이번 답은 웹 검색 없이 작성되었습니다)";
 pub(crate) const SEARCH_DENIED_MSG: &str =
     "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.";
+pub(crate) const SEARCH_OFF_HINT: &str = " 웹 검색을 끄고 다시 해 보세요.";
+pub(crate) const FREE_503_HINT: &str = "무료 키는 서버가 붐빌 때 먼저 거절됩니다. Flash 계열 모델을 쓰면 덜 막힙니다.";
 const MAX_SOURCES: usize = 5;
 const MAX_TITLE_CHARS: usize = 80;
 const CUSTOM_BASE_REQUIRED: &str = "Custom 주소(Base URL)를 먼저 입력해 주세요.";
@@ -449,14 +451,67 @@ async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8>
     out
 }
 
-/// Friendly Korean message plus a short excerpt of what the provider said.
-async fn http_error_message(resp: reqwest::Response) -> String {
-    let status = resp.status().as_u16();
-    let base = map_http_error(status);
+pub(crate) fn retry_status(n: u32) -> String {
+    format!("AI 서버가 붐벼 다시 시도하는 중… ({n}/2)")
+}
+
+/// Wait before retry number `attempt + 1` (attempt starts at 0); only 502/503/504, at most 2 retries.
+pub(crate) fn retry_delay(status: u16, attempt: u32) -> Option<Duration> {
+    match status {
+        502 | 503 | 504 if attempt < 2 => Some(Duration::from_secs(2u64 << attempt)),
+        _ => None,
+    }
+}
+
+/// Extra guidance for 403/429 when web search was on.
+pub(crate) fn search_error_hint(status: u16, body_detail: &str, web_search: bool) -> Option<&'static str> {
+    if !web_search || !matches!(status, 403 | 429) {
+        return None;
+    }
+    let d = body_detail.to_lowercase();
+    if ["search", "grounding", "tool"].iter().any(|k| d.contains(k)) {
+        Some(SEARCH_DENIED_MSG)
+    } else {
+        Some(SEARCH_OFF_HINT)
+    }
+}
+
+/// Composes the final error text from the general message, the provider's detail and the hints.
+fn final_error_message(
+    status: u16,
+    base_msg: String,
+    detail: Option<&str>,
+    provider: &str,
+    free: bool,
+    web_search: bool,
+) -> String {
+    let hint = search_error_hint(status, detail.unwrap_or(""), web_search);
+    let mut msg = if hint == Some(SEARCH_DENIED_MSG) { SEARCH_DENIED_MSG.to_string() } else { base_msg };
+    if (500..=599).contains(&status) && free && provider == "gemini" {
+        msg.push('\n');
+        msg.push_str(FREE_503_HINT);
+    }
+    if let Some(d) = detail {
+        msg.push_str(&format!("\n(AI 서버 메시지: {d})"));
+    }
+    if hint == Some(SEARCH_OFF_HINT) {
+        msg.push_str(SEARCH_OFF_HINT);
+    }
+    msg
+}
+
+/// Reads the (size- and time-limited) error body of a failed response.
+async fn read_error_detail(resp: reqwest::Response) -> Option<String> {
     let body = tokio::time::timeout(Duration::from_secs(10), read_body_limited(resp, 16 * 1024))
         .await
         .unwrap_or_default();
-    match extract_error_detail(&body) {
+    extract_error_detail(&body)
+}
+
+/// Friendly Korean message plus a short excerpt of what the provider said.
+async fn http_error_message(resp: reqwest::Response) -> String {
+    let base = map_http_error(resp.status().as_u16());
+    match read_error_detail(resp).await {
         Some(detail) => format!("{base}\n(AI 서버 메시지: {detail})"),
         None => base,
     }
@@ -1161,22 +1216,52 @@ async fn send_request(
     builder: reqwest::RequestBuilder,
     wait: Duration,
     label: &str,
+    target: &LlmTarget,
     tx: &SseSender,
 ) -> Result<Option<reqwest::Response>, String> {
-    let sent = tokio::select! {
-        _ = tx.closed() => return Ok(None),
-        r = tokio::time::timeout(wait, builder.send()) => r,
-    };
-    let resp = match sent {
-        Err(_) => return Err(format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")),
-        Ok(Err(e)) if e.is_connect() => return Err(format!("{label} 서버에 연결할 수 없습니다.")),
-        Ok(Err(_)) => return Err(format!("{label} 서버와 통신하지 못했습니다.")),
-        Ok(Ok(r)) => r,
-    };
-    if !resp.status().is_success() {
-        return Err(http_error_message(resp).await);
+    let mut builder = builder;
+    let mut attempt: u32 = 0;
+    loop {
+        let next = builder.try_clone();
+        let sent = tokio::select! {
+            _ = tx.closed() => return Ok(None),
+            r = tokio::time::timeout(wait, builder.send()) => r,
+        };
+        let resp = match sent {
+            Err(_) => return Err(format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")),
+            Ok(Err(e)) if e.is_connect() => return Err(format!("{label} 서버에 연결할 수 없습니다.")),
+            Ok(Err(_)) => return Err(format!("{label} 서버와 통신하지 못했습니다.")),
+            Ok(Ok(r)) => r,
+        };
+        if resp.status().is_success() {
+            return Ok(Some(resp));
+        }
+        let status = resp.status().as_u16();
+        if let (Some(delay), Some(retry)) = (retry_delay(status, attempt), next) {
+            drop(resp);
+            attempt += 1;
+            let ev = json!({"type": "status", "message": retry_status(attempt)});
+            if tx.send(Ok(Event::default().data(ev.to_string()))).await.is_err() {
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = tx.closed() => return Ok(None),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            builder = retry;
+            continue;
+        }
+        let base = map_http_error(status);
+        let detail = read_error_detail(resp).await;
+        return Err(final_error_message(
+            status,
+            base,
+            detail.as_deref(),
+            &target.provider,
+            target.free,
+            target.web_search,
+        ));
     }
-    Ok(Some(resp))
 }
 
 /// Web-search facts gathered while streaming; turned into the footer at the end.
@@ -1431,7 +1516,7 @@ async fn run_provider_stream(
         }
     };
 
-    let Some(resp) = send_request(builder, wait, label, tx).await? else {
+    let Some(resp) = send_request(builder, wait, label, target, tx).await? else {
         return Ok(());
     };
     pump_stream(resp, idle, tx, parse, target.web_search).await
@@ -1542,6 +1627,55 @@ pub async fn followup_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_delay_rules() {
+        let s = Duration::from_secs;
+        assert_eq!(retry_delay(503, 0), Some(s(2)));
+        assert_eq!(retry_delay(503, 1), Some(s(4)));
+        assert_eq!(retry_delay(503, 2), None);
+        assert_eq!(retry_delay(502, 0), Some(s(2)));
+        assert_eq!(retry_delay(504, 0), Some(s(2)));
+        for st in [429, 500, 401, 403, 404] {
+            assert_eq!(retry_delay(st, 0), None, "{st}");
+        }
+    }
+
+    #[test]
+    fn search_error_hint_rules() {
+        assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(429, "Tool use quota", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(429, "quota exceeded", true), Some(SEARCH_OFF_HINT));
+        assert_eq!(search_error_hint(429, "quota exceeded", false), None);
+        assert_eq!(search_error_hint(500, "search", true), None);
+    }
+
+    #[test]
+    fn retry_status_text() {
+        assert_eq!(retry_status(1), "AI 서버가 붐벼 다시 시도하는 중… (1/2)");
+        assert_eq!(retry_status(2), "AI 서버가 붐벼 다시 시도하는 중… (2/2)");
+    }
+
+    #[test]
+    fn final_error_message_composition() {
+        let base = map_http_error(503);
+        assert_eq!(
+            final_error_message(503, base.clone(), None, "gemini", true, false),
+            format!("{base}\n{FREE_503_HINT}")
+        );
+        assert_eq!(final_error_message(503, base.clone(), None, "gemini", false, false), base);
+        assert_eq!(final_error_message(503, base.clone(), None, "openai", true, false), base);
+        let b429 = map_http_error(429);
+        assert_eq!(
+            final_error_message(429, b429.clone(), Some("quota exceeded"), "gemini", false, true),
+            format!("{b429}\n(AI 서버 메시지: quota exceeded){SEARCH_OFF_HINT}")
+        );
+        assert_eq!(
+            final_error_message(403, map_http_error(403), Some("Search grounding is not supported"), "gemini", false, true),
+            format!("{SEARCH_DENIED_MSG}\n(AI 서버 메시지: Search grounding is not supported)")
+        );
+        assert_eq!(final_error_message(429, b429.clone(), Some("x"), "gemini", false, false), format!("{b429}\n(AI 서버 메시지: x)"));
+    }
 
     #[test]
     fn line_buffer_keeps_utf8_split_across_chunks() {
