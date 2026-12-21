@@ -37,7 +37,7 @@ function lineIndexAt(index: LineIndex, pos: number): number {
   return lo;
 }
 
-export function detectEol(markdown: string): string {
+function detectEol(markdown: string): string {
   return markdown.includes('\r\n') ? '\r\n' : '\n';
 }
 
@@ -54,7 +54,7 @@ const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
  * is at least as long as the opening one, backtick fences can't have a
  * backtick in the info string, an unclosed fence runs to the end.
  */
-export function computeFenceIds(lines: string[]): number[] {
+function computeFenceIds(lines: string[]): number[] {
   const ids: number[] = new Array(lines.length).fill(-1);
   let blockId = -1;
   let open: { char: string; len: number } | null = null;
@@ -185,7 +185,7 @@ export function extractFootnotes(markdown: string): Record<string, string> {
 }
 
 /** Same normalisation remark-gfm uses for footnote identifiers. */
-export function normalizeFootnoteKey(key: string): string {
+function normalizeFootnoteKey(key: string): string {
   return key.replace(/[\t\n\r ]+/g, ' ').trim().toLowerCase();
 }
 
@@ -210,7 +210,7 @@ export function findFootnote(
   return null;
 }
 
-export function getNextFootnoteNumber(markdown: string): number {
+function getNextFootnoteNumber(markdown: string): number {
   const regex = /\[\^(\d+)\]/g;
   let maxNum = 0;
   let match: RegExpExecArray | null;
@@ -665,7 +665,7 @@ function adjustFootnoteInsertPos(markdown: string, pos: number): number {
   return p;
 }
 
-export interface ApplyFollowUpResult {
+interface ApplyFollowUpResult {
   updatedMarkdown: string;
   footnoteNumber?: number;
   /** false when the selected text couldn't be found (nothing changed unless appendIfNotFound). */

@@ -19,12 +19,11 @@ export interface AppSettings {
   model: string;
   api_keys_masked: Record<string, string>;
   has_api_keys: Record<string, boolean>;
-  api_base: string;
   notes_dir: string;
   system_prompt: string;
   presets: Record<string, string[]>;
-  /** Per-provider base URLs (newer servers). */
-  provider_bases?: Partial<Record<'ollama' | 'custom', string>>;
+  /** Per-provider base URLs. */
+  provider_bases: Partial<Record<'ollama' | 'custom', string>>;
   /** Absolute path of settings.json (newer servers). */
   settings_file?: string;
   /** Providers whose key is marked free (newer servers). */

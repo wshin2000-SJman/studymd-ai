@@ -6,13 +6,12 @@ import type {
   SearchMatch,
 } from '../types';
 
-const API_BASE_STORAGE_KEY = 'studymd_api_base_url';
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
 
 const RELAUNCH_MESSAGE = '연결이 끊겼습니다. 앱 아이콘으로 다시 열어 주세요.';
 
 /** Error from the local server, with the HTTP status (0 = no response). */
-export class ApiError extends Error {
+class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
     super(message);
@@ -28,22 +27,9 @@ export function getErrorStatus(err: unknown): number {
 let cachedSessionToken: string | null = null;
 let sessionTokenPromise: Promise<string> | null = null;
 
-// The old "remote backend address" option was removed: the app only talks to the
-// server that served it (the security policy allows nothing else). Clear any
-// value saved by an older version so it can't break requests.
-try {
-  localStorage.removeItem(API_BASE_STORAGE_KEY);
-} catch {
-  // storage unavailable
-}
-
-function apiUrl(path: string): string {
-  return path;
-}
-
 async function fetchFreshSessionToken(): Promise<string> {
   if (!sessionTokenPromise) {
-    sessionTokenPromise = fetch(apiUrl('/api/session'))
+    sessionTokenPromise = fetch('/api/session')
       .then((res) => (res.ok ? res.json() : { token: '' }))
       .then((data: { token?: string }) => {
         const token = data.token || '';
@@ -70,7 +56,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   if (token) {
     headers.set('X-StudyMD-Token', token);
   }
-  let res = await fetch(apiUrl(path), { ...init, headers });
+  let res = await fetch(path, { ...init, headers });
 
   // Auto-recover once on 401 (e.g., local backend restarted with a fresh session token)
   if (res.status === 401 && !init.signal?.aborted) {
@@ -79,7 +65,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
     if (freshToken) {
       const retryHeaders = new Headers(init.headers);
       retryHeaders.set('X-StudyMD-Token', freshToken);
-      res = await fetch(apiUrl(path), { ...init, headers: retryHeaders });
+      res = await fetch(path, { ...init, headers: retryHeaders });
     }
   }
   return res;
@@ -90,9 +76,7 @@ async function errorDetail(res: Response): Promise<string> {
   let detail = `HTTP ${res.status}`;
   try {
     const data = await res.json();
-    const raw = data.detail ?? data.message;
-    if (typeof raw === 'string' && raw) detail = raw;
-    else if (Array.isArray(raw) && raw[0]?.msg) detail = String(raw[0].msg);
+    if (typeof data.detail === 'string' && data.detail) detail = data.detail;
   } catch {
     // ignore json parse error
   }
@@ -106,22 +90,12 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-/**
- * Note list plus whether the server stopped early because there were too many
- * notes. Accepts both the plain array (older servers) and `{ notes, truncated }`.
- */
+/** Note list plus whether the server stopped early because there were too many notes. */
 export async function listNotesInfo(): Promise<{ notes: NoteSummary[]; truncated: boolean }> {
   const res = await apiFetch('/api/notes');
-  const headerFlag = /^(1|true)$/i.test(
-    res.headers.get('x-notes-truncated') || res.headers.get('x-truncated') || ''
-  );
-  const data = await handleJson<NoteSummary[] | { notes?: NoteSummary[]; truncated?: boolean }>(res);
-  if (Array.isArray(data)) return { notes: data, truncated: headerFlag };
-  return { notes: Array.isArray(data.notes) ? data.notes : [], truncated: Boolean(data.truncated) || headerFlag };
-}
-
-export async function listNotes(): Promise<NoteSummary[]> {
-  return (await listNotesInfo()).notes;
+  const truncated = /^(1|true)$/i.test(res.headers.get('x-notes-truncated') || '');
+  const notes = await handleJson<NoteSummary[]>(res);
+  return { notes, truncated };
 }
 
 export async function getLibraryStats(): Promise<LibraryStats> {
@@ -239,7 +213,6 @@ export async function updateSettings(payload: {
   provider?: string;
   model?: string;
   api_keys?: Record<string, string>;
-  api_base?: string;
   provider_bases?: Record<string, string>;
   notes_dir?: string;
   system_prompt?: string;

@@ -3,7 +3,6 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -83,7 +82,7 @@ pub struct FetchModelsRequest {
     pub api_base: Option<String>,
 }
 
-fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "detail": msg.into() }))).into_response()
 }
 
@@ -307,21 +306,18 @@ pub async fn update_settings(
         settings.model = m.trim().to_string();
     }
 
-    // (provider, raw value, came from legacy `api_base`)
-    let mut base_changes: Vec<(String, String, bool)> = Vec::new();
+    let mut base_changes: Vec<(String, String)> = Vec::new();
     if let Some(map) = req.provider_bases {
         for (k, v) in map {
-            base_changes.push((k.trim().to_lowercase(), v, false));
+            base_changes.push((k.trim().to_lowercase(), v));
         }
-    } else if let Some(b) = req.api_base {
-        base_changes.push((settings.provider.clone(), b, true));
     }
 
     let mut custom_base_changed = false;
-    for (prov, raw, legacy) in base_changes {
+    for (prov, raw) in base_changes {
         let trimmed = raw.trim().trim_end_matches('/').to_string();
         if !BASE_URL_PROVIDERS.contains(&prov.as_str()) {
-            if trimmed.is_empty() || legacy {
+            if trimmed.is_empty() {
                 continue;
             }
             return err_resp(
@@ -729,12 +725,10 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 /// Explicit prefixes that select a provider. Bare names never re-route.
 const ROUTING_PREFIXES: &[(&str, &str)] = &[
     ("gemini/", "gemini"),
-    ("vertex_ai/", "gemini"),
     ("openai/", "openai"),
     ("anthropic/", "anthropic"),
     ("openrouter/", "openrouter"),
     ("ollama/", "ollama"),
-    ("ollama_chat/", "ollama"),
 ];
 
 /// Returns (provider, model id sent to the provider).
@@ -1351,14 +1345,13 @@ async fn emit_events(
 }
 
 async fn pump_stream(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     idle: Duration,
     tx: &SseSender,
     parse: fn(&str, &mut Vec<StreamEvent>),
     web_search: bool,
 ) -> Result<(), String> {
     let mut search = SearchState::default();
-    let mut stream = resp.bytes_stream();
     let mut lines = LineBuffer::default();
     let mut events = Vec::new();
     let mut got_answer = false;
@@ -1366,15 +1359,15 @@ async fn pump_stream(
     loop {
         let next = tokio::select! {
             _ = tx.closed() => return Ok(()),
-            r = tokio::time::timeout(idle, stream.next()) => r,
+            r = tokio::time::timeout(idle, resp.chunk()) => r,
         };
         let chunk = match next {
             Err(_) => {
                 return Err("AI 서버의 응답이 너무 오래 멈춰 있어 연결을 끊었습니다. 잠시 후 다시 시도해 주세요.".into())
             }
-            Ok(None) => break,
-            Ok(Some(Err(_))) => return Err("스트림 수신 중 연결이 끊겼습니다.".into()),
-            Ok(Some(Ok(b))) => b,
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => return Err("스트림 수신 중 연결이 끊겼습니다.".into()),
+            Ok(Ok(Some(b))) => b,
         };
         for line in lines.push(&chunk)? {
             parse(&line, &mut events);

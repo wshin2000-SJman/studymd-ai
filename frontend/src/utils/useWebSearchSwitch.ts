@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { FREE_BLOCK_MSG, webSearchAutoOff, webSearchBlockReason } from './aiAccess';
 import type { AppSettings } from '../types';
 
-export const WEB_SEARCH_KEY = 'studymd_web_search';
-export const WEB_SEARCH_EVENT = 'studymd-web-search';
+const WEB_SEARCH_KEY = 'studymd_web_search';
+const WEB_SEARCH_EVENT = 'studymd-web-search';
 
 function loadWebSearch(): boolean {
   try {

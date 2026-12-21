@@ -1,18 +1,11 @@
 # Secrets & local user settings (NEVER commit API keys)
-backend/data/
-data/
+/data/
 MyTinyLibrary.exe
 *.env
 .env
 .env.*
 *.bak
 *.tmp
-
-# Python
-backend/.venv/
-**/__pycache__/
-*.py[cod]
-.pytest_cache/
 
 # Node / Frontend
 frontend/node_modules/
@@ -30,7 +23,12 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Personal notes: only the starter note is part of the repo
+# Personal notes: the notes/ folder is not tracked
 notes/*
-!notes/시작하기.md
-!notes/.gitkeep
+
+# Local tooling & release output
+.superpowers/
+dist-macos/
+release-assets/
+*.dmg
+*.log

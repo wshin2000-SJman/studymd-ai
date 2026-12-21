@@ -14,11 +14,9 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use flate2::read::GzDecoder;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -176,13 +174,18 @@ pub(crate) fn is_allowed_host(host: &str) -> bool {
     matches!(parse_host_header(host), Some((h, _)) if is_loopback_name(&h))
 }
 
-/// Origin must be this app (loopback host and, unless `port` is None, the same port).
+/// Origin must be this app (loopback host and the same port). With `port` None (dev mode) only the
+/// Vite dev server origins `http://localhost:5173` / `http://127.0.0.1:5173` are allowed.
 pub(crate) fn is_allowed_origin(origin: &str, port: Option<u16>) -> bool {
     let Ok(u) = url::Url::parse(origin) else {
         return false;
     };
     if u.scheme() != "http" {
         return false;
+    }
+    if port.is_none() {
+        // Dev mode (Vite dev server): only its own origin, not any localhost port.
+        return matches!(origin, "http://localhost:5173" | "http://127.0.0.1:5173");
     }
     let host_ok = match u.host() {
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
@@ -354,14 +357,33 @@ async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Respon
         .into_response()
 }
 
-fn decompress_if_needed(asset: &EmbeddedAsset) -> Vec<u8> {
-    if !asset.gzipped {
-        return asset.bytes.to_vec();
+/// Content-Type for the embedded frontend files (the set of extensions Vite emits).
+fn content_type_for(path: &str) -> &'static str {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "html" => "text/html; charset=utf-8",
+        "json" => "application/json",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "ttf" => "font/ttf",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
     }
-    let mut dec = GzDecoder::new(asset.bytes);
-    let mut out = Vec::new();
-    let _ = dec.read_to_end(&mut out);
-    out
+}
+
+fn gzip_required() -> Response {
+    (
+        StatusCode::NOT_ACCEPTABLE,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::VARY, "Accept-Encoding"),
+        ],
+        "This app needs a browser that accepts gzip.",
+    )
+        .into_response()
 }
 
 fn relaunch_page() -> Response {
@@ -400,22 +422,22 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
             return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
         }
         if let Some(asset) = get_asset(raw_path) {
-            let mime = mime_guess::from_path(raw_path)
-                .first_or_octet_stream()
-                .as_ref()
-                .to_string();
-            if asset.gzipped && accepts_gzip {
+            let mime = content_type_for(raw_path);
+            if asset.gzipped {
+                if !accepts_gzip {
+                    return gzip_required();
+                }
                 return (
                     [
                         (header::CONTENT_TYPE, mime),
-                        (header::CONTENT_ENCODING, "gzip".into()),
+                        (header::CONTENT_ENCODING, "gzip"),
+                        (header::VARY, "Accept-Encoding"),
                     ],
                     asset.bytes,
                 )
                     .into_response();
             }
-            let raw = decompress_if_needed(&asset);
-            return ([(header::CONTENT_TYPE, mime)], raw).into_response();
+            return ([(header::CONTENT_TYPE, mime)], asset.bytes).into_response();
         }
     }
 
@@ -446,9 +468,27 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
     let Some(index_asset) = get_asset("index.html") else {
         return (StatusCode::NOT_FOUND, "Frontend bundle not found").into_response();
     };
-    let html_bytes = decompress_if_needed(&index_asset);
-    let html = String::from_utf8_lossy(&html_bytes).to_string();
-    ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
+    let mime = content_type_for("index.html");
+    if index_asset.gzipped {
+        if !accepts_gzip {
+            return gzip_required();
+        }
+        return (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            index_asset.bytes,
+        )
+            .into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-store")],
+        index_asset.bytes,
+    )
+        .into_response()
 }
 
 fn read_instance(path: &Path) -> Option<InstanceInfo> {
@@ -713,8 +753,29 @@ mod tests {
         assert!(is_allowed_origin("http://[::1]:8000", Some(8000)));
         assert!(!is_allowed_origin("http://127.0.0.1:3000", Some(8000)));
         assert!(is_allowed_origin("http://localhost:5173", None));
+        assert!(is_allowed_origin("http://127.0.0.1:5173", None));
+        assert!(!is_allowed_origin("http://localhost:3000", None));
+        assert!(!is_allowed_origin("http://127.0.0.1:8000", None));
+        assert!(!is_allowed_origin("http://[::1]:5173", None));
+        assert!(!is_allowed_origin("http://localhost.evil.com:5173", None));
+        assert!(!is_allowed_origin("https://localhost:5173", None));
         assert!(!is_allowed_origin("https://evil.com", None));
         assert!(!is_allowed_origin("null", None));
+    }
+
+    #[test]
+    fn content_types() {
+        assert_eq!(content_type_for("assets/index-abc.js"), "text/javascript");
+        assert_eq!(content_type_for("assets/index-abc.css"), "text/css");
+        assert_eq!(content_type_for("index.html"), "text/html; charset=utf-8");
+        assert_eq!(content_type_for("manifest.json"), "application/json");
+        assert_eq!(content_type_for("icon-192.png"), "image/png");
+        assert_eq!(content_type_for("favicon.ico"), "image/x-icon");
+        assert_eq!(content_type_for("logo.svg"), "image/svg+xml");
+        assert_eq!(content_type_for("assets/D2Coding.ttf"), "font/ttf");
+        assert_eq!(content_type_for("assets/KaTeX_Main.woff2"), "font/woff2");
+        assert_eq!(content_type_for("data.bin"), "application/octet-stream");
+        assert_eq!(content_type_for("noext"), "application/octet-stream");
     }
 
     #[test]

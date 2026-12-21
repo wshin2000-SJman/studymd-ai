@@ -8,7 +8,7 @@ interface LibraryTier {
   minScore: number;
 }
 
-export const LIBRARY_TIERS: LibraryTier[] = [
+const LIBRARY_TIERS: LibraryTier[] = [
   { level: 1, name: '소박한 책꽂이', minScore: 0 },
   { level: 2, name: '근사한 책꽂이', minScore: 3000 },
   { level: 3, name: '작은 책장', minScore: 10000 },
@@ -24,7 +24,7 @@ export const LIBRARY_TIERS: LibraryTier[] = [
   { level: 13, name: '아카식레코드', minScore: 5000000 },
 ];
 
-export function computeLibraryScore(stats: LibraryStats): number {
+function computeLibraryScore(stats: LibraryStats): number {
   return stats.total_chars + stats.total_notes * 300 + stats.total_footnotes * 150;
 }
 

@@ -1,6 +1,6 @@
 export type ThemeId = 'default-dark' | 'warm-dark' | 'everforest' | 'warm-paper';
 
-export interface ThemeOption {
+interface ThemeOption {
   id: ThemeId;
   label: string;
   description: string;

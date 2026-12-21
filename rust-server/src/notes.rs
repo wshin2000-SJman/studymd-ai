@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 use crate::config::{atomic_write_bytes, retry_win_io};
+use crate::llm::err_resp;
 use crate::AppState;
 
 const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
@@ -20,12 +21,8 @@ const MAX_SCAN_DEPTH: usize = 20;
 const MAX_NOTES_COUNT: usize = 20_000;
 const TRASH_DIR: &str = ".trash";
 const RESERVED_TOP: &[&str] = &[
-    ".git",
     "node_modules",
-    ".venv",
     "__pycache__",
-    ".obsidian",
-    ".trash",
     "assets",
     "folders",
     "stats",
@@ -121,10 +118,6 @@ pub struct CachedFileStat {
 }
 
 pub type StatsCache = RwLock<HashMap<String, CachedFileStat>>;
-
-fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(serde_json::json!({ "detail": msg.into() }))).into_response()
-}
 
 fn format_mtime(meta: &fs::Metadata) -> String {
     let dt: DateTime<Local> = meta
