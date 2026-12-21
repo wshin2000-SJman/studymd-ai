@@ -36,6 +36,7 @@ pub(crate) const NO_SEARCH_LINE: &str = "(이번 답은 웹 검색 없이 작성
 pub(crate) const SEARCH_DENIED_MSG: &str =
     "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.";
 const MAX_SOURCES: usize = 5;
+const MAX_TITLE_CHARS: usize = 80;
 const CUSTOM_BASE_REQUIRED: &str = "Custom 주소(Base URL)를 먼저 입력해 주세요.";
 
 #[derive(Debug, Deserialize)]
@@ -891,6 +892,16 @@ pub(crate) enum StreamEvent {
     SearchError,
 }
 
+/// Single-line text safe inside markdown link text: no brackets/backslash/angle brackets, newlines become spaces.
+fn clean_text(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '\\' | '<' | '>'))
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    cleaned.trim().to_string()
+}
+
 /// Cleans one source for a markdown link. Returns None unless the URL is http(s).
 fn clean_source(title: &str, url: &str) -> Option<(String, String)> {
     let url = url.trim();
@@ -899,12 +910,10 @@ fn clean_source(title: &str, url: &str) -> Option<(String, String)> {
         return None;
     }
     let safe_url = url.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
-    let cleaned: String = title
-        .chars()
-        .filter(|c| *c != '[' && *c != ']')
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    let mut cleaned = cleaned.trim().to_string();
+    let mut cleaned = clean_text(title);
+    if cleaned.chars().count() > MAX_TITLE_CHARS {
+        cleaned = cleaned.chars().take(MAX_TITLE_CHARS).collect::<String>().trim_end().to_string() + "…";
+    }
     if cleaned.is_empty() {
         cleaned = Url::parse(url)
             .ok()
@@ -948,7 +957,7 @@ pub(crate) fn search_footer(
         return None;
     }
     let mut out = format!("\n\n출처: {}", links.join(", "));
-    let qs: Vec<&str> = queries.iter().map(|q| q.trim()).filter(|q| !q.is_empty()).collect();
+    let qs: Vec<String> = queries.iter().map(|q| clean_text(q)).filter(|q| !q.is_empty()).collect();
     if !qs.is_empty() {
         out.push_str(&format!("\n검색어: {}", qs.join(", ")));
     }
@@ -1179,6 +1188,22 @@ struct SearchState {
     error: bool,
 }
 
+/// Decides what a normally ended stream yields: an error for an empty answer, else the optional footer.
+fn end_of_stream(
+    got_answer: bool,
+    sent_notice: bool,
+    web_search: bool,
+    search: &SearchState,
+) -> Result<Option<String>, String> {
+    if !got_answer && !sent_notice {
+        if web_search && search.error {
+            return Err(SEARCH_DENIED_MSG.into());
+        }
+        return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
+    }
+    Ok(search_footer(web_search, search.used, search.error, &search.sources, &search.queries))
+}
+
 /// Emits parsed events. Returns `Ok(false)` when the client went away.
 async fn emit_events(
     events: &mut Vec<StreamEvent>,
@@ -1265,10 +1290,7 @@ async fn pump_stream(
             return Ok(());
         }
     }
-    if !got_answer && !sent_notice {
-        return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
-    }
-    if let Some(footer) = search_footer(web_search, search.used, search.error, &search.sources, &search.queries) {
+    if let Some(footer) = end_of_stream(got_answer, sent_notice, web_search, &search)? {
         let payload = json!({ "type": "delta", "content": footer }).to_string();
         let _ = tx.send(Ok(Event::default().data(payload))).await;
     }
@@ -1870,6 +1892,57 @@ mod tests {
             search_footer(true, true, false, &[src("A", "https://a.com")], &["a".to_string(), "b".to_string()]),
             Some("\n\n출처: [A](https://a.com)\n검색어: a, b".to_string())
         );
+    }
+
+    #[test]
+    fn footer_sanitizes_queries_and_long_titles() {
+        let f = search_footer(
+            true,
+            true,
+            false,
+            &[src("a\\b <b>x</b>", "https://a.com")],
+            &["x]\n[y".to_string(), "  ".to_string(), "ok".to_string()],
+        )
+        .unwrap();
+        assert_eq!(f, "\n\n출처: [ab bx/b](https://a.com)\n검색어: x y, ok");
+        let long = "가".repeat(100);
+        let f = search_footer(true, true, false, &[src(&long, "https://a.com")], &[]).unwrap();
+        let expect = format!("\n\n출처: [{}…](https://a.com)", "가".repeat(80));
+        assert_eq!(f, expect);
+    }
+
+    #[test]
+    fn end_of_stream_decisions() {
+        let mut st = SearchState::default();
+        st.error = true;
+        assert_eq!(end_of_stream(false, false, true, &st), Err(SEARCH_DENIED_MSG.to_string()));
+        let empty = SearchState::default();
+        assert!(end_of_stream(false, false, true, &empty).unwrap_err().contains("빈 답변"));
+        assert!(end_of_stream(false, false, false, &st).unwrap_err().contains("빈 답변"));
+        assert_eq!(
+            end_of_stream(true, false, true, &empty).unwrap(),
+            Some(format!("\n\n{NO_SEARCH_LINE}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn error_event_yields_no_footer() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut events = vec![
+            StreamEvent::Delta("hi".into()),
+            StreamEvent::SearchUsed,
+            StreamEvent::Source { title: "A".into(), url: "https://a.com".into() },
+            StreamEvent::Error("boom".into()),
+        ];
+        let (mut got, mut notice, mut st) = (false, false, SearchState::default());
+        let r = emit_events(&mut events, &tx, &mut got, &mut notice, &mut st).await;
+        assert_eq!(r, Err("boom".to_string()));
+        drop(tx);
+        let mut n = 0;
+        while rx.recv().await.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 1, "only the answer delta is sent; the footer is built only on a normal end");
     }
 
     #[test]
