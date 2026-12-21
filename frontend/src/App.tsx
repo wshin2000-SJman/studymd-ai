@@ -31,12 +31,12 @@ import {
 } from './api/client';
 import { Sidebar } from './components/Sidebar';
 import { NoteWorkspace } from './components/NoteWorkspace';
+import { ChatPanel } from './components/ChatPanel';
 import {
-  ChatPanel,
   migrateChatHistory,
   removeChatHistory,
   removeFolderChatHistory,
-} from './components/ChatPanel';
+} from './utils/chatStore';
 import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { AboutModal } from './components/AboutModal';
 import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
@@ -174,6 +174,19 @@ export default function App() {
     }, message.length > 40 ? 4500 : 2400);
   }, []);
 
+  /** Stores settings fetched from the server; tells the user once if the server had to reset a corrupt file. */
+  const applyLoadedSettings = useCallback(
+    (loaded: AppSettings) => {
+      setSettings(loaded);
+      if (loaded.settings_reset_backup) {
+        showToast(
+          `설정 파일이 손상되어 초기화했습니다. 예전 설정은 ${loaded.settings_reset_backup} 에 백업해 두었습니다.`
+        );
+      }
+    },
+    [showToast]
+  );
+
   const setBlocked = useCallback((path: string | null) => {
     autosaveBlockedRef.current = path;
     setSaveBlocked(path !== null);
@@ -291,7 +304,7 @@ export default function App() {
   // Initial load: settings and notes load separately, so one failing doesn't block the other
   useEffect(() => {
     getSettings()
-      .then(setSettings)
+      .then(applyLoadedSettings)
       .catch((err) => showToast(`설정 불러오기 실패: ${(err as Error).message}`));
 
     (async () => {
@@ -861,13 +874,13 @@ export default function App() {
   const handleOpenSettings = useCallback(async () => {
     if (!settings) {
       try {
-        setSettings(await getSettings());
+        applyLoadedSettings(await getSettings());
       } catch (err) {
         showToast(`설정을 불러오지 못해 기본값으로 엽니다: ${(err as Error).message}`);
       }
     }
     setShowSettings(true);
-  }, [settings, showToast]);
+  }, [applyLoadedSettings, settings, showToast]);
 
   const handleChangeContent = useCallback((next: string) => {
     setLastNote(activeNotePathRef.current, next);

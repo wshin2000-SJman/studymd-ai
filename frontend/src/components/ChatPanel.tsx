@@ -14,6 +14,7 @@ import { streamChat } from '../api/client';
 import { selectionToMarkdown } from '../utils/selectionSource';
 import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
 import type { AppSettings, ChatMessage } from '../types';
+import { loadChatHistory, reportChatSave, saveChatHistory } from '../utils/chatStore';
 
 interface ChatPanelProps {
   activeModel: string;
@@ -29,8 +30,6 @@ interface ChatPanelProps {
   onOpenSettings: () => void;
 }
 
-const MAX_STORED_MESSAGES = 50;
-const CHAT_STORAGE_PREFIX = 'studymd_chat_history:';
 const INCLUDE_NOTE_KEY = 'studymd_chat_include_note';
 
 function loadIncludeNote(): boolean {
@@ -46,86 +45,6 @@ function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant
   return messages
     .filter((m) => !m.isError && (m.role === 'user' || m.content.trim() !== ''))
     .map((m) => ({ role: m.role, content: m.content }));
-}
-
-export function migrateChatHistory(oldNotePath: string, newNotePath: string): void {
-  if (!oldNotePath || !newNotePath || oldNotePath === newNotePath) return;
-  try {
-    const oldKey = `${CHAT_STORAGE_PREFIX}${oldNotePath}`;
-    const newKey = `${CHAT_STORAGE_PREFIX}${newNotePath}`;
-    const existing = localStorage.getItem(oldKey);
-    if (existing !== null) {
-      localStorage.setItem(newKey, existing);
-      localStorage.removeItem(oldKey);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function removeChatHistory(notePath: string): void {
-  if (!notePath) return;
-  try {
-    localStorage.removeItem(`${CHAT_STORAGE_PREFIX}${notePath}`);
-  } catch {
-    // ignore
-  }
-}
-
-export function removeFolderChatHistory(folderPath: string): void {
-  if (!folderPath) return;
-  try {
-    const prefix = `${CHAT_STORAGE_PREFIX}${folderPath}/`;
-    const toRemove: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && (k === `${CHAT_STORAGE_PREFIX}${folderPath}` || k.startsWith(prefix))) {
-        toRemove.push(k);
-      }
-    }
-    toRemove.forEach((k) => localStorage.removeItem(k));
-  } catch {
-    // ignore
-  }
-}
-
-function getStorageKey(notePath: string | null): string {
-  return `${CHAT_STORAGE_PREFIX}${notePath || '__default__'}`;
-}
-
-function loadStoredMessages(notePath: string | null): ChatMessage[] {
-  try {
-    const raw = localStorage.getItem(getStorageKey(notePath));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is ChatMessage =>
-          item &&
-          typeof item.id === 'string' &&
-          (item.role === 'user' || item.role === 'assistant') &&
-          typeof item.content === 'string' &&
-          (item.role === 'user' || item.content.trim() !== '')
-      )
-      .slice(-MAX_STORED_MESSAGES);
-  } catch {
-    return [];
-  }
-}
-
-function saveStoredMessages(notePath: string | null, messages: ChatMessage[]): void {
-  try {
-    const key = getStorageKey(notePath);
-    if (messages.length === 0) {
-      localStorage.removeItem(key);
-    } else {
-      const keep = messages.filter((m) => m.role === 'user' || m.content.trim() !== '');
-      localStorage.setItem(key, JSON.stringify(keep.slice(-MAX_STORED_MESSAGES)));
-    }
-  } catch {
-    // Ignore storage quota / private mode errors
-  }
 }
 
 interface ChatMessageItemProps {
@@ -224,7 +143,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     onOpenSettings,
   }) => {
     const [messages, setMessages] = useState<ChatMessage[]>(() =>
-      loadStoredMessages(notePath)
+      loadChatHistory(notePath)
     );
     const [input, setInput] = useState('');
     const [includeNoteContext, setIncludeNoteContext] = useState(loadIncludeNote);
@@ -248,6 +167,22 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     const loadedSessionRef = useRef<number>(noteSessionKey);
     const messagesRef = useRef<ChatMessage[]>(messages);
     messagesRef.current = messages;
+    const onToastRef = useRef(onToast);
+    onToastRef.current = onToast;
+
+    const persist = useCallback((path: string | null, list: ChatMessage[]) => {
+      reportChatSave(saveChatHistory(path, list), (msg) => onToastRef.current(msg));
+    }, []);
+
+    /** Current messages plus any streamed text not yet rendered. */
+    const messagesWithPending = useCallback((): ChatMessage[] => {
+      const streamingId = streamingMsgIdRef.current;
+      const pending = pendingDeltaRef.current;
+      if (!streamingId || !pending) return messagesRef.current;
+      return messagesRef.current.map((m) =>
+        m.id === streamingId ? { ...m, content: m.content + pending } : m
+      );
+    }, []);
 
     const cancelRaf = useCallback(() => {
       if (rafIdRef.current !== null) {
@@ -282,14 +217,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
 
       // Mid-answer: keep the previous note's exchange, including the partial answer.
       // (When idle, history is already saved by the effect below.)
-      const streamingId = streamingMsgIdRef.current;
-      if (streamingId) {
-        const pending = pendingDeltaRef.current;
-        const previous = messagesRef.current.map((m) =>
-          m.id === streamingId && pending ? { ...m, content: m.content + pending } : m
-        );
-        saveStoredMessages(loadedNotePathRef.current, previous);
+      if (streamingMsgIdRef.current) {
+        persist(loadedNotePathRef.current, messagesWithPending());
       }
+      // The floating "add selection" button belongs to the previous note's chat.
+      setSelectionBtn(null);
 
       abortRef.current?.abort();
       abortRef.current = null;
@@ -300,15 +232,41 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
 
       loadedNotePathRef.current = notePath;
       loadedSessionRef.current = noteSessionKey;
-      setMessages(loadStoredMessages(notePath));
-    }, [notePath, noteSessionKey, cancelRaf]);
+      setMessages(loadChatHistory(notePath));
+    }, [notePath, noteSessionKey, cancelRaf, persist, messagesWithPending]);
 
-    // Persist chat history per note (only when not actively streaming to avoid 60fps localStorage writes)
+    // Persist chat history per note when idle. While an answer streams, the question
+    // is saved at send time and the partial answer is flushed on pagehide/note switch,
+    // so we never write to localStorage on every token.
     useEffect(() => {
       if (isStreaming) return;
       if (loadedNotePathRef.current !== notePath) return;
-      saveStoredMessages(notePath, messages);
-    }, [messages, isStreaming, notePath]);
+      persist(notePath, messages);
+    }, [messages, isStreaming, notePath, persist]);
+
+    // Closing or reloading the window mid-answer keeps the question and the partial answer.
+    useEffect(() => {
+      const onPageHide = () => {
+        if (!streamingMsgIdRef.current) return; // idle history is already saved
+        persist(loadedNotePathRef.current, messagesWithPending());
+      };
+      window.addEventListener('pagehide', onPageHide);
+      return () => window.removeEventListener('pagehide', onPageHide);
+    }, [persist, messagesWithPending]);
+
+    // The "add selection" button disappears once its selection is gone.
+    useEffect(() => {
+      if (!selectionBtn) return;
+      const onSelectionChange = () => {
+        const sel = window.getSelection();
+        const list = listRef.current;
+        if (!sel || sel.isCollapsed || !list || !sel.anchorNode || !list.contains(sel.anchorNode)) {
+          setSelectionBtn(null);
+        }
+      };
+      document.addEventListener('selectionchange', onSelectionChange);
+      return () => document.removeEventListener('selectionchange', onSelectionChange);
+    }, [selectionBtn]);
 
     // Cleanup on unmount
     useEffect(() => {
@@ -350,6 +308,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
 
       const nextHistory = [...messages, userMsg];
       setMessages([...nextHistory, assistantMsg]);
+      // Save the question now: the answer may never finish (window closed, app restarted).
+      persist(loadedNotePathRef.current, nextHistory);
       setInput('');
       setIsStreaming(true);
 
@@ -583,6 +543,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         <div
           ref={listRef}
           onMouseUp={handleChatMouseUp}
+          onScroll={() => {
+            if (selectionBtn) setSelectionBtn(null);
+          }}
           className="flex-1 space-y-4 overflow-y-auto p-3.5"
         >
           {messages.length === 0 ? (
