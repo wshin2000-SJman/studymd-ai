@@ -233,8 +233,13 @@ export default function App() {
    */
   const updateContent = useCallback(
     (next: string) => {
+      // The editor echoes text set from outside (after a load, a chat append or a
+      // follow-up insert): nothing changed, so keep the dirty state and autosave as they are.
+      const current = contentRef.current;
+      if (next.length === current.length && next === current) return;
       clearDirtyCheck();
       contentRef.current = next;
+      // Also at render; this one keeps the crash screen's copy current if that render throws.
       setLastNote(activeNotePathRef.current, next);
       setContent(next);
       setIsDirty(true);
