@@ -28,6 +28,7 @@ fn should_gzip(rel: &str) -> bool {
         || rel.ends_with(".html")
         || rel.ends_with(".json")
         || rel.ends_with(".svg")
+        || rel.ends_with(".ttf")
 }
 
 fn main() {

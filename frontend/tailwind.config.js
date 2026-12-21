@@ -26,9 +26,9 @@ export default {
         },
       },
       fontFamily: {
-        // System fonts only (no download from the internet)
-        sans: ['"Pretendard"', '"Apple SD Gothic Neo"', '"Malgun Gothic"', 'system-ui', 'sans-serif'],
-        mono: ['"JetBrains Mono"', '"Fira Code"', 'Consolas', 'monospace'],
+        // One bundled font (D2Coding, src/index.css) for every OS; nothing downloaded from the internet
+        sans: ['"D2Coding"', 'monospace'],
+        mono: ['"D2Coding"', 'monospace'],
       },
     },
   },
