@@ -308,6 +308,24 @@ pub fn looks_masked(submitted: &str, saved: &str) -> bool {
     s.contains('•') || s.contains("**") || (!saved.trim().is_empty() && s == mask_key(saved))
 }
 
+/// A file error that usually goes away on its own: another program (antivirus, backup,
+/// cloud sync) has the file open. On Windows that is ERROR_SHARING_VIOLATION (32) or
+/// ERROR_LOCK_VIOLATION (33), which Rust does not map to `PermissionDenied`.
+pub(crate) fn is_transient_lock(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs `f` up to 5 times while it fails with a transient lock error
+/// (waits 100, 200, 300, 400 ms in between: about 1 s in total).
 pub fn retry_win_io<T, F>(mut f: F) -> std::io::Result<T>
 where
     F: FnMut() -> std::io::Result<T>,
@@ -316,9 +334,9 @@ where
     loop {
         match f() {
             Ok(v) => return Ok(v),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
+            Err(e) if is_transient_lock(&e) && attempt < 4 => {
                 attempt += 1;
-                thread::sleep(Duration::from_millis(60 * attempt));
+                thread::sleep(Duration::from_millis(100 * attempt));
             }
             Err(e) => return Err(e),
         }
@@ -799,21 +817,47 @@ impl ConfigManager {
         Ok(expanded)
     }
 
+    /// Settings for reading. While the file cannot be read, the last settings that were read
+    /// successfully are used (so notes stay in the user's folder); defaults only if there are none.
     pub fn load(&self) -> AppSettings {
-        self.try_load()
-            .unwrap_or_else(|_| AppSettings::default_with_notes_dir(&self.default_notes_dir))
+        self.try_load().unwrap_or_else(|_| {
+            self.cached()
+                .unwrap_or_else(|| AppSettings::default_with_notes_dir(&self.default_notes_dir))
+        })
     }
 
     /// Like `load`, but reports a settings file that exists and could not be read (Err),
-    /// so callers that would save can refuse instead of writing defaults over it.
+    /// so callers that would save or create files can refuse instead of using stale or
+    /// default settings.
     pub fn try_load(&self) -> Result<AppSettings, std::io::Error> {
         self.load_with(&backup_settings_file)
+    }
+
+    fn cached(&self) -> Option<AppSettings> {
+        self.cache
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
     }
 
     fn load_with(
         &self,
         backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<AppSettings, std::io::Error> {
+        // `None` = the file changed while defaults were about to be written: read it again.
+        for _ in 0..3 {
+            if let Some(s) = self.load_once(backup)? {
+                return Ok(s);
+            }
+        }
+        // Still changing under us: defaults for this call only, nothing written.
+        Ok(AppSettings::default_with_notes_dir(&self.default_notes_dir))
+    }
+
+    fn load_once(
+        &self,
+        backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+    ) -> Result<Option<AppSettings>, std::io::Error> {
         let mtime = fs::metadata(&self.settings_file)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -821,42 +865,51 @@ impl ConfigManager {
         if let Ok(guard) = self.cache.read() {
             if let Some((cached_mtime, cached)) = guard.as_ref() {
                 if *cached_mtime == mtime && mtime.is_some() {
-                    return Ok(cached.clone());
+                    return Ok(Some(cached.clone()));
                 }
             }
         }
 
         let defaults = || AppSettings::default_with_notes_dir(&self.default_notes_dir);
-        let content = match fs::read_to_string(&self.settings_file) {
+        let bytes = match fs::read(&self.settings_file) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // First run: create the defaults file.
+                // First run: create the defaults file, unless a save created it meanwhile
+                // (this runs outside `settings_lock`, so never overwrite a just-saved file).
+                if fs::symlink_metadata(&self.settings_file).is_ok() {
+                    return Ok(None);
+                }
                 let d = defaults();
                 let _ = self.save_defaults(&d);
-                return Ok(d);
+                return Ok(Some(d));
             }
-            Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
+            Err(e) => {
                 // Could not read it (sharing violation, I/O error, ...): never write over it,
-                // never cache; run on defaults for this call only.
+                // never cache. `load` falls back to the last good settings.
                 if !UNREADABLE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("{SETTINGS_UNREADABLE_LOG}");
                 }
                 return Err(e);
             }
-            // Invalid UTF-8 is unusable content like a parse error: back up, then reset.
-            Err(_) => String::new(),
         };
-        let trimmed = content.trim_start_matches('\u{feff}');
-        let mut settings: AppSettings = match serde_json::from_str(trimmed) {
-            Ok(s) => s,
-            Err(_) => {
+        // Invalid UTF-8 is unusable content like a parse error: back up, then reset.
+        let parsed = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| serde_json::from_str::<AppSettings>(s.trim_start_matches('\u{feff}')).ok());
+        let mut settings = match parsed {
+            Some(s) => s,
+            None => {
                 let d = defaults();
                 // Only replace the file when the unparsable original is safely backed up.
                 if backup(&self.settings_file).is_ok() {
-                    let _ = self.save_defaults(&d);
                     prune_settings_backups(&self.settings_file, 3);
+                    // Still the same broken bytes? A save may have replaced them meanwhile.
+                    if fs::read(&self.settings_file).ok().as_deref() != Some(&bytes[..]) {
+                        return Ok(None);
+                    }
+                    let _ = self.save_defaults(&d);
                 }
-                return Ok(d);
+                return Ok(Some(d));
             }
         };
         settings.migrate_legacy_base();
@@ -871,7 +924,7 @@ impl ConfigManager {
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, settings.clone()));
         }
-        Ok(settings)
+        Ok(Some(settings))
     }
 
     /// Explicit save (update_settings, run in `spawn_blocking`): owner-only file on every platform.
@@ -934,6 +987,10 @@ static UNREADABLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 const SETTINGS_UNREADABLE_LOG: &str =
     "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다)";
+
+/// 503 text when a save or a new file is refused because settings.json cannot be read right now.
+pub const SETTINGS_BUSY_MSG: &str =
+    "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.";
 
 /// Copy the settings file to `settings.json.bak-YYYYMMDD-HHMMSS` (`-1`, `-2`, ... if that
 /// name exists). Returns the backup path; never overwrites an existing backup.
@@ -1107,6 +1164,79 @@ mod tests {
         fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
         assert!(backups(&cm).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_keep_last_good_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let my_notes = t.0.join("my-notes");
+        let good = format!(r#"{{"provider":"gemini","notes_dir":{}}}"#, serde_json::json!(my_notes.to_string_lossy()));
+        fs::write(&cm.settings_file, &good).unwrap();
+        assert_eq!(cm.load().notes_dir, my_notes.to_string_lossy());
+
+        // Changed on disk (new mtime, so the cache is not used), then unreadable.
+        let changed = good.replace("gemini", "openai");
+        fs::write(&cm.settings_file, &changed).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&cm.settings_file).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        drop(f);
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&cm.settings_file).is_ok() {
+            // running as root: permissions do not apply
+            return;
+        }
+        let s = cm.load();
+        assert_eq!(s.notes_dir, my_notes.to_string_lossy(), "last good notes folder is kept");
+        assert_eq!(s.provider, "gemini");
+        assert!(cm.try_load().is_err(), "writers still see the error");
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), changed);
+        assert!(backups(&cm).is_empty());
+    }
+
+    #[test]
+    fn defaults_never_overwrite_a_file_saved_meanwhile() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        let saved = r#"{"provider":"openai"}"#;
+        // A PUT lands between reading the broken file and writing the defaults.
+        let backup_then_save = |p: &Path| -> std::io::Result<PathBuf> {
+            let b = backup_settings_file(p)?;
+            fs::write(p, saved)?;
+            Ok(b)
+        };
+        let s = cm.load_with(&backup_then_save).unwrap();
+        assert_eq!(s.provider, "openai");
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), saved);
+    }
+
+    #[test]
+    fn transient_lock_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_transient_lock(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(!is_transient_lock(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_transient_lock(&Error::new(ErrorKind::Other, "boom")));
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION on Windows (other codes elsewhere).
+        assert_eq!(is_transient_lock(&Error::from_raw_os_error(32)), cfg!(windows));
+        assert_eq!(is_transient_lock(&Error::from_raw_os_error(33)), cfg!(windows));
+
+        let mut calls = 0;
+        let r: std::io::Result<()> = retry_win_io(|| {
+            calls += 1;
+            Err(Error::new(ErrorKind::Other, "boom"))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1, "other errors are not retried");
+        let mut calls = 0;
+        let r = retry_win_io(|| {
+            calls += 1;
+            if calls < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(calls) }
+        });
+        assert_eq!(r.unwrap(), 3);
     }
 
     #[test]

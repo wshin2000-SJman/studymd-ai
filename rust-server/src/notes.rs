@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
-use crate::config::{atomic_write_bytes, retry_win_io};
+use crate::config::{atomic_write_bytes, is_transient_lock, retry_win_io, SETTINGS_BUSY_MSG};
 use crate::llm::err_resp;
 use crate::AppState;
 
@@ -159,8 +159,21 @@ fn mtime_ns(meta: &fs::Metadata) -> u128 {
 }
 
 fn get_notes_root(state: &AppState) -> PathBuf {
-    let cfg = state.config.load();
-    let root = PathBuf::from(&cfg.notes_dir);
+    notes_root_from(&state.config.load().notes_dir)
+}
+
+/// Notes folder for endpoints that create, change, move or delete files. While settings.json
+/// cannot be read the real folder is not known for sure, so refuse (503) instead of writing
+/// into the default folder.
+fn notes_root_for_write(state: &AppState) -> Result<PathBuf, Response> {
+    match state.config.try_load() {
+        Ok(cfg) => Ok(notes_root_from(&cfg.notes_dir)),
+        Err(_) => Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, SETTINGS_BUSY_MSG)),
+    }
+}
+
+fn notes_root_from(notes_dir: &str) -> PathBuf {
+    let root = PathBuf::from(notes_dir);
     let _ = fs::create_dir_all(&root);
     fs::canonicalize(&root).unwrap_or(root)
 }
@@ -525,7 +538,10 @@ pub async fn create_folder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateFolderRequest>,
 ) -> Response {
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     let target = match resolve_safe_folder_path(&req.path, &root) {
         Ok(p) => p,
         Err(r) => return r,
@@ -581,7 +597,10 @@ pub async fn delete_folder(
     AxumPath(folder_path): AxumPath<String>,
     Query(q): Query<DeleteFolderQuery>,
 ) -> Response {
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     let target = match resolve_safe_folder_path(&folder_path, &root) {
         Ok(p) => p,
         Err(r) => return r,
@@ -661,7 +680,10 @@ pub async fn upload_asset(
         );
     };
 
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     let raw_assets = root.join("assets");
     if let Ok(m) = fs::symlink_metadata(&raw_assets) {
         if m.file_type().is_symlink() {
@@ -843,7 +865,10 @@ pub async fn create_note(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateNoteRequest>,
 ) -> Response {
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     blocking(move || create_note_at(&root, req)).await
 }
 
@@ -891,7 +916,10 @@ pub async fn update_note(
     AxumPath(note_path): AxumPath<String>,
     Json(req): Json<UpdateNoteRequest>,
 ) -> Response {
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     blocking(move || update_note_at(&root, note_path, req)).await
 }
 
@@ -948,7 +976,10 @@ pub async fn rename_note(
     AxumPath(raw_path): AxumPath<String>,
     Json(req): Json<RenameNoteRequest>,
 ) -> Response {
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     blocking(move || {
         let note_path = raw_path.strip_suffix("/rename").unwrap_or(&raw_path);
         rename_note_at(&root, note_path, req.new_name)
@@ -1000,15 +1031,28 @@ fn rename_via_temp(
     Ok(())
 }
 
+/// Plain Korean for the usual rename errors; anything else keeps the OS text.
+fn rename_error_text(e: &std::io::Error) -> String {
+    if is_transient_lock(e) {
+        return "다른 프로그램이 파일을 쓰고 있습니다.".into();
+    }
+    match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "같은 이름의 노트가 이미 있습니다.".into(),
+        std::io::ErrorKind::NotFound => "파일을 찾을 수 없습니다.".into(),
+        _ => e.to_string(),
+    }
+}
+
 /// The 409 text for a failed case-only rename; names the temp file if the note was left there.
 fn rename_failure_message(f: &RenameFailure, root: &Path) -> String {
-    let e = &f.error;
+    let reason = rename_error_text(&f.error);
     match &f.stranded {
         Some(tmp) => {
             let rel = rel_path(tmp, root, tmp.to_string_lossy().to_string());
-            format!("이름 변경 실패: {e}. 노트는 '{rel}'에 그대로 있습니다.")
+            let sep = if reason.ends_with('.') { " " } else { ". " };
+            format!("이름 변경 실패: {reason}{sep}노트는 '{rel}'에 그대로 있습니다.")
         }
-        None => format!("이름 변경 실패: {e}"),
+        None => format!("이름 변경 실패: {reason}"),
     }
 }
 
@@ -1045,7 +1089,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
                 return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
             }
             if let Err(e) = retry_win_io(|| fs::rename(&src, &dst)) {
-                return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {e}"));
+                return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {}", rename_error_text(&e)));
             }
         }
     }
@@ -1061,7 +1105,10 @@ pub async fn delete_note(
     State(state): State<Arc<AppState>>,
     AxumPath(note_path): AxumPath<String>,
 ) -> Response {
-    let root = get_notes_root(&state);
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     let target = match resolve_safe_note_path(&note_path, &root) {
         Ok(p) => p,
         Err(r) => return r,
@@ -1313,6 +1360,30 @@ mod tests {
             r.p(),
         );
         assert_eq!(plain, "이름 변경 실패: locked");
+        let msg = |kind: std::io::ErrorKind, stranded: Option<PathBuf>| {
+            rename_failure_message(&RenameFailure { error: std::io::Error::from(kind), stranded }, r.p())
+        };
+        assert_eq!(
+            msg(std::io::ErrorKind::PermissionDenied, None),
+            "이름 변경 실패: 다른 프로그램이 파일을 쓰고 있습니다."
+        );
+        assert_eq!(
+            msg(std::io::ErrorKind::AlreadyExists, None),
+            "이름 변경 실패: 같은 이름의 노트가 이미 있습니다."
+        );
+        assert_eq!(msg(std::io::ErrorKind::NotFound, None), "이름 변경 실패: 파일을 찾을 수 없습니다.");
+        assert_eq!(
+            msg(std::io::ErrorKind::PermissionDenied, Some(r.p().join("x~rename-1.md"))),
+            "이름 변경 실패: 다른 프로그램이 파일을 쓰고 있습니다. 노트는 'x~rename-1.md'에 그대로 있습니다."
+        );
+        let locked = rename_failure_message(
+            &RenameFailure {
+                error: std::io::Error::new(std::io::ErrorKind::Other, "locked"),
+                stranded: Some(r.p().join("x~rename-1.md")),
+            },
+            r.p(),
+        );
+        assert_eq!(locked, "이름 변경 실패: locked. 노트는 'x~rename-1.md'에 그대로 있습니다.");
     }
 
     #[tokio::test]

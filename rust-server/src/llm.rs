@@ -322,10 +322,7 @@ pub async fn update_settings(
     let _settings_guard = state.settings_lock.lock().await;
     // A settings file that exists but cannot be read must not be replaced by defaults + this change.
     let Ok(mut settings) = state.config.try_load() else {
-        return err_resp(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.",
-        );
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, crate::config::SETTINGS_BUSY_MSG);
     };
     if let Some(p) = req.provider {
         let p = p.trim().to_lowercase();

@@ -662,7 +662,16 @@ async fn main() {
     // Blocking file work (and on Windows icacls) stays off the async runtime.
     let config = tokio::task::spawn_blocking(|| {
         let config = ConfigManager::new();
-        let _ = config.load();
+        // settings.json may be briefly locked (antivirus, cloud sync): try a few times
+        // before running on defaults.
+        for attempt in 0..5 {
+            if config.try_load().is_ok() {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
         config
     })
     .await
@@ -725,17 +734,6 @@ async fn main() {
         Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
     }
 
-    // Leftover temp files from a crash or kill during a save (the app's own `.*.tmp` only).
-    {
-        let day = Duration::from_secs(24 * 60 * 60);
-        let notes_root = std::path::PathBuf::from(&config.load().notes_dir);
-        let data_dir = config.data_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_stale_temp_files(&notes_root, day) + cleanup_stale_temp_files(&data_dir, day)
-        })
-        .await;
-    }
-
     let http_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -762,6 +760,21 @@ async fn main() {
     // Not with --no-browser or the dev server, where the user stops it by hand.
     if !no_browser && !dev_mode {
         spawn_idle_watchdog(Arc::clone(&state));
+    }
+
+    // Leftover temp files from a crash or kill during a save (only the app's own
+    // `.<name>.<u32>.tmp`). In the background, so a large or slow folder never delays startup.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let day = Duration::from_secs(24 * 60 * 60);
+                let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
+                cleanup_stale_temp_files(&notes_root, day)
+                    + cleanup_stale_temp_files(&state.config.data_dir, day)
+            })
+            .await;
+        });
     }
 
     let app = build_app(state);
@@ -1041,6 +1054,38 @@ mod tests {
             "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요."
         );
         assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_note_refused_when_settings_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let file = t.0.join("data/settings.json");
+        let my_notes = t.0.join("my-notes");
+        let original = format!(r#"{{"provider":"gemini","notes_dir":{}}}"#, serde_json::json!(my_notes.to_string_lossy()));
+        std::fs::write(&file, &original).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            eprintln!("skipped: running as root, the file stays readable");
+            return;
+        }
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/notes")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"name":"new-note","content":"hello"}"#))
+            .unwrap();
+        let resp = send(&t, req).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["detail"], crate::config::SETTINGS_BUSY_MSG);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert!(!t.0.join("notes/new-note.md").exists(), "nothing written to the default folder");
+        assert!(!my_notes.join("new-note.md").exists());
     }
 
     // ---- Startup error log ----

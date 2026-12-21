@@ -12,3 +12,4 @@
 - 유료 전용 모델 목록은 `config.rs::paid_only_models()` 다(구글 공식 가격표 기준, 2026-12-21). 구글 가격이 바뀌면 고친다.
 - 재시도 안내는 글자(delta)가 아니라 SSE `status` 이벤트로 보낸다.
 - 웹 검색 스위치는 실제 설정이 다 불러와진 뒤(`settingsLoaded`)에 판단한다. 그 전에 판단하면 저장해 둔 선택이 지워진다.
+- settings.json을 못 읽는 동안 읽기는 마지막으로 읽은 설정(`config.load()`), 노트를 만들거나 바꾸는 API는 `try_load`로 503(`SETTINGS_BUSY_MSG`)을 낸다. 새 쓰기 API를 만들면 `notes_root_for_write`를 쓴다.
