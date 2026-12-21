@@ -709,10 +709,20 @@ impl ConfigManager {
     }
 
     pub fn load(&self) -> AppSettings {
+        self.try_load()
+            .unwrap_or_else(|_| AppSettings::default_with_notes_dir(&self.default_notes_dir))
+    }
+
+    /// Like `load`, but reports a settings file that exists and could not be read (Err),
+    /// so callers that would save can refuse instead of writing defaults over it.
+    pub fn try_load(&self) -> Result<AppSettings, std::io::Error> {
         self.load_with(&backup_settings_file)
     }
 
-    fn load_with(&self, backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> AppSettings {
+    fn load_with(
+        &self,
+        backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+    ) -> Result<AppSettings, std::io::Error> {
         let mtime = fs::metadata(&self.settings_file)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -720,7 +730,7 @@ impl ConfigManager {
         if let Ok(guard) = self.cache.read() {
             if let Some((cached_mtime, cached)) = guard.as_ref() {
                 if *cached_mtime == mtime && mtime.is_some() {
-                    return cached.clone();
+                    return Ok(cached.clone());
                 }
             }
         }
@@ -732,14 +742,18 @@ impl ConfigManager {
                 // First run: create the defaults file.
                 let d = defaults();
                 let _ = self.save(&d);
-                return d;
+                return Ok(d);
             }
-            Err(_) => {
+            Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
                 // Could not read it (sharing violation, I/O error, ...): never write over it,
                 // never cache; run on defaults for this call only.
-                eprintln!("{SETTINGS_UNREADABLE_LOG}");
-                return defaults();
+                if !UNREADABLE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("{SETTINGS_UNREADABLE_LOG}");
+                }
+                return Err(e);
             }
+            // Invalid UTF-8 is unusable content like a parse error: back up, then reset.
+            Err(_) => String::new(),
         };
         let trimmed = content.trim_start_matches('\u{feff}');
         let mut settings: AppSettings = match serde_json::from_str(trimmed) {
@@ -751,7 +765,7 @@ impl ConfigManager {
                     let _ = self.save(&d);
                     prune_settings_backups(&self.settings_file, 3);
                 }
-                return d;
+                return Ok(d);
             }
         };
         settings.migrate_legacy_base();
@@ -766,7 +780,7 @@ impl ConfigManager {
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, settings.clone()));
         }
-        settings
+        Ok(settings)
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<AppSettings, String> {
@@ -813,6 +827,8 @@ impl ConfigManager {
     }
 }
 
+static UNREADABLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const SETTINGS_UNREADABLE_LOG: &str =
     "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다)";
 
@@ -822,7 +838,20 @@ fn backup_settings_file(path: &Path) -> std::io::Result<PathBuf> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let base = format!("{name}.bak-{stamp}");
-    for i in 0..1000u32 {
+    // Next free suffix = highest existing one for this second + 1, so a pruned lower
+    // suffix is never reused (it would sort as the oldest and be pruned immediately).
+    let prefix = format!("{name}.bak-");
+    let mut next: Option<u32> = None;
+    if let Ok(rd) = fs::read_dir(path.parent().unwrap_or(Path::new("."))) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&base) {
+                let (_, k) = backup_sort_key(&n, &prefix);
+                next = Some(next.map_or(k + 1, |m| m.max(k + 1)));
+            }
+        }
+    }
+    for i in next.unwrap_or(0)..next.unwrap_or(0) + 1000 {
         let cand = if i == 0 { base.clone() } else { format!("{base}-{i}") };
         let dest = path.with_file_name(cand);
         if dest.exists() {
@@ -834,25 +863,32 @@ fn backup_settings_file(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many backups"))
 }
 
-/// Keep only the newest `keep` `settings.json.bak-*` files (by modification time, name as tie-break).
+/// Sort key from a backup name `<name>.bak-YYYYMMDD-HHMMSS[-N]`: (timestamp, N).
+/// File mtimes are not used because `fs::copy` keeps the source's mtime on some platforms.
+fn backup_sort_key(name: &str, prefix: &str) -> (String, u32) {
+    let rest = name.strip_prefix(prefix).unwrap_or(name);
+    let mut parts = rest.splitn(3, '-');
+    let date = parts.next().unwrap_or("");
+    let time = parts.next().unwrap_or("");
+    let n = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    (format!("{date}-{time}"), n)
+}
+
+/// Keep only the newest `keep` `settings.json.bak-*` files (by the timestamp in the name).
 fn prune_settings_backups(path: &Path, keep: usize) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
     let prefix = format!("{}.bak-", name.to_string_lossy());
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut found: Vec<(SystemTime, String, PathBuf)> = rd
+    let mut found: Vec<((String, u32), PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().to_string();
-            if !n.starts_with(&prefix) {
-                return None;
-            }
-            let m = e.metadata().ok()?.modified().ok()?;
-            Some((m, n, e.path()))
+            n.starts_with(&prefix).then(|| (backup_sort_key(&n, &prefix), e.path()))
         })
         .collect();
     found.sort();
     let excess = found.len().saturating_sub(keep);
-    for (_, _, p) in found.into_iter().take(excess) {
+    for (_, p) in found.into_iter().take(excess) {
         let _ = fs::remove_file(p);
     }
 }
@@ -950,7 +986,7 @@ mod tests {
         let fail = |_: &Path| -> std::io::Result<PathBuf> {
             Err(std::io::Error::new(std::io::ErrorKind::Other, "no space"))
         };
-        let s = cm.load_with(&fail);
+        let s = cm.load_with(&fail).unwrap();
         assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
         assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ not json");
         assert!(backups(&cm).is_empty());
@@ -1114,5 +1150,53 @@ mod tests {
         assert!(is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/b")));
         assert!(!is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/bc")));
         assert!(!is_same_or_ancestor(Path::new("/a/b/c"), Path::new("/a/b")));
+    }
+
+    #[test]
+    fn prune_orders_by_name_not_mtime() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        // Names say 2 < 10 < 11 < newer-second; mtimes are all "now" in creation order reversed.
+        for n in ["20260101-000000-10", "20260101-000000", "20260101-000000-2", "20260102-000000", "20250101-000000"] {
+            fs::write(cm.data_dir.join(format!("settings.json.bak-{n}")), n).unwrap();
+        }
+        prune_settings_backups(&cm.settings_file, 3);
+        assert_eq!(
+            backups(&cm),
+            vec![
+                "settings.json.bak-20260101-000000-10".to_string(),
+                "settings.json.bak-20260101-000000-2".to_string(),
+                "settings.json.bak-20260102-000000".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_backed_up_then_reset() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, [0xff, 0xfe, 0xfa, b'{']).unwrap();
+        assert!(cm.try_load().is_ok());
+        let b = backups(&cm);
+        assert_eq!(b.len(), 1);
+        assert_eq!(fs::read(cm.data_dir.join(&b[0])).unwrap(), vec![0xff, 0xfe, 0xfa, b'{']);
+        assert!(serde_json::from_str::<AppSettings>(&fs::read_to_string(&cm.settings_file).unwrap()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_load_reports_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let original = r#"{"provider":"gemini"}"#;
+        fs::write(&cm.settings_file, original).unwrap();
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&cm.settings_file).is_ok() {
+            return;
+        }
+        assert!(cm.try_load().is_err());
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
     }
 }
