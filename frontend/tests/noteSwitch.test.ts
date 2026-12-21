@@ -102,11 +102,31 @@ test('switchNote: a first "discard" does not try saving again after the load', a
   assert.equal(f.ed.saves, 1);
 });
 
-test('switchNote: a save that changes nothing does not spin', async () => {
-  // Save "succeeds" but nothing reaches the disk (skipped) and no new typing.
+test('switchNote: a save that says ok but saves nothing (still dirty) does not spin and does not switch', async () => {
+  // e.g. skipped because a conflict dialog is waiting: switching would drop the text.
   const f = fakeEditor({ text: 'a1', failSaving: true });
-  assert.equal(await switchNote(f.deps), true);
+  assert.equal(await switchNote(f.deps), false);
+  assert.equal(f.ed.shown, null);
   assert.equal(f.ed.saves, 2, 'one save before the load, one retry after, then stop');
+});
+
+test('switchNote: undo back to the same text during a superseded save -> no switch', async () => {
+  const f = fakeEditor({ text: 'b', saved: 'b' });
+  f.deps.fetch = async () => {
+    f.ed.text = 'b2'; // typed while the next note loads
+    return { data: 'B', signal: f.controller.signal };
+  };
+  f.deps.save = async () => {
+    if (f.ed.text === f.ed.saved) return 'ok';
+    f.ed.saves += 1;
+    // Typed and undone while the save was queued; the save was superseded and wrote nothing.
+    f.ed.text = 'b2x';
+    f.ed.text = 'b2';
+    return 'ok';
+  };
+  assert.equal(await switchNote(f.deps), false);
+  assert.equal(f.ed.shown, null);
+  assert.equal(f.ed.saves, 1);
 });
 
 test('switchNote: aborted load or failed load shows nothing', async () => {

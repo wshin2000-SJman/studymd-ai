@@ -50,13 +50,22 @@ export async function switchNote<T>(deps: SwitchNoteDeps<T>): Promise<boolean> {
   if (!loaded) return false;
 
   if (first === 'ok') {
+    let discarded = false;
     while (!loaded.signal.aborted && deps.isSameNote() && deps.hasUnsavedEdits()) {
       const tried = deps.currentText();
       const result = await deps.save();
       if (result === 'stay') return false;
-      if (result === 'discard') break;
-      // A save that changed nothing (skipped) with no new typing: stop, don't spin.
+      if (result === 'discard') {
+        discarded = true;
+        break;
+      }
+      // A save that changed nothing with no new typing: stop, don't spin.
       if (deps.hasUnsavedEdits() && deps.currentText() === tried) break;
+    }
+    // Leaving now would drop text that is not on disk (and the user did not
+    // choose to discard it): stay on the old note.
+    if (!discarded && !loaded.signal.aborted && deps.isSameNote() && deps.hasUnsavedEdits()) {
+      return false;
     }
   }
 

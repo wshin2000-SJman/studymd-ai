@@ -129,6 +129,8 @@ export default function App() {
   const unansweredSaveRef = useRef<UnansweredSave | null>(null);
   // Chat-history removals for a deleted note, run after the next note is shown.
   const afterSwitchRef = useRef<Array<() => void>>([]);
+  // The open note was just deleted (until the next note is shown): never save to it.
+  const deletedPathRef = useRef<string | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // File time (ms) of the version we loaded/saved last; sent as base_mtime.
@@ -181,6 +183,7 @@ export default function App() {
       sessionRef.current += 1;
       lastSavedBodyRef.current = data.content;
       unansweredSaveRef.current = null;
+      deletedPathRef.current = null;
       activeNotePathRef.current = data.path;
       setActiveNotePath(data.path);
       setActiveNoteName(data.name);
@@ -198,6 +201,7 @@ export default function App() {
     sessionRef.current += 1;
     lastSavedBodyRef.current = '';
     unansweredSaveRef.current = null;
+    deletedPathRef.current = null;
     activeNotePathRef.current = null;
     setActiveNotePath(null);
     setActiveNoteName('');
@@ -343,6 +347,7 @@ export default function App() {
         // (A rename/move/delete is itself a queue job, so none runs during this one.)
         const targetPath = activeNotePathRef.current;
         if (!targetPath || sessionRef.current !== session) return 'skipped';
+        if (deletedPathRef.current === targetPath) return 'skipped';
         // A conflict is waiting for the user: don't stack a second dialog or toast.
         if (conflictResolveRef.current) return 'skipped';
         if (!options.manual && autosaveBlockedRef.current === targetPath) return 'skipped';
@@ -510,6 +515,9 @@ export default function App() {
       return 'ok';
     }
     const result = await handleSaveNote(undefined, { manual: true });
+    // Skipped (e.g. a conflict dialog is waiting) while this note still has
+    // unsaved text: don't leave, or that text would be dropped.
+    if (result === 'skipped' && hasUnsavedEdits()) return 'stay';
     if (result !== 'failed') return 'ok';
     return window.confirm('저장에 실패했습니다. 저장하지 않고 이동할까요?') ? 'discard' : 'stay';
   }, [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, saveQueue]);
@@ -586,7 +594,10 @@ export default function App() {
           withPathOp(notePath, async () => {
             const res = await deleteNote(notePath);
             // Saves queued behind us for the deleted note have nothing to save to.
-            if (activeNotePathRef.current === notePath) sessionRef.current += 1;
+            if (activeNotePathRef.current === notePath) {
+              sessionRef.current += 1;
+              deletedPathRef.current = notePath;
+            }
             return res;
           })
         );
@@ -654,7 +665,10 @@ export default function App() {
         const deleted = await saveQueue.enqueue(() =>
           withPathOp(affectsActive && activeAtStart ? activeAtStart : folderPath, async () => {
             const res = await deleteFolder(folderPath, hasChildren);
-            if (affectsActive && activeNotePathRef.current === activeAtStart) sessionRef.current += 1;
+            if (affectsActive && activeAtStart && activeNotePathRef.current === activeAtStart) {
+              sessionRef.current += 1;
+              deletedPathRef.current = activeAtStart;
+            }
             return res;
           })
         );
