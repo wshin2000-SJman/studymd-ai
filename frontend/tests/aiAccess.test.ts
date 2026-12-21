@@ -40,8 +40,8 @@ test('isFreeTarget routes by prefix', () => {
   assert.equal(isFreeTarget(mk({ free_keys: {} }), 'openrouter/x:FREE'), true);
   assert.equal(isFreeTarget(mk({ free_keys: { gemini: true } }), 'gemini-3.8-flash'), true);
   assert.equal(isFreeTarget(mk({ free_keys: { gemini: true } }), 'anthropic/claude'), false);
-  assert.equal(isFreeTarget(mk({ free_keys: { gemini: true } }), 'x:free'), true);
   assert.equal(isFreeTarget(mk(), 'gemini-3.8-flash'), false);
+  assert.equal(isFreeTarget(mk({ free_keys: {} }), 'x:free'), false);
 });
 
 test('webSearchBlockReason', () => {
@@ -71,4 +71,5 @@ test('isPaidOnly', () => {
   assert.equal(isPaidOnly(s, 'gemini/gemini-4-neon'), true);
   assert.equal(isPaidOnly(s, 'gemini-3.8-flash'), false);
   assert.equal(isPaidOnly(mk(), 'gemini-4-neon'), false);
+  assert.equal(isPaidOnly(mk({ provider: 'openrouter', paid_only_models: ['gemini/gemini-4-neon'] }), 'gemini/gemini-4-neon'), false);
 });

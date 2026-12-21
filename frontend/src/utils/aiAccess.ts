@@ -82,9 +82,7 @@ export function isPaidOnly(settings: AppSettings, model: string): boolean {
   if (list.length === 0) return false;
   const provider = effectiveProvider(model, settings.provider);
   const m = model.trim();
-  const hasPrefix = PREFIX_TABLE.some(([prefix]) => m.toLowerCase().startsWith(prefix)) ||
-    m.toLowerCase().startsWith(`${provider}/`);
-  const full = hasPrefix ? m : `${provider}/${m}`;
+  const full = m.toLowerCase().startsWith(`${provider}/`) ? m : `${provider}/${m}`;
   const fl = full.toLowerCase();
   return list.some((x) => x.toLowerCase() === fl);
 }
