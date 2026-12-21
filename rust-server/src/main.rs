@@ -551,6 +551,53 @@ fn write_startup_error_log(dirs: &[std::path::PathBuf], msg: &str) -> Option<std
         .find(|p| std::fs::write(p, &text).is_ok())
 }
 
+#[cfg(any(windows, test))]
+fn startup_fail_dialog_text(detail: &str, log_path: Option<&Path>) -> String {
+    let head = format!("My Tiny Library를 시작하지 못했습니다.\n\n{detail}");
+    match log_path {
+        Some(p) => format!("{head}\n\n기록 파일: {}", p.display()),
+        None => head,
+    }
+}
+
+#[cfg(windows)]
+fn show_startup_error_dialog(text: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+
+    let wide_text: Vec<u16> = OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_caption: Vec<u16> = OsStr::new("My Tiny Library")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_text.as_ptr(),
+            wide_caption.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
 /// The Windows app has no console, so a startup failure would otherwise vanish without a trace:
 /// report it on stderr and in `startup-error.log` (data folder, else next to the app, the current
 /// folder or the temp folder), then exit 1.
@@ -567,9 +614,12 @@ fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
         .chain(std::env::current_dir().ok())
         .chain(std::iter::once(std::env::temp_dir()))
         .collect();
-    if let Some(p) = write_startup_error_log(&dirs, &msg) {
+    let log_path = write_startup_error_log(&dirs, &msg);
+    if let Some(p) = &log_path {
         eprintln!("오류 내용을 저장했습니다: {}", p.display());
     }
+    #[cfg(windows)]
+    show_startup_error_dialog(&startup_fail_dialog_text(detail, log_path.as_deref()));
     std::process::exit(1);
 }
 
@@ -1150,5 +1200,18 @@ mod tests {
         std::fs::create_dir_all(&first).unwrap();
         assert_eq!(write_startup_error_log(&[first.clone(), ok], "x"), Some(first.join(STARTUP_ERROR_LOG)));
         assert_eq!(write_startup_error_log(&[missing], "x"), None);
+    }
+
+    #[test]
+    fn startup_fail_dialog_shows_reason_and_log_path() {
+        let log = Path::new(r"C:\tmp\startup-error.log");
+        assert_eq!(
+            startup_fail_dialog_text("포트 오류", Some(log)),
+            "My Tiny Library를 시작하지 못했습니다.\n\n포트 오류\n\n기록 파일: C:\\tmp\\startup-error.log"
+        );
+        assert_eq!(
+            startup_fail_dialog_text("포트 오류", None),
+            "My Tiny Library를 시작하지 못했습니다.\n\n포트 오류"
+        );
     }
 }
