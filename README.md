@@ -41,9 +41,9 @@ AI 채팅으로 공부하다 보면 좋은 설명을 듣고도 대화가 위로 
   - 예전 버전에서 쓰던 `data\settings.json`(실행 파일 옆)이 있으면 처음 실행할 때 새 위치로 복사해 오고, 실행 파일 옆 `notes` 폴더에 노트가 있으면 그 폴더를 계속 씁니다.
 - **포터블 모드**: 실행 파일과 같은 폴더에 `portable.txt` 라는 빈 파일을 만들어 두면, 설정과 노트를 실행 파일 옆 `data\`·`notes\` 폴더에 저장합니다(USB에 넣어 다닐 때 편리).
 
-### macOS (Apple Silicon M1~M4 / Intel)
+### macOS (Apple Silicon M1~M6 등 모든 M 칩 / Intel)
 1. [Releases 페이지](https://github.com/wshin2000-SJman/studymd-ai/releases/latest)에서 맥 기종에 맞는 `.dmg` 파일을 다운로드합니다.
-   - Apple Silicon (M1/M2/M3/M4): **`MyTinyLibrary-*-macos-apple-silicon.dmg`**
+   - Apple Silicon (M1 이후 모든 M 칩, M6 포함): **`MyTinyLibrary-*-macos-apple-silicon.dmg`** — 칩 세대와 상관없이 같은 파일입니다. macOS 12 이상.
    - Intel Mac: **`MyTinyLibrary-*-macos-intel.dmg`**
 2. `.dmg`를 열고 **`My Tiny Library.app`**을 **`Applications`** 폴더로 끌어다 놓습니다.
 3. *(처음 실행 시)* Apple 공증을 받지 않은 앱이라 macOS가 "확인되지 않은 개발자" 경고를 띄웁니다. **먼저 [파일 확인](#내려받은-파일-확인하기-sha256)으로 `.dmg`가 진짜인지 확인한 뒤**, 앱 아이콘을 **`우클릭 → 열기`** 하거나 터미널에서 아래 명령을 한 번만 실행하고 열어 주세요. (이 명령은 "인터넷에서 받은 파일" 표시를 지워 경고를 끄는 것이므로, 믿을 수 있는 파일에만 쓰세요.)
