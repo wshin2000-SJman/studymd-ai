@@ -601,7 +601,11 @@ pub async fn delete_folder(
         Ok(r) => r,
         Err(r) => return r,
     };
-    let target = match resolve_safe_folder_path(&folder_path, &root) {
+    blocking(move || delete_folder_at(&root, folder_path, q.recursive)).await
+}
+
+fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Response {
+    let target = match resolve_safe_folder_path(&folder_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -611,14 +615,14 @@ pub async fn delete_folder(
     let has_children = fs::read_dir(&target)
         .map(|mut it| it.next().is_some())
         .unwrap_or(false);
-    if has_children && !q.recursive {
+    if has_children && !recursive {
         return err_resp(
             StatusCode::CONFLICT,
             "폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.",
         );
     }
     let res = if has_children {
-        move_to_trash(&root, &target).map(|_| ())
+        move_to_trash(root, &target).map(|_| ())
     } else {
         retry_win_io(|| fs::remove_dir(&target))
     };
@@ -1033,10 +1037,12 @@ fn rename_via_temp(
 
 /// Plain Korean for the usual rename errors; anything else keeps the OS text.
 fn rename_error_text(e: &std::io::Error) -> String {
+    // Windows: PermissionDenied / 32 / 33 mean another program has the file open.
     if is_transient_lock(e) {
         return "다른 프로그램이 파일을 쓰고 있습니다.".into();
     }
     match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "파일 권한이 없어 바꿀 수 없습니다.".into(),
         std::io::ErrorKind::AlreadyExists => "같은 이름의 노트가 이미 있습니다.".into(),
         std::io::ErrorKind::NotFound => "파일을 찾을 수 없습니다.".into(),
         _ => e.to_string(),
@@ -1109,14 +1115,18 @@ pub async fn delete_note(
         Ok(r) => r,
         Err(r) => return r,
     };
-    let target = match resolve_safe_note_path(&note_path, &root) {
+    blocking(move || delete_note_at(&root, note_path)).await
+}
+
+fn delete_note_at(root: &Path, note_path: String) -> Response {
+    let target = match resolve_safe_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
     if !target.is_file() {
         return err_resp(StatusCode::NOT_FOUND, "노트를 찾을 수 없습니다.");
     }
-    if let Err(e) = move_to_trash(&root, &target) {
+    if let Err(e) = move_to_trash(root, &target) {
         return err_resp(StatusCode::CONFLICT, format!("노트 삭제 실패: {e}"));
     }
     Json(serde_json::json!({ "deleted": true, "path": note_path, "moved_to_trash": true })).into_response()
@@ -1363,10 +1373,12 @@ mod tests {
         let msg = |kind: std::io::ErrorKind, stranded: Option<PathBuf>| {
             rename_failure_message(&RenameFailure { error: std::io::Error::from(kind), stranded }, r.p())
         };
-        assert_eq!(
-            msg(std::io::ErrorKind::PermissionDenied, None),
-            "이름 변경 실패: 다른 프로그램이 파일을 쓰고 있습니다."
-        );
+        let denied = if cfg!(windows) {
+            "다른 프로그램이 파일을 쓰고 있습니다."
+        } else {
+            "파일 권한이 없어 바꿀 수 없습니다."
+        };
+        assert_eq!(msg(std::io::ErrorKind::PermissionDenied, None), format!("이름 변경 실패: {denied}"));
         assert_eq!(
             msg(std::io::ErrorKind::AlreadyExists, None),
             "이름 변경 실패: 같은 이름의 노트가 이미 있습니다."
@@ -1374,7 +1386,7 @@ mod tests {
         assert_eq!(msg(std::io::ErrorKind::NotFound, None), "이름 변경 실패: 파일을 찾을 수 없습니다.");
         assert_eq!(
             msg(std::io::ErrorKind::PermissionDenied, Some(r.p().join("x~rename-1.md"))),
-            "이름 변경 실패: 다른 프로그램이 파일을 쓰고 있습니다. 노트는 'x~rename-1.md'에 그대로 있습니다."
+            format!("이름 변경 실패: {denied} 노트는 'x~rename-1.md'에 그대로 있습니다.")
         );
         let locked = rename_failure_message(
             &RenameFailure {

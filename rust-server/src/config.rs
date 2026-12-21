@@ -312,20 +312,21 @@ pub fn looks_masked(submitted: &str, saved: &str) -> bool {
     s.contains('•') || s.contains("**") || (!saved.trim().is_empty() && s == mask_key(saved))
 }
 
-/// A file error that usually goes away on its own: another program (antivirus, backup,
-/// cloud sync) has the file open. On Windows that is ERROR_SHARING_VIOLATION (32) or
-/// ERROR_LOCK_VIOLATION (33), which Rust does not map to `PermissionDenied`.
+/// A file error that usually goes away on its own: on Windows another program (antivirus,
+/// backup, cloud sync) has the file open — access denied (also "delete pending"),
+/// ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33). Elsewhere a permission error
+/// is a real permission problem, so nothing is retried.
 pub(crate) fn is_transient_lock(e: &std::io::Error) -> bool {
-    if e.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(windows)]
     {
-        if matches!(e.raw_os_error(), Some(32) | Some(33)) {
-            return true;
-        }
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(32) | Some(33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 /// Runs `f` up to 5 times while it fails with a transient lock error
@@ -858,8 +859,11 @@ impl ConfigManager {
                 return Ok(s);
             }
         }
-        // Still changing under us: defaults for this call only, nothing written.
-        Ok(AppSettings::default_with_notes_dir(&self.default_notes_dir))
+        // Still changing under us: nothing written; writers refuse, `load` uses cache/defaults.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "settings.json이 계속 바뀌고 있습니다.",
+        ))
     }
 
     fn load_once(
@@ -909,20 +913,21 @@ impl ConfigManager {
             None => {
                 let d = defaults();
                 // Only replace the file when the unparsable original is safely backed up.
-                if let Ok(backup_path) = backup(&self.settings_file) {
-                    prune_settings_backups(&self.settings_file, 3);
-                    // Still the same broken bytes? A save may have replaced them meanwhile.
-                    if fs::read(&self.settings_file).ok().as_deref() != Some(&bytes[..]) {
-                        return Ok(None);
-                    }
-                    if self.save_defaults(&d).is_ok() {
-                        let name = backup_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        if let Ok(mut g) = self.reset_backup.lock() {
-                            *g = Some(name);
-                        }
+                // If the backup fails, keep the file and report an error (writers refuse;
+                // `load` falls back to cache/defaults for this call).
+                let backup_path = backup(&self.settings_file)?;
+                prune_settings_backups(&self.settings_file, 3);
+                // Still the same broken bytes? A save may have replaced them meanwhile.
+                if fs::read(&self.settings_file).ok().as_deref() != Some(&bytes[..]) {
+                    return Ok(None);
+                }
+                if self.save_defaults(&d).is_ok() {
+                    let name = backup_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if let Ok(mut g) = self.reset_backup.lock() {
+                        *g = Some(name);
                     }
                 }
                 return Ok(Some(d));
@@ -1174,8 +1179,8 @@ mod tests {
         let fail = |_: &Path| -> std::io::Result<PathBuf> {
             Err(std::io::Error::new(std::io::ErrorKind::Other, "no space"))
         };
-        let s = cm.load_with(&fail).unwrap();
-        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        assert!(cm.load_with(&fail).is_err(), "writers must refuse");
+        assert!(cm.cache.read().unwrap().is_none());
         assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ not json");
         assert!(backups(&cm).is_empty());
     }
@@ -1250,9 +1255,27 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_keep_changing_are_an_error_and_never_overwritten() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ bad 0").unwrap();
+        let n = std::cell::Cell::new(0);
+        // Every round, something else writes new broken content right after the backup.
+        let backup_then_change = |p: &Path| -> std::io::Result<PathBuf> {
+            let b = backup_settings_file(p)?;
+            n.set(n.get() + 1);
+            fs::write(p, format!("{{ bad {}", n.get()))?;
+            Ok(b)
+        };
+        assert!(cm.load_with(&backup_then_change).is_err(), "writers must refuse");
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ bad 3");
+        assert_eq!(cm.take_reset_backup(), None);
+    }
+
+    #[test]
     fn transient_lock_errors() {
         use std::io::{Error, ErrorKind};
-        assert!(is_transient_lock(&Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(is_transient_lock(&Error::from(ErrorKind::PermissionDenied)), cfg!(windows));
         assert!(!is_transient_lock(&Error::from(ErrorKind::NotFound)));
         assert!(!is_transient_lock(&Error::new(ErrorKind::Other, "boom")));
         // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION on Windows (other codes elsewhere).
@@ -1271,7 +1294,12 @@ mod tests {
             calls += 1;
             if calls < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(calls) }
         });
-        assert_eq!(r.unwrap(), 3);
+        if cfg!(windows) {
+            assert_eq!(r.unwrap(), 3, "retried until it worked");
+        } else {
+            assert!(r.is_err());
+            assert_eq!(calls, 1, "a real permission error is not retried");
+        }
     }
 
     #[test]
