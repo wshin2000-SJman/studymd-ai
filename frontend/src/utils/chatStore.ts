@@ -118,27 +118,44 @@ export function saveChatHistory(
   } catch {
     return 'unavailable';
   }
-  const value = JSON.stringify({ savedAt: now, messages: keep });
+  return writeOrEvict(storage, key, JSON.stringify({ savedAt: now, messages: keep }));
+}
+
+/**
+ * Writes `value` under `key`. When storage is full, drops other notes' histories,
+ * oldest first, until it fits. If it never fits, every dropped entry is put back,
+ * so nobody's chat is lost for nothing.
+ */
+function writeOrEvict(storage: StorageLike, key: string, value: string): ChatSaveResult {
   try {
     storage.setItem(key, value);
     return 'ok';
   } catch (err) {
     if (!isQuotaError(err)) return 'unavailable';
   }
-  // Full: drop other notes' histories, oldest first, until this one fits.
   let order: string[];
   try {
     order = evictionOrder(storage, key);
   } catch {
     return 'full';
   }
+  const evicted: [string, string][] = [];
   for (const victim of order) {
     try {
+      const old = storage.getItem(victim);
       storage.removeItem(victim);
+      if (old !== null) evicted.push([victim, old]);
       storage.setItem(key, value);
       return 'evicted';
     } catch (err) {
-      if (!isQuotaError(err)) return 'full';
+      if (!isQuotaError(err)) break;
+    }
+  }
+  for (const [k, v] of evicted.reverse()) {
+    try {
+      storage.setItem(k, v);
+    } catch {
+      // ignore: best effort
     }
   }
   return 'full';
@@ -165,22 +182,24 @@ export function migrateChatHistory(
   oldNotePath: string,
   newNotePath: string,
   storage: StorageLike | null = defaultStorage()
-): void {
-  if (!storage || !oldNotePath || !newNotePath || oldNotePath === newNotePath) return;
+): ChatSaveResult {
+  if (!storage || !oldNotePath || !newNotePath || oldNotePath === newNotePath) return 'ok';
   try {
     const oldKey = chatStorageKey(oldNotePath);
     const existing = storage.getItem(oldKey);
-    if (existing !== null) {
-      // Remove first so a full storage has room for the same bytes under the new key.
-      storage.removeItem(oldKey);
-      try {
-        storage.setItem(chatStorageKey(newNotePath), existing);
-      } catch {
-        storage.setItem(oldKey, existing);
-      }
+    if (existing === null) return 'ok';
+    // Remove first so a full storage has room for the same bytes under the new key.
+    storage.removeItem(oldKey);
+    const result = writeOrEvict(storage, chatStorageKey(newNotePath), existing);
+    if (result === 'ok' || result === 'evicted') return result;
+    try {
+      storage.setItem(oldKey, existing);
+    } catch {
+      // ignore: nothing more we can do
     }
+    return result;
   } catch {
-    // ignore storage errors
+    return 'unavailable';
   }
 }
 

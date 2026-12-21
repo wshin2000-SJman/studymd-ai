@@ -197,11 +197,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       const targetId = streamingMsgIdRef.current;
       if (!chunk || !targetId) return;
       pendingDeltaRef.current = '';
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === targetId ? { ...m, content: m.content + chunk } : m
-        )
-      );
+      const append = (list: ChatMessage[]) =>
+        list.map((m) => (m.id === targetId ? { ...m, content: m.content + chunk } : m));
+      // Keep the ref current before React re-renders, so a pagehide/note-switch
+      // flush in between still sees this chunk.
+      messagesRef.current = append(messagesRef.current);
+      setMessages(append);
     }, [cancelRaf]);
 
     // Follow the open note: a rename/move only changes where history is stored;

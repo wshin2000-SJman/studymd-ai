@@ -34,6 +34,7 @@ import { NoteWorkspace } from './components/NoteWorkspace';
 import { ChatPanel } from './components/ChatPanel';
 import {
   migrateChatHistory,
+  reportChatSave,
   removeChatHistory,
   removeFolderChatHistory,
 } from './utils/chatStore';
@@ -730,7 +731,7 @@ export default function App() {
       // Claim the queue: saves queued after this go to the new path.
       return saveQueue.enqueue(() => withPathOp(oldPath, async () => {
         const renamed = await renameNote(oldPath, target);
-        migrateChatHistory(oldPath, renamed.path);
+        reportChatSave(migrateChatHistory(oldPath, renamed.path), showToast);
         if (unansweredSaveRef.current?.path === oldPath) {
           unansweredSaveRef.current = { ...unansweredSaveRef.current, path: renamed.path };
         }
@@ -744,7 +745,7 @@ export default function App() {
         return renamed;
       }));
     },
-    [clearAutoSaveTimer, handleSaveNote, saveQueue, setBlocked, withPathOp]
+    [clearAutoSaveTimer, handleSaveNote, saveQueue, setBlocked, showToast, withPathOp]
   );
 
   const handleRenameNote = useCallback(

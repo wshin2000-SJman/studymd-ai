@@ -118,3 +118,34 @@ test('migrate and folder removal', () => {
   assert.equal(s.getItem(chatStorageKey('f/b.md')), null);
   assert.notEqual(s.getItem(chatStorageKey('fx.md')), null);
 });
+
+test('when eviction cannot make room, evicted chats are put back', () => {
+  const s = fakeStorage(1000);
+  saveChatHistory('a.md', msgs('a'.repeat(200)), s, 1);
+  saveChatHistory('b.md', msgs('b'.repeat(200)), s, 2);
+  const before = new Map(s.map);
+  const result = saveChatHistory('cur.md', msgs('z'.repeat(2000)), s, 3);
+  assert.equal(result, 'full');
+  assert.deepEqual(s.map, before, 'other notes restored unchanged');
+});
+
+test('migrate on full storage evicts for the new key, or restores the old one', () => {
+  // New key is longer than the old one, so the same bytes do not fit without room.
+  const s = fakeStorage(1000);
+  saveChatHistory('other.md', msgs('o'.repeat(200)), s, 1);
+  saveChatHistory('a.md', msgs('a'.repeat(400)), s, 2);
+  const used = [...s.map].reduce((n, [k, v]) => n + k.length + v.length, 0);
+  const longName = 'n'.repeat(1000 - used + 10) + '.md';
+  assert.equal(migrateChatHistory('a.md', longName, s), 'evicted');
+  assert.equal(s.getItem(chatStorageKey('a.md')), null);
+  assert.equal(s.getItem(chatStorageKey('other.md')), null);
+  assert.equal(loadChatHistory(longName, s).length, 1);
+
+  // Cannot fit even after eviction: old key restored, other chats kept.
+  const t = fakeStorage(1000);
+  saveChatHistory('other.md', msgs('o'.repeat(100)), t, 1);
+  saveChatHistory('a.md', msgs('a'.repeat(400)), t, 2);
+  const before = new Map(t.map);
+  assert.equal(migrateChatHistory('a.md', 'x'.repeat(2000), t), 'full');
+  assert.deepEqual(t.map, before);
+});
