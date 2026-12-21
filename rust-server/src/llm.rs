@@ -29,17 +29,54 @@ const MAX_MESSAGE_BYTES: usize = 50_000;
 const MAX_HISTORY: usize = 100;
 const DEFAULT_OLLAMA_BASE: &str = "http://localhost:11434";
 
-const TRUNCATED_NOTICE: &str = "\n\n> ⚠️ 답변이 길이 제한으로 잘렸습니다.";
-const SAFETY_NOTICE: &str = "\n\n> ⚠️ AI 안전 정책 때문에 답변이 중간에 멈췄습니다.";
-const PAUSE_NOTICE: &str = "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)";
-pub(crate) const NO_SEARCH_LINE: &str = "(이번 답은 웹 검색 없이 작성되었습니다)";
-pub(crate) const SEARCH_DENIED_MSG: &str =
-    "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.";
-pub(crate) const SEARCH_OFF_HINT: &str = " 웹 검색을 끄고 다시 해 보세요.";
-pub(crate) const FREE_503_HINT: &str = "무료 키는 서버가 붐빌 때 먼저 거절됩니다. Flash 계열 모델을 쓰면 덜 막힙니다.";
+fn truncated_notice() -> &'static str {
+    crate::i18n::tr(
+        "\n\n> ⚠️ 답변이 길이 제한으로 잘렸습니다.",
+        "\n\n> ⚠️ The answer was cut off by the length limit.",
+    )
+}
+fn safety_notice() -> &'static str {
+    crate::i18n::tr(
+        "\n\n> ⚠️ AI 안전 정책 때문에 답변이 중간에 멈췄습니다.",
+        "\n\n> ⚠️ The answer stopped partway because of the AI safety policy.",
+    )
+}
+fn pause_notice_for(l: crate::i18n::Lang) -> &'static str {
+    crate::i18n::tr_for(
+        l,
+        "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)",
+        "\n\n(The search ran long and the answer stopped partway. Please ask again.)",
+    )
+}
+fn pause_notice() -> &'static str {
+    pause_notice_for(crate::i18n::current())
+}
+pub(crate) fn no_search_line() -> &'static str {
+    crate::i18n::tr(
+        "(이번 답은 웹 검색 없이 작성되었습니다)",
+        "(This answer was written without web search)",
+    )
+}
+pub(crate) fn search_denied_msg() -> &'static str {
+    crate::i18n::tr(
+        "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.",
+        "Web search was refused. You may be on a free key or past the search limit. Marking the key as \"free\" in Settings turns this switch off.",
+    )
+}
+pub(crate) fn search_off_hint() -> &'static str {
+    crate::i18n::tr(" 웹 검색을 끄고 다시 해 보세요.", " Turn off web search and try again.")
+}
+pub(crate) fn free_503_hint() -> &'static str {
+    crate::i18n::tr(
+        "무료 키는 서버가 붐빌 때 먼저 거절됩니다. Flash 계열 모델을 쓰면 덜 막힙니다.",
+        "Free keys are turned away first when the server is busy. A Flash-class model gets blocked less often.",
+    )
+}
 const MAX_SOURCES: usize = 5;
 const MAX_TITLE_CHARS: usize = 80;
-const CUSTOM_BASE_REQUIRED: &str = "Custom 주소(Base URL)를 먼저 입력해 주세요.";
+fn custom_base_required() -> &'static str {
+    crate::i18n::tr("Custom 주소(Base URL)를 먼저 입력해 주세요.", "Enter the Custom address (Base URL) first.")
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ChatMessage {
@@ -184,24 +221,24 @@ pub(crate) fn check_base_policy(
     allow_private: bool,
 ) -> Result<(), String> {
     if ips.is_empty() {
-        return Err("API Base URL 호스트를 찾을 수 없습니다.".into());
+        return Err(crate::i18n::tr("API Base URL 호스트를 찾을 수 없습니다.", "Couldn't find the API Base URL host.").into());
     }
     let mut all_private = true;
     for ip in ips {
         match classify_ip(*ip) {
             IpClass::Forbidden => {
-                return Err("예약된 IP 대역(링크-로컬·메타데이터 등)은 Base URL로 사용할 수 없습니다.".into())
+                return Err(crate::i18n::tr("예약된 IP 대역(링크-로컬·메타데이터 등)은 Base URL로 사용할 수 없습니다.", "Reserved IP ranges (link-local, metadata and similar) can't be used as a Base URL.").into())
             }
             IpClass::Private => {
                 if !allow_private {
-                    return Err("내부망·로컬 주소는 Ollama 또는 Custom 제공자에서만 사용할 수 있습니다.".into());
+                    return Err(crate::i18n::tr("내부망·로컬 주소는 Ollama 또는 Custom 제공자에서만 사용할 수 있습니다.", "Internal and local addresses can only be used with the Ollama or Custom provider.").into());
                 }
             }
             IpClass::Public => all_private = false,
         }
     }
     if !is_https && !all_private {
-        return Err("외부 API Base URL은 보안을 위해 https:// 만 허용됩니다.".into());
+        return Err(crate::i18n::tr("외부 API Base URL은 보안을 위해 https:// 만 허용됩니다.", "For security, external API Base URLs must use https://.").into());
     }
     Ok(())
 }
@@ -221,7 +258,7 @@ fn provider_allows_private(provider: &str) -> bool {
 /// Blocking (DNS). Call through `spawn_blocking`.
 pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase, String> {
     let cleaned = raw.trim().trim_end_matches('/').to_string();
-    let invalid = || "유효한 http/https Base URL을 입력해 주세요.".to_string();
+    let invalid = || crate::i18n::tr("유효한 http/https Base URL을 입력해 주세요.", "Enter a valid http/https Base URL.").to_string();
     if cleaned.is_empty() {
         return Err(invalid());
     }
@@ -231,10 +268,10 @@ pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase
         return Err(invalid());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Base URL에 아이디·비밀번호를 넣을 수 없습니다.".into());
+        return Err(crate::i18n::tr("Base URL에 아이디·비밀번호를 넣을 수 없습니다.", "The Base URL can't contain a username or password.").into());
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("Base URL에는 ?나 # 뒤의 내용을 넣을 수 없습니다.".into());
+        return Err(crate::i18n::tr("Base URL에는 ?나 # 뒤의 내용을 넣을 수 없습니다.", "The Base URL can't contain anything after ? or #.").into());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
     let (domain, ips): (Option<String>, Vec<IpAddr>) = match parsed.host() {
@@ -252,7 +289,7 @@ pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase
             let d = d.to_ascii_lowercase();
             let ips: Vec<IpAddr> = (d.as_str(), port)
                 .to_socket_addrs()
-                .map_err(|_| "API Base URL 호스트를 찾을 수 없습니다.".to_string())?
+                .map_err(|_| crate::i18n::tr("API Base URL 호스트를 찾을 수 없습니다.", "Couldn't find the API Base URL host.").to_string())?
                 .map(|sa| sa.ip())
                 .collect();
             (Some(d), ips)
@@ -269,8 +306,12 @@ pub fn validate_api_base(raw: &str, allow_private: bool) -> Result<ValidatedBase
 
 /// A slow or offline resolver (e.g. a dropped VPN) must not hold the request for the OS timeout.
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
-const DNS_TIMEOUT_MSG: &str =
-    "API Base URL 호스트를 찾는 데 시간이 너무 오래 걸립니다. 주소와 네트워크를 확인해 주세요.";
+fn dns_timeout_msg() -> &'static str {
+    crate::i18n::tr(
+        "API Base URL 호스트를 찾는 데 시간이 너무 오래 걸립니다. 주소와 네트워크를 확인해 주세요.",
+        "Looking up the API Base URL host is taking too long. Check the address and your network.",
+    )
+}
 
 async fn with_dns_timeout<T>(
     limit: Duration,
@@ -278,14 +319,14 @@ async fn with_dns_timeout<T>(
 ) -> Result<T, Response> {
     tokio::time::timeout(limit, fut)
         .await
-        .unwrap_or_else(|_| Err(err_resp(StatusCode::BAD_REQUEST, DNS_TIMEOUT_MSG)))
+        .unwrap_or_else(|_| Err(err_resp(StatusCode::BAD_REQUEST, dns_timeout_msg())))
 }
 
 async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
     with_dns_timeout(DNS_TIMEOUT, async move {
         tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_private))
             .await
-            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "주소 검증 중 오류가 발생했습니다."))?
+            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::i18n::tr("주소 검증 중 오류가 발생했습니다.", "Something went wrong while checking the address.")))?
             .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))
     })
     .await
@@ -303,7 +344,7 @@ fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
     }
     builder
         .build()
-        .map_err(|_| "HTTP 연결을 준비하지 못했습니다.".to_string())
+        .map_err(|_| crate::i18n::tr("HTTP 연결을 준비하지 못했습니다.", "Couldn't prepare the HTTP connection.").to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +371,7 @@ pub async fn update_settings(
     if let Some(p) = req.provider {
         let p = p.trim().to_lowercase();
         if !KNOWN_PROVIDERS.contains(&p.as_str()) {
-            return err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다.");
+            return err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("지원하지 않는 제공자입니다.", "That provider isn't supported."));
         }
         settings.provider = p;
     }
@@ -354,7 +395,7 @@ pub async fn update_settings(
             }
             return err_resp(
                 StatusCode::BAD_REQUEST,
-                "이 제공자는 서버 주소(Base URL)를 바꿀 수 없습니다.",
+                crate::i18n::tr("이 제공자는 서버 주소(Base URL)를 바꿀 수 없습니다.", "This provider's server address (Base URL) can't be changed."),
             );
         }
         let new_val = if trimmed.is_empty() {
@@ -418,7 +459,7 @@ pub async fn update_settings(
             err_resp(StatusCode::SERVICE_UNAVAILABLE, crate::config::settings_busy_msg())
         }
         Ok(Err(crate::config::SaveError::Other(msg))) => err_resp(StatusCode::BAD_REQUEST, msg),
-        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "설정 저장 중 오류가 발생했습니다."),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::i18n::tr("설정 저장 중 오류가 발생했습니다.", "Something went wrong while saving settings.")),
     }
 }
 
@@ -435,7 +476,7 @@ fn stream_error_message(v: &Value) -> Option<String> {
             .and_then(|m| m.as_str())
             .filter(|m| !m.trim().is_empty())
             .map(|m| m.to_string())
-            .or_else(|| Some("알 수 없는 오류".into())),
+            .or_else(|| Some(crate::i18n::tr("알 수 없는 오류", "Unknown error").into())),
         _ => None,
     }
 }
@@ -465,12 +506,12 @@ fn extract_error_detail(body: &[u8]) -> Option<String> {
 
 fn map_http_error(status: u16) -> String {
     match status {
-        401 => "API 키가 유효하지 않거나 인증에 실패했습니다. 설정에서 API 키를 확인해 주세요.".into(),
-        403 => "해당 모델 또는 API에 접근할 권한이 없습니다. 계정 권한과 요금제를 확인해 주세요.".into(),
-        404 => "요청한 모델을 찾을 수 없습니다. 설정에서 모델 이름이 올바른지 확인해 주세요.".into(),
-        429 => "요청 한도(Rate Limit)를 초과했습니다. 잠시 후 다시 시도하거나 할당량을 확인해 주세요.".into(),
-        500..=599 => format!("AI 서버 일시적 오류가 발생했습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."),
-        _ => format!("AI 요청이 거부되었습니다 (HTTP {status}). 모델 이름과 설정을 확인해 주세요."),
+        401 => crate::i18n::tr("API 키가 유효하지 않거나 인증에 실패했습니다. 설정에서 API 키를 확인해 주세요.", "The API key is invalid or authentication failed. Check the API key in Settings.").into(),
+        403 => crate::i18n::tr("해당 모델 또는 API에 접근할 권한이 없습니다. 계정 권한과 요금제를 확인해 주세요.", "You don't have access to this model or API. Check your account permissions and plan.").into(),
+        404 => crate::i18n::tr("요청한 모델을 찾을 수 없습니다. 설정에서 모델 이름이 올바른지 확인해 주세요.", "The requested model wasn't found. Check the model name in Settings.").into(),
+        429 => crate::i18n::tr("요청 한도(Rate Limit)를 초과했습니다. 잠시 후 다시 시도하거나 할당량을 확인해 주세요.", "The rate limit was exceeded. Try again in a moment or check your quota.").into(),
+        500..=599 => crate::tr!("AI 서버 일시적 오류가 발생했습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요.", "The AI server had a temporary error (HTTP {status}). Please try again in a moment."),
+        _ => crate::tr!("AI 요청이 거부되었습니다 (HTTP {status}). 모델 이름과 설정을 확인해 주세요.", "The AI request was rejected (HTTP {status}). Check the model name and settings."),
     }
 }
 
@@ -487,7 +528,7 @@ async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8>
 }
 
 pub(crate) fn retry_status(n: u32) -> String {
-    format!("AI 서버가 붐벼 다시 시도하는 중… ({n}/2)")
+    crate::tr!("AI 서버가 붐벼 다시 시도하는 중… ({n}/2)", "The AI server is busy, retrying… ({n}/2)")
 }
 
 /// Wait before retry number `attempt + 1` (attempt starts at 0); only 502/503/504, at most 2 retries.
@@ -505,9 +546,9 @@ pub(crate) fn search_error_hint(status: u16, body_detail: &str, web_search: bool
     }
     let d = body_detail.to_lowercase();
     if ["search", "grounding", "tool"].iter().any(|k| d.contains(k)) {
-        Some(SEARCH_DENIED_MSG)
+        Some(search_denied_msg())
     } else if matches!(status, 403 | 429) {
-        Some(SEARCH_OFF_HINT)
+        Some(search_off_hint())
     } else {
         None
     }
@@ -523,16 +564,16 @@ fn final_error_message(
     web_search: bool,
 ) -> String {
     let hint = search_error_hint(status, detail.unwrap_or(""), web_search);
-    let mut msg = if hint == Some(SEARCH_DENIED_MSG) { SEARCH_DENIED_MSG.to_string() } else { base_msg };
+    let mut msg = if hint == Some(search_denied_msg()) { search_denied_msg().to_string() } else { base_msg };
     if (500..=599).contains(&status) && free && provider == "gemini" {
         msg.push('\n');
-        msg.push_str(FREE_503_HINT);
+        msg.push_str(free_503_hint());
     }
     if let Some(d) = detail {
-        msg.push_str(&format!("\n(AI 서버 메시지: {d})"));
+        msg.push_str(&crate::tr!("\n(AI 서버 메시지: {d})", "\n(AI server message: {d})"));
     }
-    if hint == Some(SEARCH_OFF_HINT) {
-        msg.push_str(SEARCH_OFF_HINT);
+    if hint == Some(search_off_hint()) {
+        msg.push_str(search_off_hint());
     }
     msg
 }
@@ -549,7 +590,7 @@ async fn read_error_detail(resp: reqwest::Response) -> Option<String> {
 async fn http_error_message(resp: reqwest::Response) -> String {
     let base = map_http_error(resp.status().as_u16());
     match read_error_detail(resp).await {
-        Some(detail) => format!("{base}\n(AI 서버 메시지: {detail})"),
+        Some(detail) => crate::tr!("{base}\n(AI 서버 메시지: {detail})", "{base}\n(AI server message: {detail})"),
         None => base,
     }
 }
@@ -565,19 +606,19 @@ async fn get_json(builder: reqwest::RequestBuilder, label: &str) -> Result<Value
         .await
         .map_err(|e| {
             let msg = if e.is_timeout() {
-                format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")
+                crate::tr!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "{label} isn't responding. Please try again in a moment.")
             } else {
-                format!("{label} 서버에 연결할 수 없습니다.")
+                crate::tr!("{label} 서버에 연결할 수 없습니다.", "Can't connect to {label}.")
             };
             err_resp(StatusCode::BAD_GATEWAY, msg)
         })?;
     if !resp.status().is_success() {
         let detail = http_error_message(resp).await;
-        return Err(err_resp(StatusCode::BAD_GATEWAY, format!("모델 목록 조회 실패: {detail}")));
+        return Err(err_resp(StatusCode::BAD_GATEWAY, crate::tr!("모델 목록 조회 실패: {detail}", "Couldn't load the model list: {detail}")));
     }
     resp.json()
         .await
-        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "응답 파싱 실패"))
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, crate::i18n::tr("응답 파싱 실패", "Couldn't read the response.")))
 }
 
 fn ids_from(data: &Value, list_key: &str, id_key: &str) -> Vec<String> {
@@ -599,7 +640,7 @@ pub async fn fetch_live_models(
     let settings = state.config.load();
     let provider = req.provider.trim().to_lowercase();
     if !KNOWN_PROVIDERS.contains(&provider.as_str()) {
-        return err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다.");
+        return err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("지원하지 않는 제공자입니다.", "That provider isn't supported."));
     }
     let raw_key = req.api_key.unwrap_or_default().trim().to_string();
     let saved_key = settings
@@ -635,7 +676,7 @@ pub async fn fetch_live_models(
     if !BASE_URL_PROVIDERS.contains(&provider.as_str()) && api_key.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
-            format!("'{}' API 키를 먼저 입력한 뒤 목록을 불러와 주세요.", provider),
+            crate::tr!("'{}' API 키를 먼저 입력한 뒤 목록을 불러와 주세요.", "Enter the '{}' API key first, then load the list.", provider),
         );
     }
 
@@ -723,7 +764,7 @@ pub async fn fetch_live_models(
             "custom" => {
                 let raw = if !req_base.is_empty() { req_base.clone() } else { saved_base.clone() };
                 if raw.is_empty() {
-                    return Err(err_resp(StatusCode::BAD_REQUEST, CUSTOM_BASE_REQUIRED));
+                    return Err(err_resp(StatusCode::BAD_REQUEST, custom_base_required()));
                 }
                 let base = validate_base_async(raw, true).await?;
                 let pinned = pinned_client(&base).map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
@@ -734,7 +775,7 @@ pub async fn fetch_live_models(
                 let data = get_json(builder, "Custom").await?;
                 models.extend(ids_from(&data, "data", "id"));
             }
-            _ => return Err(err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다.")),
+            _ => return Err(err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("지원하지 않는 제공자입니다.", "That provider isn't supported."))),
         }
         Ok(())
     }
@@ -816,11 +857,15 @@ struct LlmTarget {
     web_search: bool,
 }
 
-pub(crate) const FREE_BLOCK_MSG: &str =
-    "무료 API에서는 웹 검색을 쓸 수 없습니다. 설정에서 '무료 키' 표시를 끄거나 유료 키를 쓰세요.";
+pub(crate) fn free_block_msg() -> &'static str {
+    crate::i18n::tr(
+        "무료 API에서는 웹 검색을 쓸 수 없습니다. 설정에서 '무료 키' 표시를 끄거나 유료 키를 쓰세요.",
+        "Web search isn't available on a free API. Turn off the \"free key\" mark in Settings or use a paid key.",
+    )
+}
 
 fn unsupported_msg(label: &str) -> String {
-    format!("지금 고른 AI({label})는 이 앱에서 웹 검색을 지원하지 않습니다.")
+    crate::tr!("지금 고른 AI({label})는 이 앱에서 웹 검색을 지원하지 않습니다.", "The AI you picked ({label}) doesn't support web search in this app.")
 }
 
 pub(crate) fn provider_label(provider: &str) -> &'static str {
@@ -830,7 +875,7 @@ pub(crate) fn provider_label(provider: &str) -> &'static str {
         "anthropic" => "Claude",
         "openrouter" => "OpenRouter",
         "ollama" => "Ollama",
-        _ => "사용자 지정",
+        _ => crate::i18n::tr("사용자 지정", "Custom"),
     }
 }
 
@@ -839,7 +884,7 @@ pub(crate) fn web_search_block(provider: &str, free: bool) -> Option<String> {
     if !WEB_SEARCH_PROVIDERS.contains(&provider) {
         Some(unsupported_msg(provider_label(provider)))
     } else if free {
-        Some(FREE_BLOCK_MSG.to_string())
+        Some(free_block_msg().to_string())
     } else {
         None
     }
@@ -857,18 +902,18 @@ async fn resolve_target(
         .trim()
         .to_string();
     if full_model.is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "설정에서 사용할 모델을 지정해 주세요."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("설정에서 사용할 모델을 지정해 주세요.", "Choose a model to use in Settings.")));
     }
     let (provider, mut model_id) = route_model(&full_model, &settings.provider);
     if !KNOWN_PROVIDERS.contains(&provider.as_str()) {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "지원하지 않는 제공자입니다. 설정을 확인해 주세요."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("지원하지 않는 제공자입니다. 설정을 확인해 주세요.", "That provider isn't supported. Check your settings.")));
     }
     if model_id.is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "설정에서 사용할 모델을 지정해 주세요."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("설정에서 사용할 모델을 지정해 주세요.", "Choose a model to use in Settings.")));
     }
     if provider == "gemini" {
         model_id = normalize_gemini_model(&model_id).ok_or_else(|| {
-            err_resp(StatusCode::BAD_REQUEST, "Gemini 모델 이름에 사용할 수 없는 문자가 있습니다.")
+            err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("Gemini 모델 이름에 사용할 수 없는 문자가 있습니다.", "The Gemini model name contains characters that aren't allowed."))
         })?;
     }
 
@@ -889,7 +934,7 @@ async fn resolve_target(
     if !BASE_URL_PROVIDERS.contains(&provider.as_str()) && api_key.is_empty() {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
-            format!("설정창에서 '{}' API 키를 먼저 입력해 주세요.", provider),
+            crate::tr!("설정창에서 '{}' API 키를 먼저 입력해 주세요.", "Enter the '{}' API key in Settings first.", provider),
         ));
     }
 
@@ -902,7 +947,7 @@ async fn resolve_target(
         "custom" => {
             let raw = settings.base_for("custom");
             if raw.is_empty() {
-                return Err(err_resp(StatusCode::BAD_REQUEST, CUSTOM_BASE_REQUIRED));
+                return Err(err_resp(StatusCode::BAD_REQUEST, custom_base_required()));
             }
             Some(validate_base_async(raw, true).await?)
         }
@@ -947,7 +992,7 @@ impl LineBuffer {
         self.buf.drain(..consumed);
         if self.buf.len() > MAX_LINE_BYTES {
             self.buf.clear();
-            return Err("AI 서버 응답 형식이 올바르지 않습니다.");
+            return Err(crate::i18n::tr("AI 서버 응답 형식이 올바르지 않습니다.", "The AI server's response format is invalid."));
         }
         Ok(out)
     }
@@ -1025,10 +1070,10 @@ pub(crate) fn search_footer(
         return None;
     }
     if search_error {
-        return Some(format!("\n\n> {SEARCH_DENIED_MSG}"));
+        return Some(format!("\n\n> {}", search_denied_msg()));
     }
     if !used {
-        return Some(format!("\n\n{NO_SEARCH_LINE}"));
+        return Some(format!("\n\n{}", no_search_line()));
     }
     let mut seen: Vec<String> = Vec::new();
     let mut links: Vec<String> = Vec::new();
@@ -1052,10 +1097,10 @@ pub(crate) fn search_footer(
     }
     let mut parts: Vec<String> = Vec::new();
     if !links.is_empty() {
-        parts.push(format!("출처: {}", links.join(", ")));
+        parts.push(format!("{}: {}", crate::i18n::tr("출처", "Sources"), links.join(", ")));
     }
     if !qs.is_empty() {
-        parts.push(format!("검색어: {}", qs.join(", ")));
+        parts.push(format!("{}: {}", crate::i18n::tr("검색어", "Searches"), qs.join(", ")));
     }
     if parts.is_empty() {
         return None;
@@ -1073,8 +1118,9 @@ fn sse_data(line: &str) -> Option<Value> {
 }
 
 fn mid_stream_error(msg: &str) -> StreamEvent {
-    StreamEvent::Error(format!(
+    StreamEvent::Error(crate::tr!(
         "AI 서버가 답변 중 오류를 보냈습니다: {}",
+        "The AI server sent an error while answering: {}",
         short_text(msg, 300)
     ))
 }
@@ -1086,8 +1132,9 @@ pub(crate) fn parse_gemini_line(line: &str, out: &mut Vec<StreamEvent>) {
         return;
     }
     if let Some(reason) = v.pointer("/promptFeedback/blockReason").and_then(|r| r.as_str()) {
-        out.push(StreamEvent::Error(format!(
-            "질문이 AI 안전 정책에 의해 차단되었습니다 (사유: {reason}). 질문을 바꿔 다시 시도해 주세요."
+        out.push(StreamEvent::Error(crate::tr!(
+            "질문이 AI 안전 정책에 의해 차단되었습니다 (사유: {reason}). 질문을 바꿔 다시 시도해 주세요.",
+            "The question was blocked by the AI safety policy (reason: {reason}). Please rephrase it and try again."
         )));
         return;
     }
@@ -1120,9 +1167,9 @@ pub(crate) fn parse_gemini_line(line: &str, out: &mut Vec<StreamEvent>) {
         }
     }
     match v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
-        Some("MAX_TOKENS") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
+        Some("MAX_TOKENS") => out.push(StreamEvent::Notice(truncated_notice())),
         Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY") => {
-            out.push(StreamEvent::Notice(SAFETY_NOTICE))
+            out.push(StreamEvent::Notice(safety_notice()))
         }
         _ => {}
     }
@@ -1159,9 +1206,9 @@ pub(crate) fn parse_anthropic_line(line: &str, out: &mut Vec<StreamEvent>) {
             _ => {}
         },
         Some("message_delta") => match v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
-            Some("max_tokens") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
-            Some("refusal") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
-            Some("pause_turn") => out.push(StreamEvent::Notice(PAUSE_NOTICE)),
+            Some("max_tokens") => out.push(StreamEvent::Notice(truncated_notice())),
+            Some("refusal") => out.push(StreamEvent::Notice(safety_notice())),
+            Some("pause_turn") => out.push(StreamEvent::Notice(pause_notice())),
             _ => {}
         },
         _ => {}
@@ -1196,8 +1243,8 @@ pub(crate) fn parse_openai_line(line: &str, out: &mut Vec<StreamEvent>) {
         }
     }
     match v.pointer("/choices/0/finish_reason").and_then(|x| x.as_str()) {
-        Some("length") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
-        Some("content_filter") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
+        Some("length") => out.push(StreamEvent::Notice(truncated_notice())),
+        Some("content_filter") => out.push(StreamEvent::Notice(safety_notice())),
         _ => {}
     }
 }
@@ -1220,7 +1267,7 @@ pub(crate) fn parse_ollama_line(line: &str, out: &mut Vec<StreamEvent>) {
     if v.get("done").and_then(|d| d.as_bool()) == Some(true)
         && v.get("done_reason").and_then(|d| d.as_str()) == Some("length")
     {
-        out.push(StreamEvent::Notice(TRUNCATED_NOTICE));
+        out.push(StreamEvent::Notice(truncated_notice()));
     }
 }
 
@@ -1274,9 +1321,9 @@ async fn send_request(
             r = tokio::time::timeout(wait, builder.send()) => r,
         };
         let resp = match sent {
-            Err(_) => return Err(format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")),
-            Ok(Err(e)) if e.is_connect() => return Err(format!("{label} 서버에 연결할 수 없습니다.")),
-            Ok(Err(_)) => return Err(format!("{label} 서버와 통신하지 못했습니다.")),
+            Err(_) => return Err(crate::tr!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "{label} isn't responding. Please try again in a moment.")),
+            Ok(Err(e)) if e.is_connect() => return Err(crate::tr!("{label} 서버에 연결할 수 없습니다.", "Can't connect to {label}.")),
+            Ok(Err(_)) => return Err(crate::tr!("{label} 서버와 통신하지 못했습니다.", "Couldn't communicate with {label}.")),
             Ok(Ok(r)) => r,
         };
         if resp.status().is_success() {
@@ -1328,9 +1375,9 @@ fn end_of_stream(
 ) -> Result<Option<String>, String> {
     if !got_answer && !sent_notice {
         if web_search && search.error {
-            return Err(SEARCH_DENIED_MSG.into());
+            return Err(search_denied_msg().into());
         }
-        return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
+        return Err(crate::i18n::tr("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.", "The AI sent an empty answer. Check the model name or try again in a moment.").into());
     }
     Ok(search_footer(web_search, search.used, search.error, &search.sources, &search.queries))
 }
@@ -1401,10 +1448,10 @@ async fn pump_stream(
         };
         let chunk = match next {
             Err(_) => {
-                return Err("AI 서버의 응답이 너무 오래 멈춰 있어 연결을 끊었습니다. 잠시 후 다시 시도해 주세요.".into())
+                return Err(crate::i18n::tr("AI 서버의 응답이 너무 오래 멈춰 있어 연결을 끊었습니다. 잠시 후 다시 시도해 주세요.", "The AI server stopped responding for too long, so the connection was closed. Please try again in a moment.").into())
             }
             Ok(Ok(None)) => break,
-            Ok(Err(_)) => return Err("스트림 수신 중 연결이 끊겼습니다.".into()),
+            Ok(Err(_)) => return Err(crate::i18n::tr("스트림 수신 중 연결이 끊겼습니다.", "The connection dropped while receiving the stream.").into()),
             Ok(Ok(Some(b))) => b,
         };
         for line in lines.push(&chunk)? {
@@ -1544,7 +1591,7 @@ async fn run_provider_stream(
                 "openrouter" => "https://openrouter.ai/api/v1/chat/completions".to_string(),
                 "custom" => match &target.base {
                     Some(base) => format!("{}/chat/completions", base.url),
-                    None => return Err(CUSTOM_BASE_REQUIRED.into()),
+                    None => return Err(custom_base_required().into()),
                 },
                 _ => "https://api.openai.com/v1/chat/completions".to_string(),
             };
@@ -1573,16 +1620,16 @@ pub(crate) fn normalize_messages(msgs: &[ChatMessage]) -> Result<Vec<(String, St
     let mut out: Vec<(String, String)> = Vec::with_capacity(msgs.len());
     for m in msgs {
         if m.role != "user" && m.role != "assistant" {
-            return Err("허용되지 않은 메시지 역할입니다.".into());
+            return Err(crate::i18n::tr("허용되지 않은 메시지 역할입니다.", "That message role isn't allowed.").into());
         }
         if m.content.trim().is_empty() {
             if m.role == "assistant" {
                 continue;
             }
-            return Err("메시지를 입력해 주세요.".into());
+            return Err(crate::i18n::tr("메시지를 입력해 주세요.", "Please enter a message.").into());
         }
         if m.content.len() > MAX_MESSAGE_BYTES {
-            return Err("메시지 길이가 허용 범위를 초과했습니다.".into());
+            return Err(crate::i18n::tr("메시지 길이가 허용 범위를 초과했습니다.", "The message is too long.").into());
         }
         match out.last_mut() {
             Some((role, content)) if *role == m.role => {
@@ -1599,7 +1646,7 @@ pub(crate) fn normalize_messages(msgs: &[ChatMessage]) -> Result<Vec<(String, St
         out.remove(0);
     }
     if out.is_empty() {
-        return Err("메시지를 입력해 주세요.".into());
+        return Err(crate::i18n::tr("메시지를 입력해 주세요.", "Please enter a message.").into());
     }
     Ok(out)
 }
@@ -1623,9 +1670,10 @@ pub async fn chat_stream(
     if let Some(ctx) = req.note_context {
         if !ctx.trim().is_empty() {
             let excerpt: String = ctx.chars().take(8000).collect();
-            let title = req.note_title.unwrap_or_else(|| "현재 노트".into());
-            system_content.push_str(&format!(
-                "\n\n[사용자가 현재 보고 있는 마크다운 노트: {title}]\n```markdown\n{excerpt}\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요."
+            let title = req.note_title.unwrap_or_else(|| crate::i18n::tr("현재 노트", "Current note").into());
+            system_content.push_str(&crate::tr!(
+                "\n\n[사용자가 현재 보고 있는 마크다운 노트: {title}]\n```markdown\n{excerpt}\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요.",
+                "\n\n[Markdown note the user is currently viewing: {title}]\n```markdown\n{excerpt}\n```\nUse this note's context when helpful. Answer in the language the user asked in."
             ));
         }
     }
@@ -1633,15 +1681,29 @@ pub async fn chat_stream(
     spawn_sse_stream(state, target, system_content, clean_msgs)
 }
 
+pub(crate) fn followup_system_prompt(l: crate::i18n::Lang, style_guide: &str) -> String {
+    use crate::i18n::tr_for;
+    format!(
+        "{} {} {}",
+        tr_for(
+            l,
+            "당신은 사용자의 마크다운 학습 노트를 보강해 주는 전문 튜터입니다.",
+            "You are an expert tutor who enriches the user's Markdown study notes."
+        ),
+        style_guide,
+        tr_for(l, "사용자가 질문한 언어로 답해 주세요.", "Answer in the language the user asked in.")
+    )
+}
+
 pub async fn followup_stream(
     State(state): State<Arc<AppState>>,
     Json(req): Json<FollowUpStreamRequest>,
 ) -> Response {
     if req.selected_text.trim().is_empty() || req.question.trim().is_empty() {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "질문과 선택 구절이 필요합니다.");
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, crate::i18n::tr("질문과 선택 구절이 필요합니다.", "A question and a selected passage are required."));
     }
     if req.selected_text.len() > MAX_MESSAGE_BYTES || req.question.len() > MAX_MESSAGE_BYTES {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "메시지 길이가 허용 범위를 초과했습니다.");
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, crate::i18n::tr("메시지 길이가 허용 범위를 초과했습니다.", "The message is too long."));
     }
     let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
         Ok(t) => t,
@@ -1649,18 +1711,23 @@ pub async fn followup_stream(
     };
 
     let style_guide = if req.insert_mode == "footnote" {
-        "이 답변은 마크다운 문서의 각주(주석)로 삽입될 예정입니다. 핵심 개념과 의미를 2~4문장 이내로 간결하고 명확하게 설명해 주세요. 불필요한 인사말이나 제목(#) 없이 본문 설명만 바로 작성해 주세요."
+        crate::i18n::tr(
+            "이 답변은 마크다운 문서의 각주(주석)로 삽입될 예정입니다. 핵심 개념과 의미를 2~4문장 이내로 간결하고 명확하게 설명해 주세요. 불필요한 인사말이나 제목(#) 없이 본문 설명만 바로 작성해 주세요.",
+            "This answer will be inserted as a footnote in a Markdown document. Explain the key idea and its meaning clearly in 2-4 sentences. Skip any greeting or heading (#) and write only the explanation.",
+        )
     } else {
-        "이 답변은 마크다운 문서에서 선택한 문단 바로 아래에 보충 설명으로 삽입될 예정입니다. 불필요한 인사말 없이 핵심 내용을 깔끔한 마크다운(요약, 예시, 필요시 코드/표)으로 정리해 주세요."
+        crate::i18n::tr(
+            "이 답변은 마크다운 문서에서 선택한 문단 바로 아래에 보충 설명으로 삽입될 예정입니다. 불필요한 인사말 없이 핵심 내용을 깔끔한 마크다운(요약, 예시, 필요시 코드/표)으로 정리해 주세요.",
+            "This answer will be inserted as a supplementary explanation right below the selected paragraph in a Markdown document. Skip any greeting and organize the key points as clean Markdown (a summary, examples, and code or a table if useful).",
+        )
     };
 
-    let system_prompt = format!(
-        "당신은 사용자의 마크다운 학습 노트를 보강해 주는 전문 튜터입니다. {style_guide}"
-    );
+    let system_prompt = followup_system_prompt(crate::i18n::current(), style_guide);
     let ctx_excerpt: String = req.surrounding_context.chars().take(2500).collect();
-    let user_prompt = format!(
+    let user_prompt = crate::tr!(
         "노트 제목: {}\n\n[선택한 단어/문장]\n{}\n\n[주변 문맥]\n{}\n\n[추가 질문]\n{}",
-        req.note_title.unwrap_or_else(|| "제목 없음".into()),
+        "Note title: {}\n\n[Selected word/sentence]\n{}\n\n[Surrounding context]\n{}\n\n[Follow-up question]\n{}",
+        req.note_title.unwrap_or_else(|| crate::i18n::tr("제목 없음", "Untitled").into()),
         req.selected_text,
         ctx_excerpt,
         req.question
@@ -1672,6 +1739,27 @@ pub async fn followup_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn followup_prompt_has_language_sentence_in_both_languages() {
+        use crate::i18n::Lang;
+        assert_eq!(
+            followup_system_prompt(Lang::Ko, "X"),
+            "당신은 사용자의 마크다운 학습 노트를 보강해 주는 전문 튜터입니다. X 사용자가 질문한 언어로 답해 주세요."
+        );
+        assert_eq!(
+            followup_system_prompt(Lang::En, "X"),
+            "You are an expert tutor who enriches the user's Markdown study notes. X Answer in the language the user asked in."
+        );
+    }
+
+    #[test]
+    fn english_notice_text() {
+        assert_eq!(
+            pause_notice_for(crate::i18n::Lang::En),
+            "\n\n(The search ran long and the answer stopped partway. Please ask again.)"
+        );
+    }
 
     #[test]
     fn retry_delay_rules() {
@@ -1688,14 +1776,14 @@ mod tests {
 
     #[test]
     fn search_error_hint_rules() {
-        assert_eq!(search_error_hint(400, "web search not enabled", true), Some(SEARCH_DENIED_MSG));
-        assert_eq!(search_error_hint(402, "web search plugin needs credits", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(400, "web search not enabled", true), Some(search_denied_msg()));
+        assert_eq!(search_error_hint(402, "web search plugin needs credits", true), Some(search_denied_msg()));
         assert_eq!(search_error_hint(400, "bad request", true), None);
         assert_eq!(search_error_hint(402, "no credits", true), None);
         assert_eq!(search_error_hint(400, "web search not enabled", false), None);
-        assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(SEARCH_DENIED_MSG));
-        assert_eq!(search_error_hint(429, "Tool use quota", true), Some(SEARCH_DENIED_MSG));
-        assert_eq!(search_error_hint(429, "quota exceeded", true), Some(SEARCH_OFF_HINT));
+        assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(search_denied_msg()));
+        assert_eq!(search_error_hint(429, "Tool use quota", true), Some(search_denied_msg()));
+        assert_eq!(search_error_hint(429, "quota exceeded", true), Some(search_off_hint()));
         assert_eq!(search_error_hint(429, "quota exceeded", false), None);
         assert_eq!(search_error_hint(500, "search", true), None);
     }
@@ -1711,18 +1799,18 @@ mod tests {
         let base = map_http_error(503);
         assert_eq!(
             final_error_message(503, base.clone(), None, "gemini", true, false),
-            format!("{base}\n{FREE_503_HINT}")
+            format!("{base}\n{}", free_503_hint())
         );
         assert_eq!(final_error_message(503, base.clone(), None, "gemini", false, false), base);
         assert_eq!(final_error_message(503, base.clone(), None, "openai", true, false), base);
         let b429 = map_http_error(429);
         assert_eq!(
             final_error_message(429, b429.clone(), Some("quota exceeded"), "gemini", false, true),
-            format!("{b429}\n(AI 서버 메시지: quota exceeded){SEARCH_OFF_HINT}")
+            format!("{b429}\n(AI 서버 메시지: quota exceeded){}", search_off_hint())
         );
         assert_eq!(
             final_error_message(403, map_http_error(403), Some("Search grounding is not supported"), "gemini", false, true),
-            format!("{SEARCH_DENIED_MSG}\n(AI 서버 메시지: Search grounding is not supported)")
+            format!("{}\n(AI 서버 메시지: Search grounding is not supported)", search_denied_msg())
         );
         assert_eq!(final_error_message(429, b429.clone(), Some("x"), "gemini", false, false), format!("{b429}\n(AI 서버 메시지: x)"));
     }
@@ -1800,7 +1888,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["detail"], DNS_TIMEOUT_MSG);
+        assert_eq!(v["detail"], dns_timeout_msg());
         assert!(with_dns_timeout(Duration::from_secs(1), async { Ok::<_, Response>(7) }).await.is_ok());
     }
 
@@ -1960,7 +2048,7 @@ mod tests {
         parse_openai_line("data: [DONE]", &mut ev);
         parse_openai_line(r#"data: {"error":{"message":"quota"}}"#, &mut ev);
         assert_eq!(ev[0], StreamEvent::Delta("hi".into()));
-        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert_eq!(ev[1], StreamEvent::Notice(truncated_notice()));
         assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("quota")));
         assert_eq!(ev.len(), 3);
 
@@ -1971,10 +2059,10 @@ mod tests {
         parse_anthropic_line("event: ping", &mut ev);
         let mut pv = Vec::new();
         parse_anthropic_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#, &mut pv);
-        assert_eq!(pv, vec![StreamEvent::Notice(PAUSE_NOTICE)]);
-        assert_eq!(PAUSE_NOTICE, "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)");
+        assert_eq!(pv, vec![StreamEvent::Notice(pause_notice())]);
+        assert_eq!(pause_notice(), "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)");
         assert_eq!(ev[0], StreamEvent::Delta("a".into()));
-        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert_eq!(ev[1], StreamEvent::Notice(truncated_notice()));
         assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("Overloaded")));
 
         let mut ev = Vec::new();
@@ -1982,16 +2070,16 @@ mod tests {
         parse_gemini_line(r#"data: {"promptFeedback":{"blockReason":"SAFETY"}}"#, &mut ev);
         parse_gemini_line(r#"data: {"candidates":[{"finishReason":"SAFETY"}]}"#, &mut ev);
         assert_eq!(ev[0], StreamEvent::Delta("x".into()));
-        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert_eq!(ev[1], StreamEvent::Notice(truncated_notice()));
         assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("SAFETY")));
-        assert_eq!(ev[3], StreamEvent::Notice(SAFETY_NOTICE));
+        assert_eq!(ev[3], StreamEvent::Notice(safety_notice()));
 
         let mut ev = Vec::new();
         parse_ollama_line(r#"{"message":{"role":"assistant","content":"o"},"done":false}"#, &mut ev);
         parse_ollama_line(r#"{"done":true,"done_reason":"length","message":{"content":""}}"#, &mut ev);
         parse_ollama_line(r#"{"error":"model not found"}"#, &mut ev);
         assert_eq!(ev[0], StreamEvent::Delta("o".into()));
-        assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
+        assert_eq!(ev[1], StreamEvent::Notice(truncated_notice()));
         assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("model not found")));
     }
 
@@ -2023,7 +2111,7 @@ mod tests {
 
     #[test]
     fn web_search_block_rules() {
-        assert_eq!(web_search_block("gemini", true).as_deref(), Some(FREE_BLOCK_MSG));
+        assert_eq!(web_search_block("gemini", true).as_deref(), Some(free_block_msg()));
         let m = web_search_block("openai", false).unwrap();
         assert_eq!(m, unsupported_msg("OpenAI"));
         assert!(m.contains("OpenAI"));
@@ -2111,12 +2199,12 @@ mod tests {
         );
         assert_eq!(
             search_footer(true, false, false, &[], &[]),
-            Some(format!("\n\n{NO_SEARCH_LINE}"))
+            Some(format!("\n\n{}", no_search_line()))
         );
-        assert_eq!(NO_SEARCH_LINE, "(이번 답은 웹 검색 없이 작성되었습니다)");
+        assert_eq!(no_search_line(), "(이번 답은 웹 검색 없이 작성되었습니다)");
         assert_eq!(
             search_footer(true, false, true, &[], &[]),
-            Some(format!("\n\n> {SEARCH_DENIED_MSG}"))
+            Some(format!("\n\n> {}", search_denied_msg()))
         );
         assert_eq!(
             search_footer(true, true, false, &[src("A", "https://a.com")], &["a".to_string(), "b".to_string()]),
@@ -2156,13 +2244,13 @@ mod tests {
     fn end_of_stream_decisions() {
         let mut st = SearchState::default();
         st.error = true;
-        assert_eq!(end_of_stream(false, false, true, &st), Err(SEARCH_DENIED_MSG.to_string()));
+        assert_eq!(end_of_stream(false, false, true, &st), Err(search_denied_msg().to_string()));
         let empty = SearchState::default();
         assert!(end_of_stream(false, false, true, &empty).unwrap_err().contains("빈 답변"));
         assert!(end_of_stream(false, false, false, &st).unwrap_err().contains("빈 답변"));
         assert_eq!(
             end_of_stream(true, false, true, &empty).unwrap(),
-            Some(format!("\n\n{NO_SEARCH_LINE}"))
+            Some(format!("\n\n{}", no_search_line()))
         );
     }
 

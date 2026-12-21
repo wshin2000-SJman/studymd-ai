@@ -644,7 +644,7 @@ pub(crate) fn check_notes_dir_policy(
         }
     }
     if normal_parts.len() == 1 && PROFILE_ROOT_DIRS.contains(&first.as_str()) {
-        return Err(crate::tr!("사용자 폴더 전체(또는 드라이브 목록 폴더)는 노트 폴더로 지정할 수 없습니다.", "The whole Users folder (or a drive's profile list folder) can't be used as the notes folder."));
+        return Err(crate::tr!("사용자 폴더 전체(또는 드라이브 목록 폴더)는 노트 폴더로 지정할 수 없습니다.", "The Users folder itself (or a drive's profile list folder) can't be used as the notes folder."));
     }
     if let Some(home) = home {
         if is_same_or_ancestor(path, home) {

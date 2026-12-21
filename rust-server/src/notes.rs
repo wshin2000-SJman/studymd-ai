@@ -1039,7 +1039,7 @@ fn rename_via_temp(
     Ok(())
 }
 
-/// Plain Korean for the usual rename errors; anything else keeps the OS text.
+/// Friendly (language-aware) text for the usual rename errors; anything else keeps the OS text.
 fn rename_error_text(e: &std::io::Error) -> String {
     // Windows: PermissionDenied / 32 / 33 mean another program has the file open.
     if is_transient_lock(e) {
