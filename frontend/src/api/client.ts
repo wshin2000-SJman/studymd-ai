@@ -243,6 +243,7 @@ export async function updateSettings(payload: {
   provider_bases?: Record<string, string>;
   notes_dir?: string;
   system_prompt?: string;
+  free_keys?: Record<string, boolean>;
 }): Promise<AppSettings> {
   const res = await apiFetch('/api/settings', {
     method: 'PUT',
@@ -269,7 +270,8 @@ async function consumeSseStream(
   res: Response,
   onDelta: (chunk: string) => void,
   onDone: () => void,
-  onError: (err: string) => void
+  onError: (err: string) => void,
+  onStatus?: (msg: string) => void
 ): Promise<void> {
   if (!res.ok) {
     onError(await errorDetail(res));
@@ -310,6 +312,8 @@ async function consumeSseStream(
           const evt = JSON.parse(jsonStr);
           if (evt.type === 'delta' && typeof evt.content === 'string') {
             onDelta(evt.content);
+          } else if (evt.type === 'status' && typeof evt.message === 'string') {
+            onStatus?.(evt.message);
           } else if (evt.type === 'error') {
             onError(evt.message || 'AI 응답 중 오류가 발생했습니다.');
             return;
@@ -343,11 +347,13 @@ export async function streamChat(
     note_title?: string;
     note_context?: string;
     model?: string;
+    web_search?: boolean;
   },
   callbacks: {
     onDelta: (chunk: string) => void;
     onDone: () => void;
     onError: (err: string) => void;
+    onStatus?: (msg: string) => void;
   },
   signal?: AbortSignal
 ): Promise<void> {
@@ -358,7 +364,7 @@ export async function streamChat(
       body: JSON.stringify(params),
       signal,
     });
-    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError);
+    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError, callbacks.onStatus);
   } catch (err) {
     if ((err as Error).name === 'AbortError') {
       callbacks.onDone();
@@ -376,11 +382,13 @@ export async function streamFollowUp(
     note_title?: string;
     insert_mode: 'below' | 'footnote';
     model?: string;
+    web_search?: boolean;
   },
   callbacks: {
     onDelta: (chunk: string) => void;
     onDone: () => void;
     onError: (err: string) => void;
+    onStatus?: (msg: string) => void;
   },
   signal?: AbortSignal
 ): Promise<void> {
@@ -391,7 +399,7 @@ export async function streamFollowUp(
       body: JSON.stringify(params),
       signal,
     });
-    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError);
+    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError, callbacks.onStatus);
   } catch (err) {
     if ((err as Error).name === 'AbortError') {
       callbacks.onDone();
