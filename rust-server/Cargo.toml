@@ -1,7 +1,9 @@
 [package]
 name = "my-tiny-library"
-version = "1.0.0"
+version = "1.0.4"
 edition = "2021"
+rust-version = "1.100"
+publish = false
 
 [[bin]]
 name = "MyTinyLibrary"
