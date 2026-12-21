@@ -32,6 +32,10 @@ const DEFAULT_OLLAMA_BASE: &str = "http://localhost:11434";
 
 const TRUNCATED_NOTICE: &str = "\n\n> ⚠️ 답변이 길이 제한으로 잘렸습니다.";
 const SAFETY_NOTICE: &str = "\n\n> ⚠️ AI 안전 정책 때문에 답변이 중간에 멈췄습니다.";
+pub(crate) const NO_SEARCH_LINE: &str = "(이번 답은 웹 검색 없이 작성되었습니다)";
+pub(crate) const SEARCH_DENIED_MSG: &str =
+    "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.";
+const MAX_SOURCES: usize = 5;
 const CUSTOM_BASE_REQUIRED: &str = "Custom 주소(Base URL)를 먼저 입력해 주세요.";
 
 #[derive(Debug, Deserialize)]
@@ -880,6 +884,75 @@ pub(crate) enum StreamEvent {
     /// Shown to the user as text, but does not count as an answer.
     Notice(&'static str),
     Error(String),
+    /// A web page the provider consulted (collected for the footer, never shown inline).
+    Source { title: String, url: String },
+    SearchUsed,
+    SearchQuery(String),
+    SearchError,
+}
+
+/// Cleans one source for a markdown link. Returns None unless the URL is http(s).
+fn clean_source(title: &str, url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let safe_url = url.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
+    let cleaned: String = title
+        .chars()
+        .filter(|c| *c != '[' && *c != ']')
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let mut cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        cleaned = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| safe_url.clone());
+    }
+    Some((cleaned, safe_url))
+}
+
+/// The line(s) appended after the answer when web search was requested.
+pub(crate) fn search_footer(
+    web_search: bool,
+    used: bool,
+    search_error: bool,
+    sources: &[(String, String)],
+    queries: &[String],
+) -> Option<String> {
+    if !web_search {
+        return None;
+    }
+    if search_error {
+        return Some(format!("\n\n> {SEARCH_DENIED_MSG}"));
+    }
+    if !used {
+        return Some(format!("\n\n{NO_SEARCH_LINE}"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    for (title, url) in sources {
+        if links.len() >= MAX_SOURCES {
+            break;
+        }
+        let Some((t, u)) = clean_source(title, url) else { continue };
+        if seen.contains(&u) {
+            continue;
+        }
+        links.push(format!("[{t}]({u})"));
+        seen.push(u);
+    }
+    if links.is_empty() {
+        return None;
+    }
+    let mut out = format!("\n\n출처: {}", links.join(", "));
+    let qs: Vec<&str> = queries.iter().map(|q| q.trim()).filter(|q| !q.is_empty()).collect();
+    if !qs.is_empty() {
+        out.push_str(&format!("\n검색어: {}", qs.join(", ")));
+    }
+    Some(out)
 }
 
 fn sse_data(line: &str) -> Option<Value> {
@@ -921,6 +994,22 @@ pub(crate) fn parse_gemini_line(line: &str, out: &mut Vec<StreamEvent>) {
             }
         }
     }
+    if let Some(g) = v.pointer("/candidates/0/groundingMetadata") {
+        let queries = g.get("webSearchQueries").and_then(|q| q.as_array());
+        let chunks = g.get("groundingChunks").and_then(|c| c.as_array());
+        if queries.is_some_and(|q| !q.is_empty()) || chunks.is_some_and(|c| !c.is_empty()) {
+            out.push(StreamEvent::SearchUsed);
+        }
+        for q in queries.into_iter().flatten().filter_map(|q| q.as_str()) {
+            out.push(StreamEvent::SearchQuery(q.to_string()));
+        }
+        for c in chunks.into_iter().flatten() {
+            if let Some(url) = c.pointer("/web/uri").and_then(|u| u.as_str()) {
+                let title = c.pointer("/web/title").and_then(|t| t.as_str()).unwrap_or("");
+                out.push(StreamEvent::Source { title: title.to_string(), url: url.to_string() });
+            }
+        }
+    }
     match v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
         Some("MAX_TOKENS") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
         Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY") => {
@@ -944,6 +1033,22 @@ pub(crate) fn parse_anthropic_line(line: &str, out: &mut Vec<StreamEvent>) {
                 }
             }
         }
+        Some("content_block_start") => match v.pointer("/content_block/type").and_then(|t| t.as_str()) {
+            Some("server_tool_use") => out.push(StreamEvent::SearchUsed),
+            Some("web_search_tool_result") => match v.pointer("/content_block/content") {
+                Some(Value::Array(items)) => {
+                    for it in items {
+                        if let Some(url) = it.get("url").and_then(|u| u.as_str()) {
+                            let title = it.get("title").and_then(|t| t.as_str()).unwrap_or("");
+                            out.push(StreamEvent::Source { title: title.to_string(), url: url.to_string() });
+                        }
+                    }
+                }
+                Some(Value::Object(_)) => out.push(StreamEvent::SearchError),
+                _ => {}
+            },
+            _ => {}
+        },
         Some("message_delta") => match v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
             Some("max_tokens") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
             Some("refusal") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
@@ -962,6 +1067,22 @@ pub(crate) fn parse_openai_line(line: &str, out: &mut Vec<StreamEvent>) {
     if let Some(t) = v.pointer("/choices/0/delta/content").and_then(|x| x.as_str()) {
         if !t.is_empty() {
             out.push(StreamEvent::Delta(t.to_string()));
+        }
+    }
+    if let Some(anns) = v.pointer("/choices/0/delta/annotations").and_then(|a| a.as_array()) {
+        let mut any = false;
+        for a in anns {
+            if a.get("type").and_then(|t| t.as_str()) != Some("url_citation") {
+                continue;
+            }
+            if let Some(url) = a.pointer("/url_citation/url").and_then(|u| u.as_str()) {
+                if !any {
+                    out.push(StreamEvent::SearchUsed);
+                    any = true;
+                }
+                let title = a.pointer("/url_citation/title").and_then(|t| t.as_str()).unwrap_or("");
+                out.push(StreamEvent::Source { title: title.to_string(), url: url.to_string() });
+            }
         }
     }
     match v.pointer("/choices/0/finish_reason").and_then(|x| x.as_str()) {
@@ -1049,12 +1170,22 @@ async fn send_request(
     Ok(Some(resp))
 }
 
+/// Web-search facts gathered while streaming; turned into the footer at the end.
+#[derive(Default)]
+struct SearchState {
+    sources: Vec<(String, String)>,
+    queries: Vec<String>,
+    used: bool,
+    error: bool,
+}
+
 /// Emits parsed events. Returns `Ok(false)` when the client went away.
 async fn emit_events(
     events: &mut Vec<StreamEvent>,
     tx: &SseSender,
     got_answer: &mut bool,
     sent_notice: &mut bool,
+    search: &mut SearchState,
 ) -> Result<bool, String> {
     for ev in events.drain(..) {
         let text = match ev {
@@ -1062,6 +1193,22 @@ async fn emit_events(
             StreamEvent::Delta(t) => {
                 *got_answer = true;
                 t
+            }
+            StreamEvent::Source { title, url } => {
+                search.sources.push((title, url));
+                continue;
+            }
+            StreamEvent::SearchQuery(q) => {
+                search.queries.push(q);
+                continue;
+            }
+            StreamEvent::SearchUsed => {
+                search.used = true;
+                continue;
+            }
+            StreamEvent::SearchError => {
+                search.error = true;
+                continue;
             }
             StreamEvent::Notice(n) => {
                 if *sent_notice {
@@ -1084,7 +1231,9 @@ async fn pump_stream(
     idle: Duration,
     tx: &SseSender,
     parse: fn(&str, &mut Vec<StreamEvent>),
+    web_search: bool,
 ) -> Result<(), String> {
+    let mut search = SearchState::default();
     let mut stream = resp.bytes_stream();
     let mut lines = LineBuffer::default();
     let mut events = Vec::new();
@@ -1106,18 +1255,22 @@ async fn pump_stream(
         for line in lines.push(&chunk)? {
             parse(&line, &mut events);
         }
-        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice).await? {
+        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice, &mut search).await? {
             return Ok(());
         }
     }
     if let Some(rest) = lines.finish() {
         parse(&rest, &mut events);
-        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice).await? {
+        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice, &mut search).await? {
             return Ok(());
         }
     }
     if !got_answer && !sent_notice {
         return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
+    }
+    if let Some(footer) = search_footer(web_search, search.used, search.error, &search.sources, &search.queries) {
+        let payload = json!({ "type": "delta", "content": footer }).to_string();
+        let _ = tx.send(Ok(Event::default().data(payload))).await;
     }
     Ok(())
 }
@@ -1138,6 +1291,7 @@ fn request_body(target: &LlmTarget, system_prompt: &str, messages: &[(String, St
                 "contents": contents
             });
             if target.web_search {
+                // Grounding with Google Search: sources arrive in candidates[0].groundingMetadata.
                 body["tools"] = json!([{ "google_search": {} }]);
             }
             body
@@ -1258,7 +1412,7 @@ async fn run_provider_stream(
     let Some(resp) = send_request(builder, wait, label, tx).await? else {
         return Ok(());
     };
-    pump_stream(resp, idle, tx, parse).await
+    pump_stream(resp, idle, tx, parse, target.web_search).await
 }
 
 /// Validates chat history: drops empty assistant turns (e.g. a failed answer),
@@ -1603,6 +1757,7 @@ mod tests {
         assert_eq!(extract_error_detail(b"<html>502</html>"), None);
         assert_eq!(extract_error_detail(b""), None);
     }
+
     fn target(provider: &str, web_search: bool) -> LlmTarget {
         LlmTarget {
             provider: provider.into(),
@@ -1643,4 +1798,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_search_events() {
+        let mut ev = Vec::new();
+        parse_gemini_line(
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"a"}]},"groundingMetadata":{"webSearchQueries":["날씨"],"groundingChunks":[{"web":{"uri":"https://x.com/a","title":"X"}}]}}]}"#,
+            &mut ev,
+        );
+        assert_eq!(ev[0], StreamEvent::Delta("a".into()));
+        assert!(ev.contains(&StreamEvent::SearchUsed));
+        assert!(ev.contains(&StreamEvent::SearchQuery("날씨".into())));
+        assert!(ev.contains(&StreamEvent::Source { title: "X".into(), url: "https://x.com/a".into() }));
+
+        let mut ev = Vec::new();
+        parse_anthropic_line(
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"s","name":"web_search","input":{}}}"#,
+            &mut ev,
+        );
+        assert_eq!(ev, vec![StreamEvent::SearchUsed]);
+        let mut ev = Vec::new();
+        parse_anthropic_line(
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","content":[{"type":"web_search_result","url":"https://y.com","title":"Y"}]}}"#,
+            &mut ev,
+        );
+        assert_eq!(ev, vec![StreamEvent::Source { title: "Y".into(), url: "https://y.com".into() }]);
+        let mut ev = Vec::new();
+        parse_anthropic_line(
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","content":{"type":"web_search_tool_result_error","error_code":"too_many_requests"}}}"#,
+            &mut ev,
+        );
+        assert_eq!(ev, vec![StreamEvent::SearchError]);
+
+        let mut ev = Vec::new();
+        parse_openai_line(
+            r#"data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","url_citation":{"url":"https://z.com","title":"Z"}}]}}]}"#,
+            &mut ev,
+        );
+        assert!(ev.contains(&StreamEvent::SearchUsed));
+        assert!(ev.contains(&StreamEvent::Source { title: "Z".into(), url: "https://z.com".into() }));
+    }
+
+    fn src(t: &str, u: &str) -> (String, String) {
+        (t.to_string(), u.to_string())
+    }
+
+    #[test]
+    fn footer_rules() {
+        assert_eq!(search_footer(false, true, true, &[src("A", "https://a.com")], &[]), None);
+        assert_eq!(
+            search_footer(true, true, false, &[src("A", "https://a.com")], &[]),
+            Some("\n\n출처: [A](https://a.com)".to_string())
+        );
+        let many: Vec<_> = (1..=6).map(|i| src(&format!("T{i}"), &format!("https://s{i}.com"))).collect();
+        let f = search_footer(true, true, false, &many, &[]).unwrap();
+        assert!(f.contains("T5") && !f.contains("T6"));
+        let dup = vec![src("A", "https://a.com"), src("B", "https://a.com"), src("C", "https://c.com")];
+        assert_eq!(
+            search_footer(true, true, false, &dup, &[]),
+            Some("\n\n출처: [A](https://a.com), [C](https://c.com)".to_string())
+        );
+        assert_eq!(
+            search_footer(true, false, false, &[], &[]),
+            Some(format!("\n\n{NO_SEARCH_LINE}"))
+        );
+        assert_eq!(NO_SEARCH_LINE, "(이번 답은 웹 검색 없이 작성되었습니다)");
+        assert_eq!(
+            search_footer(true, false, true, &[], &[]),
+            Some(format!("\n\n> {SEARCH_DENIED_MSG}"))
+        );
+        assert_eq!(
+            search_footer(true, true, false, &[src("A", "https://a.com")], &["a".to_string(), "b".to_string()]),
+            Some("\n\n출처: [A](https://a.com)\n검색어: a, b".to_string())
+        );
+    }
+
+    #[test]
+    fn footer_escapes_titles_and_urls() {
+        let f = search_footer(true, true, false, &[src("a]b\n[c", "https://x.com/p (1)")], &[]).unwrap();
+        assert_eq!(f, "\n\n출처: [ab c](https://x.com/p%20%281%29)");
+        assert_eq!(search_footer(true, true, false, &[src("J", "javascript:alert(1)")], &[]), None);
+        let h = search_footer(true, true, false, &[src("", "HTTPS://Example.com/x")], &[]).unwrap();
+        assert!(h.contains("[example.com](HTTPS://Example.com/x)"), "{h}");
+    }
 }
