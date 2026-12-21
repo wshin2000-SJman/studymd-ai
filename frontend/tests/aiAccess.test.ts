@@ -8,6 +8,7 @@ import {
   hasPaidOnlyInfo,
   isPaidOnly,
   webSearchBlockReason,
+  webSearchAutoOff,
 } from '../src/utils/aiAccess.ts';
 import type { AppSettings } from '../src/types.ts';
 
@@ -81,4 +82,11 @@ test('hasPaidOnlyInfo is per provider', () => {
   assert.equal(hasPaidOnlyInfo(s, 'Gemini'), true);
   assert.equal(hasPaidOnlyInfo(s, 'openai'), false);
   assert.equal(hasPaidOnlyInfo(mk(), 'gemini'), false);
+});
+
+test('webSearchAutoOff: only when switch is on and blocked; same reason toasts once', () => {
+  assert.deepEqual(webSearchAutoOff(false, FREE_BLOCK_MSG, null), { turnOff: false, toast: null });
+  assert.deepEqual(webSearchAutoOff(true, null, null), { turnOff: false, toast: null });
+  assert.deepEqual(webSearchAutoOff(true, FREE_BLOCK_MSG, null), { turnOff: true, toast: FREE_BLOCK_MSG });
+  assert.deepEqual(webSearchAutoOff(true, FREE_BLOCK_MSG, FREE_BLOCK_MSG), { turnOff: true, toast: null });
 });

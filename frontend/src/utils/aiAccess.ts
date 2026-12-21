@@ -92,3 +92,13 @@ export function hasPaidOnlyInfo(settings: AppSettings, provider: string): boolea
   const prefix = `${provider.trim().toLowerCase()}/`;
   return (settings.paid_only_models ?? []).some((x) => x.toLowerCase().startsWith(prefix));
 }
+
+/** When the web-search switch is on but the model/settings now block it: turn it off, and toast the reason unless it was just shown. */
+export function webSearchAutoOff(
+  on: boolean,
+  reason: string | null,
+  lastToasted: string | null
+): { turnOff: boolean; toast: string | null } {
+  if (!on || reason === null) return { turnOff: false, toast: null };
+  return { turnOff: true, toast: reason === lastToasted ? null : reason };
+}

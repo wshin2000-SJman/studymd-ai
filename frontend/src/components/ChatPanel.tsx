@@ -13,10 +13,13 @@ import {
 import { RichMarkdown } from './RichMarkdown';
 import { streamChat } from '../api/client';
 import { selectionToMarkdown } from '../utils/selectionSource';
-import type { ChatMessage } from '../types';
+import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
+import type { AppSettings, ChatMessage } from '../types';
 
 interface ChatPanelProps {
   activeModel: string;
+  settings: AppSettings;
+  onToast: (msg: string) => void;
   notePath: string | null;
   /** Changes only when a different note is opened (rename/move keep it). */
   noteSessionKey: number;
@@ -210,6 +213,8 @@ ChatMessageItem.displayName = 'ChatMessageItem';
 export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
   ({
     activeModel,
+    settings,
+    onToast,
     notePath,
     noteSessionKey,
     noteTitle,
@@ -223,6 +228,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     const [input, setInput] = useState('');
     const [includeNoteContext, setIncludeNoteContext] = useState(loadIncludeNote);
     const [isStreaming, setIsStreaming] = useState(false);
+    const webSearch = useWebSearchSwitch(settings, activeModel, onToast);
+    const [statusLine, setStatusLine] = useState<string | null>(null);
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [addedId, setAddedId] = useState<string | null>(null);
     const [selectionBtn, setSelectionBtn] = useState<{
@@ -358,10 +365,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           messages: historyForRequest(nextHistory),
           note_title: includeNoteContext ? noteTitle : undefined,
           note_context: includeNoteContext ? noteContent : undefined,
+          web_search: webSearch.on,
         },
         {
+          onStatus: (message) => {
+            if (!isCurrent()) return;
+            setStatusLine(message);
+          },
           onDelta: (chunk) => {
             if (!isCurrent()) return;
+            setStatusLine(null);
             pendingDeltaRef.current += chunk;
             if (rafIdRef.current === null) {
               rafIdRef.current = requestAnimationFrame(() => {
@@ -372,6 +385,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           },
           onDone: () => {
             if (!isCurrent()) return;
+            setStatusLine(null);
             flushPendingDelta();
             streamingMsgIdRef.current = null;
             abortRef.current = null;
@@ -379,6 +393,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           },
           onError: (err) => {
             if (!isCurrent()) return;
+            setStatusLine(null);
             flushPendingDelta();
             cancelRaf();
             pendingDeltaRef.current = '';
@@ -410,6 +425,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       flushPendingDelta();
       streamingMsgIdRef.current = null;
       controller?.abort();
+      setStatusLine(null);
       // Drop the empty placeholder if nothing arrived yet
       setMessages((prev) => prev.filter((m) => m.role === 'user' || m.content.trim() !== ''));
       setIsStreaming(false);
@@ -535,6 +551,33 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           <span className="text-[10px] text-slate-500">드래그로 부분 삽입 가능</span>
         </div>
 
+        {/* Web search switch */}
+        <div className="flex items-center border-b border-slate-800/80 bg-slate-950/40 px-3.5 py-1.5 text-[11px]">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={webSearch.on}
+            onClick={webSearch.toggle}
+            title={webSearch.blockReason ?? '답변을 쓰기 전에 웹에서 검색합니다'}
+            className={`flex items-center gap-2 ${
+              webSearch.unsupported ? 'text-slate-600' : 'text-slate-400'
+            }`}
+          >
+            <span
+              className={`relative h-3.5 w-6 rounded-full transition ${
+                webSearch.on ? 'bg-indigo-500' : 'bg-slate-700'
+              } ${webSearch.unsupported ? 'opacity-50' : ''}`}
+            >
+              <span
+                className={`absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white transition-all ${
+                  webSearch.on ? 'left-3' : 'left-0.5'
+                }`}
+              />
+            </span>
+            <span>🌐 웹 검색</span>
+          </button>
+        </div>
+
         {/* Messages */}
         <div
           ref={listRef}
@@ -564,6 +607,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                 onCopy={handleCopy}
               />
             ))
+          )}
+          {statusLine && (
+            <p className="text-[10px] text-slate-500">{statusLine}</p>
           )}
         </div>
 
