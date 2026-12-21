@@ -915,8 +915,18 @@ impl ConfigManager {
                 // Only replace the file when the unparsable original is safely backed up.
                 // If the backup fails, keep the file and report an error (writers refuse;
                 // `load` falls back to cache/defaults for this call).
-                let backup_path = backup(&self.settings_file)?;
-                prune_settings_backups(&self.settings_file, 3);
+                // The same broken bytes already backed up (an earlier reset could not write
+                // the defaults)? Reuse that copy instead of making another on every load.
+                let backup_path = match newest_settings_backup(&self.settings_file)
+                    .filter(|b| fs::read(b).ok().as_deref() == Some(&bytes[..]))
+                {
+                    Some(existing) => existing,
+                    None => {
+                        let made = backup(&self.settings_file)?;
+                        prune_settings_backups(&self.settings_file, 3);
+                        made
+                    }
+                };
                 // Still the same broken bytes? A save may have replaced them meanwhile.
                 if fs::read(&self.settings_file).ok().as_deref() != Some(&bytes[..]) {
                     return Ok(None);
@@ -1062,10 +1072,11 @@ fn backup_sort_key(name: &str, prefix: &str) -> (String, u32) {
 }
 
 /// Keep only the newest `keep` `settings.json.bak-*` files (by the timestamp in the name).
-fn prune_settings_backups(path: &Path, keep: usize) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+/// The settings backups next to `path`, oldest first.
+fn settings_backups(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Vec::new() };
     let prefix = format!("{}.bak-", name.to_string_lossy());
-    let Ok(rd) = fs::read_dir(dir) else { return };
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<((String, u32), PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
@@ -1074,8 +1085,17 @@ fn prune_settings_backups(path: &Path, keep: usize) {
         })
         .collect();
     found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn newest_settings_backup(path: &Path) -> Option<PathBuf> {
+    settings_backups(path).pop()
+}
+
+fn prune_settings_backups(path: &Path, keep: usize) {
+    let found = settings_backups(path);
     let excess = found.len().saturating_sub(keep);
-    for (_, p) in found.into_iter().take(excess) {
+    for p in found.into_iter().take(excess) {
         let _ = fs::remove_file(p);
     }
 }
@@ -1169,6 +1189,22 @@ mod tests {
         assert_eq!(backups(&cm), vec![name.clone()]);
         assert!(!name.contains('/') && !name.contains('\\'), "file name only: {name}");
         assert_eq!(cm.take_reset_backup(), None);
+    }
+
+    #[test]
+    fn unwritable_defaults_do_not_pile_up_backups() {
+        let t = TmpDir::new();
+        let mut cm = cm_in(&t);
+        // A notes folder the policy rejects, so the reset to defaults cannot be saved.
+        cm.default_notes_dir = PathBuf::from("relative/notes");
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        for _ in 0..4 {
+            cm.load();
+        }
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ not json");
+        let b = backups(&cm);
+        assert_eq!(b.len(), 1, "one backup of the same broken file: {b:?}");
+        assert_eq!(fs::read_to_string(cm.data_dir.join(&b[0])).unwrap(), "{ not json");
     }
 
     #[test]
