@@ -1053,7 +1053,7 @@ export default function App() {
       {followUpSelection && (
         <ErrorBoundary
           fallback={() => null}
-          onError={() => { setFollowUpSelection(null); showToast('이어서 묻기 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
+          onError={() => { FollowUpModal.retryAfterFailure(); setFollowUpSelection(null); showToast('이어서 묻기 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
         >
         <Suspense fallback={null}>
           <FollowUpModal
@@ -1078,7 +1078,7 @@ export default function App() {
       {showSettings && (
         <ErrorBoundary
           fallback={() => null}
-          onError={() => { setShowSettings(false); showToast('설정 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
+          onError={() => { SettingsModal.retryAfterFailure(); setShowSettings(false); showToast('설정 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
         >
         <Suspense fallback={null}>
           <SettingsModal

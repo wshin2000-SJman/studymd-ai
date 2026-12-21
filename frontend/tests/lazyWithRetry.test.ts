@@ -24,3 +24,19 @@ test('failing load is delivered; re-render keeps the same instance; next mount r
   assert.equal(r.current(), second);
   assert.equal(calls, 2);
 });
+
+test('current() stays the same failed instance until reset is called explicitly', async () => {
+  let calls = 0;
+  const r = createRetryingLoader((load) => load, async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('x');
+    return { default: 'ok' };
+  });
+  const first = r.current();
+  await assert.rejects(first());
+  for (let i = 0; i < 5; i++) assert.equal(r.current(), first);
+  r.resetAfterFailure();
+  const next = r.current();
+  assert.notEqual(next, first);
+  assert.deepEqual(await next(), { default: 'ok' });
+});

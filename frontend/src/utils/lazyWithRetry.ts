@@ -1,4 +1,4 @@
-import React, { lazy, useState, type ComponentType } from 'react';
+import React, { lazy, type ComponentType } from 'react';
 
 /**
  * Pure decision logic. `current()` returns the same built value until
@@ -29,17 +29,19 @@ export function createRetryingLoader<T>(
   };
 }
 
-/** React.lazy that retries the import the next time the screen is opened (mounted) after a failure. */
+export type RetryableLazy<P> = ComponentType<P> & { retryAfterFailure: () => void };
+
+/**
+ * React.lazy whose failed import can be retried. Render only reads the current
+ * lazy; call `retryAfterFailure()` from outside render (e.g. the error
+ * boundary's onError) once the error has been shown, so the next open re-imports.
+ */
 export function lazyWithRetry<C extends ComponentType<any>>(
   loader: () => Promise<{ default: C }>
-): ComponentType<React.ComponentProps<C>> {
+): RetryableLazy<React.ComponentProps<C>> {
   const r = createRetryingLoader((load) => lazy(load), loader);
-  return function LazyWithRetry(props: React.ComponentProps<C>) {
-    // Chosen once per mount, so a re-render never starts a second import.
-    const [Comp] = useState(() => {
-      r.resetAfterFailure();
-      return r.current() as ComponentType<any>;
-    });
-    return React.createElement(Comp, props);
+  const Wrapper = function LazyWithRetry(props: React.ComponentProps<C>) {
+    return React.createElement(r.current() as ComponentType<any>, props);
   };
+  return Object.assign(Wrapper, { retryAfterFailure: r.resetAfterFailure });
 }
