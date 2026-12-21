@@ -3,6 +3,7 @@ import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw, Palette
 import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
+import { effectiveProvider, isPaidOnly } from '../utils/aiAccess';
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -38,6 +39,9 @@ function initialBases(settings: AppSettings): Record<BaseUrlProvider, string> {
   return result;
 }
 
+/** Providers whose API key can be marked as a free-plan key. */
+const FREE_KEY_PROVIDERS = ['gemini', 'openai', 'anthropic', 'openrouter'];
+
 const PROVIDERS = [
   { id: 'gemini', label: 'Google Gemini', placeholder: 'AIza...' },
   { id: 'openai', label: 'OpenAI', placeholder: 'sk-...' },
@@ -65,6 +69,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     openrouter: '',
     custom: '',
   });
+  const initialFreeKeysRef = useRef<Record<string, boolean>>(settings.free_keys ?? {});
+  const [freeKeys, setFreeKeys] = useState<Record<string, boolean>>(initialFreeKeysRef.current);
   const initialBasesRef = useRef(initialBases(settings));
   const [bases, setBases] = useState<Record<BaseUrlProvider, string>>(initialBasesRef.current);
   const currentBase = isBaseUrlProvider(provider) ? bases[provider] : '';
@@ -80,9 +86,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const presets = settings.presets[provider] || [];
-  const displayedModels = (liveModels.length > 0 ? liveModels : presets).filter((m) =>
-    !modelFilter.trim() || m.toLowerCase().includes(modelFilter.toLowerCase())
-  );
+  const showingLive = liveModels.length > 0;
+  const providerSettings: AppSettings = { ...settings, provider };
+  const hasPaidOnlyInfo = (settings.paid_only_models ?? []).length > 0;
+  const isPresetPaidOnly = (m: string) => isPaidOnly(providerSettings, m);
+  const freeKeyOn = freeKeys[provider] === true;
+  const hidePaidPresets = !showingLive && freeKeyOn;
+  const hiddenPaidCount = hidePaidPresets ? presets.filter(isPresetPaidOnly).length : 0;
+  const displayedModels = (showingLive ? liveModels : presets)
+    .filter((m) => !hidePaidPresets || !isPresetPaidOnly(m))
+    .filter((m) => !modelFilter.trim() || m.toLowerCase().includes(modelFilter.toLowerCase()));
+  const showPaidOnlyWarning =
+    isPaidOnly(providerSettings, model) && freeKeys[effectiveProvider(model, provider)] === true;
 
   const handleProviderChange = (nextProvider: string) => {
     setProvider(nextProvider);
@@ -155,8 +170,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (next !== initialBasesRef.current[p].trim()) changedBases[p] = next;
       }
 
+      // Send both true and false for changed providers so unchecking removes the mark.
+      const changedFreeKeys: Record<string, boolean> = {};
+      for (const p of FREE_KEY_PROVIDERS) {
+        const next = freeKeys[p] === true;
+        if (next !== (initialFreeKeysRef.current[p] === true)) changedFreeKeys[p] = next;
+      }
+
       const updated = await updateSettings({
         provider,
+        ...(Object.keys(changedFreeKeys).length > 0 ? { free_keys: changedFreeKeys } : {}),
         model,
         api_keys: Object.keys(keysToSend).length > 0 ? keysToSend : undefined,
         ...(settings.provider_bases
@@ -299,6 +322,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
               />
+              {FREE_KEY_PROVIDERS.includes(provider) && (
+                <label className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={freeKeyOn}
+                    onChange={(e) =>
+                      setFreeKeys((prev) => ({ ...prev, [provider]: e.target.checked }))
+                    }
+                    className="h-3.5 w-3.5 accent-indigo-500"
+                  />
+                  무료 키(무료 요금제)
+                </label>
+              )}
               <p className="mt-1 text-[11px] text-slate-500">
                 키는 내 PC의 설정 파일
                 {settings.settings_file ? (
@@ -358,9 +394,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     {preset}
+                    {!showingLive && hasPaidOnlyInfo && (
+                      <span
+                        className={`ml-1.5 text-[11px] ${
+                          isPresetPaidOnly(preset) ? 'text-amber-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {isPresetPaidOnly(preset) ? '유료 전용' : '무료 가능'}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
+            )}
+            {hiddenPaidCount > 0 && (
+              <p className="mt-1 text-[11px] text-slate-500">
+                (무료 키라 유료 전용 모델 {hiddenPaidCount}개 숨김)
+              </p>
+            )}
+            {showPaidOnlyWarning && (
+              <p className="mt-1 text-[11px] text-amber-400">
+                이 모델은 유료 전용입니다. 무료 키로는 거절될 수 있습니다.
+              </p>
             )}
           </div>
 
