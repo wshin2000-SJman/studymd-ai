@@ -45,6 +45,7 @@ import {
   applyFollowUpToMarkdown,
   extractToc,
   findSurroundingContext,
+  stableToc,
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
@@ -95,7 +96,8 @@ export default function App() {
   // Changes only when a different note is opened (rename/move keep it).
   const [noteSessionKey, setNoteSessionKey] = useState(0);
   const [content, setContent] = useState<string>('');
-  const [savedContent, setSavedContent] = useState<string>('');
+  // True when the editor text differs from the text last saved or loaded.
+  const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveErrorCount, setSaveErrorCount] = useState(0);
   const [saveBlocked, setSaveBlocked] = useState(false);
@@ -113,12 +115,20 @@ export default function App() {
   const [followUpSelection, setFollowUpSelection] = useState<FollowUpSelection | null>(null);
   const [jumpTarget, setJumpTarget] = useState<TocItem | null>(null);
 
-  const isDirty = content !== savedContent;
   const deferredContent = useDeferredValue(content);
-  const toc = useMemo(() => extractToc(deferredContent), [deferredContent]);
+  // Same array while the headings don't change, so the sidebar and preview don't redraw.
+  const tocRef = useRef<TocItem[] | null>(null);
+  const toc = useMemo(() => {
+    tocRef.current = stableToc(tocRef.current, extractToc(deferredContent));
+    return tocRef.current;
+  }, [deferredContent]);
 
   const activeNotePathRef = useRef<string | null>(activeNotePath);
+  // The editor text, kept current by every content change (not only on render).
   const contentRef = useRef<string>(content);
+  // Text last saved or loaded; isDirty compares against it.
+  const savedTextRef = useRef<string>('');
+  const dirtyCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDirtyRef = useRef<boolean>(isDirty);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Every save, and every rename/move/delete, runs through this queue one at a time.
@@ -146,7 +156,6 @@ export default function App() {
   const notesTruncatedRef = useRef(false);
 
   activeNotePathRef.current = activeNotePath;
-  contentRef.current = content;
   setLastNote(activeNotePath, content);
   isDirtyRef.current = isDirty;
   saveErrorCountRef.current = saveErrorCount;
@@ -188,6 +197,56 @@ export default function App() {
     [showToast]
   );
 
+  const clearDirtyCheck = useCallback(() => {
+    if (dirtyCheckTimerRef.current !== null) {
+      clearTimeout(dirtyCheckTimerRef.current);
+      dirtyCheckTimerRef.current = null;
+    }
+  }, []);
+
+  /** Shows `text` in the editor as the saved state (a loaded note, or none). */
+  const resetContent = useCallback(
+    (text: string) => {
+      clearDirtyCheck();
+      contentRef.current = text;
+      savedTextRef.current = text;
+      setContent(text);
+      setIsDirty(false);
+    },
+    [clearDirtyCheck]
+  );
+
+  /** `text` is now on disk: the note is clean if the editor still shows it. */
+  const markSaved = useCallback(
+    (text: string) => {
+      clearDirtyCheck();
+      savedTextRef.current = text;
+      setIsDirty(contentRef.current !== text);
+    },
+    [clearDirtyCheck]
+  );
+
+  /**
+   * An edit. A different length is surely unsaved; an equal length (Korean
+   * typing, undo back to the saved text) is compared once typing pauses, so a
+   * big note is not compared in full on every key.
+   */
+  const updateContent = useCallback(
+    (next: string) => {
+      clearDirtyCheck();
+      contentRef.current = next;
+      setLastNote(activeNotePathRef.current, next);
+      setContent(next);
+      setIsDirty(true);
+      if (next.length !== savedTextRef.current.length) return;
+      dirtyCheckTimerRef.current = setTimeout(() => {
+        dirtyCheckTimerRef.current = null;
+        if (contentRef.current === savedTextRef.current) setIsDirty(false);
+      }, 250);
+    },
+    [clearDirtyCheck]
+  );
+
   const setBlocked = useCallback((path: string | null) => {
     autosaveBlockedRef.current = path;
     setSaveBlocked(path !== null);
@@ -203,14 +262,13 @@ export default function App() {
       activeNotePathRef.current = data.path;
       setActiveNotePath(data.path);
       setActiveNoteName(data.name);
-      setContent(data.content);
-      setSavedContent(data.content);
+      resetContent(data.content);
       baseMtimeRef.current = typeof data.mtime === 'number' ? data.mtime : undefined;
       setBlocked(null);
       setSaveErrorCount(0);
       setNoteSessionKey((k) => k + 1);
     },
-    [setBlocked]
+    [resetContent, setBlocked]
   );
 
   const clearActiveNote = useCallback(() => {
@@ -221,13 +279,12 @@ export default function App() {
     activeNotePathRef.current = null;
     setActiveNotePath(null);
     setActiveNoteName('');
-    setContent('');
-    setSavedContent('');
+    resetContent('');
     baseMtimeRef.current = undefined;
     setBlocked(null);
     setSaveErrorCount(0);
     setNoteSessionKey((k) => k + 1);
-  }, [setBlocked]);
+  }, [resetContent, setBlocked]);
 
   /** Fetches a note to show; null when it failed (toast shown) or a newer load replaced it. */
   const fetchNoteToShow = useCallback(
@@ -319,6 +376,7 @@ export default function App() {
     return () => {
       loadAbortRef.current?.abort();
       clearAutoSaveTimer();
+      clearDirtyCheck();
       if (toastTimerRef.current !== null) {
         clearTimeout(toastTimerRef.current);
       }
@@ -393,7 +451,7 @@ export default function App() {
 
         const body = overrideContent ?? contentRef.current;
         if (!options.force && body === lastSavedBodyRef.current) {
-          setSavedContent(body);
+          markSaved(body);
           setSaveErrorCount(0);
           return 'skipped';
         }
@@ -414,7 +472,7 @@ export default function App() {
             if (typeof saved?.mtime === 'number') baseMtimeRef.current = saved.mtime;
             lastSavedBodyRef.current = body;
             if (unansweredSaveRef.current?.path === targetPath) unansweredSaveRef.current = null;
-            setSavedContent(body);
+            markSaved(body);
             setSaveErrorCount(0);
           }
           void refreshStats();
@@ -462,7 +520,7 @@ export default function App() {
       setSaveErrorCount((c) => c + 1);
       return 'failed';
     },
-    [askConflict, clearAutoSaveTimer, loadNoteByPath, refreshStats, saveQueue, setBlocked, showToast]
+    [askConflict, clearAutoSaveTimer, loadNoteByPath, markSaved, refreshStats, saveQueue, setBlocked, showToast]
   );
 
   // Debounced auto-save, with growing waits after failures (2s, 4s, 8s ... 30s)
@@ -801,7 +859,7 @@ export default function App() {
       }
       const base = contentRef.current.replace(/\s+$/, '');
       const next = base ? `${base}\n\n${snippet.trim()}\n` : `${snippet.trim()}\n`;
-      setContent(next);
+      updateContent(next);
       const result = await handleSaveNote(next);
       showToast(
         result === 'saved'
@@ -809,7 +867,7 @@ export default function App() {
           : '노트에 추가했지만 아직 저장되지 않았습니다.'
       );
     },
-    [handleSaveNote, showToast]
+    [handleSaveNote, showToast, updateContent]
   );
 
   const handleApplyFollowUp = useCallback(
@@ -839,7 +897,7 @@ export default function App() {
           { appendIfNotFound: true }
         );
       }
-      setContent(result.updatedMarkdown);
+      updateContent(result.updatedMarkdown);
       setFollowUpSelection(null);
       await handleSaveNote(result.updatedMarkdown);
       showToast(
@@ -850,7 +908,7 @@ export default function App() {
             : '추가 질문 답변을 노트 맨 끝에 추가했습니다.'
       );
     },
-    [followUpSelection, handleSaveNote, showToast]
+    [followUpSelection, handleSaveNote, showToast, updateContent]
   );
 
   const handleRefreshNotes = useCallback(() => {
@@ -883,10 +941,7 @@ export default function App() {
     setShowSettings(true);
   }, [applyLoadedSettings, settings, showToast]);
 
-  const handleChangeContent = useCallback((next: string) => {
-    setLastNote(activeNotePathRef.current, next);
-    setContent(next);
-  }, []);
+  const getNoteContent = useCallback(() => contentRef.current, []);
 
   const activeModel = settings?.model || 'gemini/gemini-2.5-flash';
 
@@ -997,7 +1052,9 @@ export default function App() {
               isDirty={isDirty}
               isSaving={isSaving}
               jumpTarget={jumpTarget}
-              onChangeContent={handleChangeContent}
+              toc={toc}
+              tocSource={deferredContent}
+              onChangeContent={updateContent}
               onSave={handleSaveCurrent}
               onAskFollowUp={handleAskFollowUp}
               onCreateFirstNote={() => void handleCreateNote('새 노트')}
@@ -1021,7 +1078,7 @@ export default function App() {
             notePath={activeNotePath}
             noteSessionKey={noteSessionKey}
             noteTitle={activeNoteName}
-            noteContent={deferredContent}
+            getNoteContent={getNoteContent}
             onAppendToNote={handleAppendToNote}
             onOpenSettings={handleOpenSettings}
           />

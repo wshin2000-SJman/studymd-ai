@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileText,
   ListTree,
@@ -85,6 +85,121 @@ function buildTree(folders: string[], notes: NoteSummary[]): TreeNode {
 
   return root;
 }
+
+interface NoteRowActions {
+  select: (path: string) => void;
+  startRename: (note: NoteSummary) => void;
+  changeRename: (value: string) => void;
+  submitRename: (note: NoteSummary) => void;
+  cancelRename: () => void;
+  remove: (note: NoteSummary) => void;
+  dragStart: (path: string) => void;
+  dragEnd: () => void;
+}
+
+interface NoteRowProps {
+  note: NoteSummary;
+  depth: number;
+  showFolderHint: boolean;
+  isActive: boolean;
+  isRenaming: boolean;
+  isDragging: boolean;
+  renameValue: string;
+  actions: NoteRowActions;
+}
+
+const NoteRow: React.FC<NoteRowProps> = React.memo(({
+  note,
+  depth,
+  showFolderHint,
+  isActive,
+  isRenaming,
+  isDragging,
+  renameValue,
+  actions,
+}) => {
+  const folderLabel = note.path.includes('/')
+    ? note.path.slice(0, note.path.lastIndexOf('/'))
+    : '';
+
+  return (
+    <div
+      draggable={!isRenaming}
+      onDragStart={(e) => {
+        e.dataTransfer.setData('text/plain', note.path);
+        e.dataTransfer.effectAllowed = 'move';
+        actions.dragStart(note.path);
+      }}
+      onDragEnd={actions.dragEnd}
+      onClick={() => {
+        if (!isRenaming) actions.select(note.path);
+      }}
+      style={{ paddingLeft: `${depth * 14 + 10}px` }}
+      className={`group flex cursor-pointer items-center justify-between rounded-md py-1.5 pr-2 text-xs transition ${
+        isActive
+          ? 'bg-indigo-600/20 text-indigo-200 ring-1 ring-indigo-500/40'
+          : 'text-slate-300 hover:bg-slate-800/70'
+      } ${isDragging ? 'opacity-50' : ''}`}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        {isRenaming ? (
+          <input
+            type="text"
+            autoFocus
+            value={renameValue}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => actions.changeRename(e.target.value)}
+            onBlur={() => actions.submitRename(note)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                actions.submitRename(note);
+              } else if (e.key === 'Escape') {
+                actions.cancelRename();
+              }
+            }}
+            className="w-full rounded border border-indigo-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+          />
+        ) : (
+          <div className="min-w-0">
+            <div className="truncate font-medium">{note.name}</div>
+            {showFolderHint && folderLabel && (
+              <div className="truncate text-[10px] text-slate-500">{folderLabel}</div>
+            )}
+          </div>
+        )}
+      </div>
+      {!isRenaming && (
+        <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.startRename(note);
+            }}
+            title="이름 변경"
+            className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-indigo-300"
+          >
+            <Pencil className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.remove(note);
+            }}
+            title="삭제"
+            className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
+NoteRow.displayName = 'NoteRow';
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
   notes,
@@ -226,95 +341,48 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     await onRenameNote(note.path, newFullName);
   };
 
-  const renderNoteItem = (note: NoteSummary, depth: number, showFolderHint = false) => {
-    const isActive = note.path === activeNotePath;
-    const isRenaming = renamingPath === note.path;
-    const folderLabel = note.path.includes('/')
-      ? note.path.slice(0, note.path.lastIndexOf('/'))
-      : '';
+  // Row callbacks never change (they read the latest values through this ref),
+  // so typing in a note doesn't redraw every row of a long note list.
+  const latestRef = useRef({ onSelectNote, onDeleteNote, handleRenameSubmit });
+  latestRef.current = { onSelectNote, onDeleteNote, handleRenameSubmit };
+  const rowActions = useMemo<NoteRowActions>(
+    () => ({
+      select: (path) => latestRef.current.onSelectNote(path),
+      startRename: (note) => {
+        setRenamingPath(note.path);
+        setRenameValue(note.name);
+      },
+      changeRename: setRenameValue,
+      submitRename: (note) => void latestRef.current.handleRenameSubmit(note),
+      cancelRename: () => setRenamingPath(null),
+      remove: (note) => {
+        if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
+          latestRef.current.onDeleteNote(note.path);
+        }
+      },
+      dragStart: (path) => setDraggingNotePath(path),
+      dragEnd: () => {
+        setDraggingNotePath(null);
+        setDragOverFolder(null);
+      },
+    }),
+    []
+  );
 
+  const renderNoteItem = (note: NoteSummary, depth: number, showFolderHint = false) => {
+    const isRenaming = renamingPath === note.path;
     return (
-      <div
+      <NoteRow
         key={note.path}
-        draggable={!isRenaming}
-        onDragStart={(e) => {
-          e.dataTransfer.setData('text/plain', note.path);
-          e.dataTransfer.effectAllowed = 'move';
-          setDraggingNotePath(note.path);
-        }}
-        onDragEnd={() => {
-          setDraggingNotePath(null);
-          setDragOverFolder(null);
-        }}
-        onClick={() => {
-          if (!isRenaming) onSelectNote(note.path);
-        }}
-        style={{ paddingLeft: `${depth * 14 + 10}px` }}
-        className={`group flex cursor-pointer items-center justify-between rounded-md py-1.5 pr-2 text-xs transition ${
-          isActive
-            ? 'bg-indigo-600/20 text-indigo-200 ring-1 ring-indigo-500/40'
-            : 'text-slate-300 hover:bg-slate-800/70'
-        } ${draggingNotePath === note.path ? 'opacity-50' : ''}`}
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-          {isRenaming ? (
-            <input
-              type="text"
-              autoFocus
-              value={renameValue}
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => setRenameValue(e.target.value)}
-              onBlur={() => void handleRenameSubmit(note)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void handleRenameSubmit(note);
-                } else if (e.key === 'Escape') {
-                  setRenamingPath(null);
-                }
-              }}
-              className="w-full rounded border border-indigo-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
-            />
-          ) : (
-            <div className="min-w-0">
-              <div className="truncate font-medium">{note.name}</div>
-              {showFolderHint && folderLabel && (
-                <div className="truncate text-[10px] text-slate-500">{folderLabel}</div>
-              )}
-            </div>
-          )}
-        </div>
-        {!isRenaming && (
-          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setRenamingPath(note.path);
-                setRenameValue(note.name);
-              }}
-              title="이름 변경"
-              className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-indigo-300"
-            >
-              <Pencil className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
-                  onDeleteNote(note.path);
-                }
-              }}
-              title="삭제"
-              className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-      </div>
+        note={note}
+        depth={depth}
+        showFolderHint={showFolderHint}
+        isActive={note.path === activeNotePath}
+        isRenaming={isRenaming}
+        isDragging={draggingNotePath === note.path}
+        renameValue={isRenaming ? renameValue : ''}
+        actions={rowActions}
+      />
     );
   };
 

@@ -25,7 +25,8 @@ interface ChatPanelProps {
   /** Changes only when a different note is opened (rename/move keep it). */
   noteSessionKey: number;
   noteTitle: string;
-  noteContent: string;
+  /** The open note's latest text, read only when a question is sent. */
+  getNoteContent: () => string;
   onAppendToNote: (markdownSnippet: string) => void;
   onOpenSettings: () => void;
 }
@@ -138,7 +139,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     notePath,
     noteSessionKey,
     noteTitle,
-    noteContent,
+    getNoteContent,
     onAppendToNote,
     onOpenSettings,
   }) => {
@@ -326,7 +327,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         {
           messages: historyForRequest(nextHistory),
           note_title: includeNoteContext ? noteTitle : undefined,
-          note_context: includeNoteContext ? noteContent : undefined,
+          note_context: includeNoteContext ? getNoteContent() : undefined,
           web_search: webSearch.on,
         },
         {

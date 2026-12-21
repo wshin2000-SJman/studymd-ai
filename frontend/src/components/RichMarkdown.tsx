@@ -17,6 +17,7 @@ import {
   Bookmark,
 } from 'lucide-react';
 import { extractToc, isRemoteUrl, markdownExtrasNeeded, remoteHost } from '../utils/markdown';
+import type { TocItem } from '../types';
 import remarkHighlight from '../utils/remarkHighlight';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
@@ -230,6 +231,12 @@ interface HastLike {
 interface RichMarkdownProps {
   content: string;
   enableHeadingIds?: boolean;
+  /**
+   * Headings already worked out for `tocSource`; used when it is the text shown
+   * (otherwise they are worked out here). Changing only these never redraws.
+   */
+  toc?: TocItem[];
+  tocSource?: string;
   /** Adds data-src-start/end (source offsets) on block elements. */
   sourcePositions?: boolean;
   /** Called with the 1-based source line of the clicked task item. */
@@ -265,8 +272,23 @@ function scrollToAnchor(from: HTMLElement, rawId: string): boolean {
   return true;
 }
 
+/**
+ * Heading ids are always right for the text being rendered (from `toc` when it
+ * matches, else worked out), so a new `toc`/`tocSource` alone needs no new render
+ * (a big note would otherwise be parsed again).
+ */
+function sameRender(prev: RichMarkdownProps, next: RichMarkdownProps): boolean {
+  return (
+    prev.content === next.content &&
+    prev.enableHeadingIds === next.enableHeadingIds &&
+    prev.sourcePositions === next.sourcePositions &&
+    prev.onToggleCheckbox === next.onToggleCheckbox &&
+    prev.onFootnoteClick === next.onFootnoteClick
+  );
+}
+
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
-  ({ content, enableHeadingIds = false, sourcePositions = false, onToggleCheckbox, onFootnoteClick }) => {
+  ({ content, toc, tocSource, enableHeadingIds = false, sourcePositions = false, onToggleCheckbox, onFootnoteClick }) => {
     const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
     // Bumped when an add-on finishes loading, so the note renders again with it.
     const [extrasLoaded, setExtrasLoaded] = useState(0);
@@ -305,8 +327,11 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     const headingIdByLine = useMemo(() => {
       const map = new Map<number, string>();
       if (!enableHeadingIds) return map;
-      for (const item of extractToc(content)) map.set(item.line, item.id);
+      const items = toc && tocSource === content ? toc : extractToc(content);
+      for (const item of items) map.set(item.line, item.id);
       return map;
+      // toc/tocSource: only read when the shown text changes (see sameRender).
+      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [content, enableHeadingIds]);
 
     // Components are kept stable (values read through refs) so React updates
@@ -548,5 +573,6 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
         {content}
       </ReactMarkdown>
     );
-  }
+  },
+  sameRender
 );

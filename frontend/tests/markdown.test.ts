@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyFollowUpToMarkdown,
   computeFenceMask,
+  countTextStats,
   extractFootnotes,
   extractToc,
   findBlockEnd,
@@ -16,6 +17,7 @@ import {
   renumberAnswerFootnotes,
   resolveSelectionInBlocks,
   slugifyHeading,
+  stableToc,
   toggleTaskAtLine,
 } from '../src/utils/markdown.ts';
 import { highlightTree } from '../src/utils/remarkHighlight.ts';
@@ -309,4 +311,49 @@ test('extras: fence without a language or inline code needs no highlighting', ()
   assert.equal(markdownExtrasNeeded('```\nplain\n```').code, false);
   assert.equal(markdownExtrasNeeded('> ```\n> plain\n> ```').code, false);
   assert.equal(markdownExtrasNeeded('`code` 안의 글').code, false);
+});
+
+test('stableToc keeps the previous array while the headings are the same', () => {
+  const first = extractToc('# 제목\n본문\n## 소제목');
+  const typed = extractToc('# 제목\n본문을 더 씀\n## 소제목');
+  assert.equal(stableToc(first, typed), first);
+  assert.equal(stableToc(null, typed), typed);
+  // A heading moved down a line, renamed, re-levelled, added or removed: new array.
+  const moved = extractToc('# 제목\n본문\n\n## 소제목');
+  assert.equal(stableToc(first, moved), moved);
+  const renamed = extractToc('# 제목\n본문\n## 소제목2');
+  assert.equal(stableToc(first, renamed), renamed);
+  const relevelled = extractToc('# 제목\n본문\n### 소제목');
+  assert.equal(stableToc(first, relevelled), relevelled);
+  const added = extractToc('# 제목\n본문\n## 소제목\n# 끝');
+  assert.equal(stableToc(first, added), added);
+  const removed = extractToc('# 제목\n본문');
+  assert.equal(stableToc(first, removed), removed);
+  assert.deepEqual(stableToc([], []), []);
+});
+
+test('extractToc skips headings inside fences and indented four spaces', () => {
+  const md = '# A\n    # code\n   # B\n~~~\n# no\n~~~\n```js\n# no\n````\n#C\n## D ##';
+  assert.deepEqual(
+    extractToc(md).map((t) => [t.text, t.line]),
+    [['A', 1], ['B', 3], ['D', 11]]
+  );
+});
+
+test('countTextStats matches the regex way of counting', () => {
+  const samples = [
+    '',
+    '   ',
+    '한국어 문장입니다.\n\n- 목록\ttab\r\nend ',
+    '\u00a0앞뒤\u3000공백\ufeff word\u2028x\u0085y',
+    '  leading and trailing  ',
+    '# 제목\n\n```ts\nconst a = 1;\n```\n',
+  ];
+  for (const text of samples) {
+    const expected = {
+      charsNoSpaces: text.replace(/\s/g, '').length,
+      words: text.trim() ? text.trim().split(/\s+/).length : 0,
+    };
+    assert.deepEqual(countTextStats(text), expected, JSON.stringify(text));
+  }
 });
