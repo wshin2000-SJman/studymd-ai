@@ -9,53 +9,36 @@ import type {
 const API_BASE_STORAGE_KEY = 'studymd_api_base_url';
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
 
+const RELAUNCH_MESSAGE = '연결이 끊겼습니다. 앱 아이콘으로 다시 열어 주세요.';
+
+/** Error from the local server, with the HTTP status (0 = no response). */
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function getErrorStatus(err: unknown): number {
+  return err instanceof ApiError ? err.status : 0;
+}
+
 let cachedSessionToken: string | null = null;
 let sessionTokenPromise: Promise<string> | null = null;
 
-function isValidApiBaseUrl(url: string): boolean {
-  if (!url) return true;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === 'https:') return true;
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export function getApiBaseUrl(): string {
-  const saved = localStorage.getItem(API_BASE_STORAGE_KEY);
-  const cleaned = saved ? saved.trim().replace(/\/+$/, '') : '';
-  if (cleaned && !isValidApiBaseUrl(cleaned)) {
-    localStorage.removeItem(API_BASE_STORAGE_KEY);
-    return '';
-  }
-  return cleaned;
-}
-
-export function setApiBaseUrl(url: string): void {
-  const cleaned = url.trim().replace(/\/+$/, '');
-  if (!cleaned) {
-    localStorage.removeItem(API_BASE_STORAGE_KEY);
-    return;
-  }
-  if (!isValidApiBaseUrl(cleaned)) {
-    throw new Error(
-      '원격 백엔드 주소는 https:// 만 허용됩니다 (http://는 localhost/127.0.0.1만 허용).'
-    );
-  }
-  localStorage.setItem(API_BASE_STORAGE_KEY, cleaned);
+// The old "remote backend address" option was removed: the app only talks to the
+// server that served it (the security policy allows nothing else). Clear any
+// value saved by an older version so it can't break requests.
+try {
+  localStorage.removeItem(API_BASE_STORAGE_KEY);
+} catch {
+  // storage unavailable
 }
 
 function apiUrl(path: string): string {
-  const base = getApiBaseUrl();
-  return `${base}${path}`;
+  return path;
 }
 
 async function fetchFreshSessionToken(): Promise<string> {
@@ -77,14 +60,7 @@ async function fetchFreshSessionToken(): Promise<string> {
 
 async function getSessionToken(): Promise<string> {
   if (cachedSessionToken) return cachedSessionToken;
-
-  const meta = document.querySelector('meta[name="studymd-token"]');
-  const metaToken = meta?.getAttribute('content')?.trim() || '';
-  if (metaToken) {
-    cachedSessionToken = metaToken;
-    return metaToken;
-  }
-
+  // The server hands the token out only to the browser holding its HttpOnly launch cookie.
   return fetchFreshSessionToken();
 }
 
@@ -109,23 +85,43 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   return res;
 }
 
+async function errorDetail(res: Response): Promise<string> {
+  if (res.status === 401) return RELAUNCH_MESSAGE;
+  let detail = `HTTP ${res.status}`;
+  try {
+    const data = await res.json();
+    const raw = data.detail ?? data.message;
+    if (typeof raw === 'string' && raw) detail = raw;
+    else if (Array.isArray(raw) && raw[0]?.msg) detail = String(raw[0].msg);
+  } catch {
+    // ignore json parse error
+  }
+  return detail;
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      detail = data.detail || data.message || detail;
-    } catch {
-      // ignore json parse error
-    }
-    throw new Error(detail);
+    throw new ApiError(await errorDetail(res), res.status);
   }
   return res.json() as Promise<T>;
 }
 
-export async function listNotes(): Promise<NoteSummary[]> {
+/**
+ * Note list plus whether the server stopped early because there were too many
+ * notes. Accepts both the plain array (older servers) and `{ notes, truncated }`.
+ */
+export async function listNotesInfo(): Promise<{ notes: NoteSummary[]; truncated: boolean }> {
   const res = await apiFetch('/api/notes');
-  return handleJson<NoteSummary[]>(res);
+  const headerFlag = /^(1|true)$/i.test(
+    res.headers.get('x-notes-truncated') || res.headers.get('x-truncated') || ''
+  );
+  const data = await handleJson<NoteSummary[] | { notes?: NoteSummary[]; truncated?: boolean }>(res);
+  if (Array.isArray(data)) return { notes: data, truncated: headerFlag };
+  return { notes: Array.isArray(data.notes) ? data.notes : [], truncated: Boolean(data.truncated) || headerFlag };
+}
+
+export async function listNotes(): Promise<NoteSummary[]> {
+  return (await listNotesInfo()).notes;
 }
 
 export async function getLibraryStats(): Promise<LibraryStats> {
@@ -164,13 +160,13 @@ export async function createFolder(path: string): Promise<{ path: string; create
   return handleJson<{ path: string; created: boolean }>(res);
 }
 
-export async function deleteFolder(folderPath: string, recursive = false): Promise<void> {
+export async function deleteFolder(folderPath: string, recursive = false): Promise<{ moved_to_trash?: boolean }> {
   const encoded = encodeURIComponent(folderPath).replace(/%2F/g, '/');
   const qs = recursive ? '?recursive=true' : '';
   const res = await apiFetch(`/api/notes/folders/${encoded}${qs}`, {
     method: 'DELETE',
   });
-  await handleJson(res);
+  return handleJson<{ moved_to_trash?: boolean }>(res);
 }
 
 export async function getNote(notePath: string, signal?: AbortSignal): Promise<NoteContent> {
@@ -190,13 +186,25 @@ export async function createNote(name: string, content = ''): Promise<NoteConten
   return handleJson<NoteContent>(res);
 }
 
-export async function saveNote(notePath: string, content: string): Promise<NoteContent> {
+/**
+ * Saves a note. `baseMtime` is the file time we loaded/saved last: the server
+ * answers 409 if another program changed the file since then (unless `force`).
+ * A missing file answers 404 (saving never creates files).
+ */
+export async function saveNote(
+  notePath: string,
+  content: string,
+  options: { baseMtime?: number; force?: boolean } = {}
+): Promise<NoteContent> {
+  const payload: { content: string; base_mtime?: number; force?: boolean } = { content };
+  if (typeof options.baseMtime === 'number') payload.base_mtime = options.baseMtime;
+  if (options.force) payload.force = true;
   const res = await apiFetch(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(payload),
     }
   );
   return handleJson<NoteContent>(res);
@@ -214,12 +222,12 @@ export async function renameNote(notePath: string, newName: string): Promise<Not
   return handleJson<NoteContent>(res);
 }
 
-export async function deleteNote(notePath: string): Promise<void> {
+export async function deleteNote(notePath: string): Promise<{ moved_to_trash?: boolean }> {
   const res = await apiFetch(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     { method: 'DELETE' }
   );
-  await handleJson(res);
+  return handleJson<{ moved_to_trash?: boolean }>(res);
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -232,6 +240,7 @@ export async function updateSettings(payload: {
   model?: string;
   api_keys?: Record<string, string>;
   api_base?: string;
+  provider_bases?: Record<string, string>;
   notes_dir?: string;
   system_prompt?: string;
 }): Promise<AppSettings> {
@@ -263,14 +272,7 @@ async function consumeSseStream(
   onError: (err: string) => void
 ): Promise<void> {
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      detail = data.detail || data.message || detail;
-    } catch {
-      // ignore
-    }
-    onError(detail);
+    onError(await errorDetail(res));
     return;
   }
 

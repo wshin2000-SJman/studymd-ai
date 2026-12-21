@@ -18,8 +18,8 @@ AppUpdatesURL=https://github.com/wshin2000-SJman/studymd-ai
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
+; Per-user install only (no admin rights, no "install for all users" option).
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=output
 OutputBaseFilename=MyTinyLibrary-Setup-{#MyAppVersion}
 SetupIconFile=..\frontend\public\favicon.ico
@@ -35,6 +35,11 @@ CloseApplications=yes
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+
+[CustomMessages]
+korean.AskDeleteSettings=설정과 API 키도 삭제할까요?%n%n[예]를 누르면 설정 파일(API 키 포함)을 지웁니다.%n[아니요]를 누르면 다시 설치했을 때 그대로 쓸 수 있게 남겨 둡니다.%n%n작성한 노트(문서\MyTinyLibrary 등)는 어느 쪽을 골라도 지우지 않습니다.
+english.AskDeleteSettings=Also delete your settings and API keys?%n%nYes: delete the settings file (including API keys).%nNo: keep them for a future reinstall.%n%nYour notes (e.g. Documents\MyTinyLibrary) are never deleted.
+japanese.AskDeleteSettings=設定と API キーも削除しますか?%n%n[はい] 設定ファイル (API キーを含む) を削除します。%n[いいえ] 再インストール時のために残します。%n%n作成したノート (ドキュメント\MyTinyLibrary など) はどちらを選んでも削除されません。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
@@ -52,3 +57,30 @@ Name: "{autoprograms}\{#MyAppName} アンインストール"; Filename: "{uninst
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// On uninstall, ask whether to delete settings/API keys. Notes are never deleted.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+  // Silent uninstall: keep settings (cannot ask).
+  if UninstallSilent then
+    Exit;
+  if MsgBox(CustomMessage('AskDeleteSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    Exit;
+
+  // Current location: %APPDATA%\MyTinyLibrary\data (settings.json with API keys)
+  DataDir := ExpandConstant('{userappdata}\MyTinyLibrary\data');
+  if DirExists(DataDir) then
+    DelTree(DataDir, True, True, True);
+  // Remove the parent folder only if it is now empty.
+  RemoveDir(ExpandConstant('{userappdata}\MyTinyLibrary'));
+
+  // Legacy location from older versions: <install folder>\data. ({app}\notes is kept.)
+  DataDir := ExpandConstant('{app}\data');
+  if DirExists(DataDir) then
+    DelTree(DataDir, True, True, True);
+end;

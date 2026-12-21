@@ -4,39 +4,81 @@ mod notes;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use flate2::read::GzDecoder;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::config::ConfigManager;
+use crate::config::{atomic_write_bytes, ConfigManager};
 use crate::notes::StatsCache;
 
 const CSP_HEADER: &str = "default-src 'self'; \
     script-src 'self'; \
-    style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; \
-    font-src 'self' https://cdn.jsdelivr.net data:; \
-    img-src 'self' data: https:; \
-    connect-src 'self' http://127.0.0.1:* http://localhost:* https:; \
+    style-src 'self' 'unsafe-inline'; \
+    font-src 'self' data:; \
+    img-src 'self' data: blob:; \
+    connect-src 'self'; \
+    object-src 'none'; \
     base-uri 'self'; \
+    form-action 'self'; \
     frame-ancestors 'none';";
+
+/// Notes are limited to 5 MB and images to 10 MB in the handlers; this caps any request body.
+const MAX_BODY_BYTES: usize = 12 * 1024 * 1024;
+const SESSION_COOKIE: &str = "mtl_session";
+const ENGINE_NAME: &str = "rust-standalone";
+
+const RELAUNCH_PAGE: &str = r#"<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>My Tiny Library</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f0e4;color:#3b3127;font-family:"Pretendard","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif}
+main{max-width:30rem;padding:2rem;text-align:center;line-height:1.7}
+h1{font-size:1.35rem;margin:0 0 .75rem}
+p{margin:0;color:#5c4f42}
+</style>
+</head>
+<body>
+<main>
+<h1>앱 아이콘으로 다시 열어 주세요</h1>
+<p>보안을 위해 My Tiny Library는 앱 아이콘(또는 실행 파일)으로 열었을 때만 화면을 보여 줍니다. 이 창을 닫고 앱 아이콘을 다시 눌러 주세요.</p>
+</main>
+</body>
+</html>
+"#;
 
 pub struct AppState {
     pub config: ConfigManager,
     pub stats_cache: Arc<StatsCache>,
     pub http_client: reqwest::Client,
     pub session_token: String,
+    pub launch_secret: String,
+    /// `MTL_DEV=1`: no cookie required (Vite dev server on another port).
+    pub dev_mode: bool,
+    pub port: u16,
     pub sse_semaphore: Arc<Semaphore>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InstanceInfo {
+    port: u16,
+    launch_secret: String,
 }
 
 fn generate_token() -> String {
@@ -45,18 +87,96 @@ fn generate_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn is_allowed_host(host: &str) -> bool {
-    let h = host.split(':').next().unwrap_or("").to_lowercase();
-    matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn is_allowed_origin(origin: &str) -> bool {
-    if let Ok(u) = url::Url::parse(origin) {
-        if let Some(host) = u.host_str() {
-            return matches!(host, "127.0.0.1" | "localhost");
-        }
+/// Splits a Host header into (lowercase host, port). Handles `[::1]:8000`.
+pub(crate) fn parse_host_header(host: &str) -> Option<(String, Option<u16>)> {
+    let h = host.trim();
+    if h.is_empty() {
+        return None;
     }
-    false
+    if let Some(rest) = h.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?.parse().ok()?)
+        };
+        return Some((addr.to_ascii_lowercase(), port));
+    }
+    match h.rsplit_once(':') {
+        Some((name, p)) => {
+            if name.is_empty() || name.contains(':') {
+                return None; // bare IPv6 without brackets is not a valid Host header
+            }
+            Some((name.to_ascii_lowercase(), Some(p.parse().ok()?)))
+        }
+        None => Some((h.to_ascii_lowercase(), None)),
+    }
+}
+
+fn is_loopback_name(h: &str) -> bool {
+    matches!(h, "127.0.0.1" | "localhost" | "::1")
+}
+
+pub(crate) fn is_allowed_host(host: &str) -> bool {
+    matches!(parse_host_header(host), Some((h, _)) if is_loopback_name(&h))
+}
+
+/// Origin must be this app (loopback host and, unless `port` is None, the same port).
+pub(crate) fn is_allowed_origin(origin: &str, port: Option<u16>) -> bool {
+    let Ok(u) = url::Url::parse(origin) else {
+        return false;
+    };
+    if u.scheme() != "http" {
+        return false;
+    }
+    let host_ok = match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    host_ok && port.map_or(true, |p| u.port_or_known_default() == Some(p))
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .find(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim())
+}
+
+fn has_valid_cookie(state: &AppState, headers: &HeaderMap) -> bool {
+    cookie_value(headers, SESSION_COOKIE)
+        .map(|v| ct_eq(v.as_bytes(), state.session_token.as_bytes()))
+        .unwrap_or(false)
+}
+
+/// The cookie only counts for requests from this app's own pages (or direct navigation),
+/// not from other local sites that share the same host name on a different port.
+fn cookie_context_ok(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(v) => v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none"),
+    }
+}
+
+fn request_host(req: &Request) -> Option<String> {
+    req.headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
 }
 
 async fn security_middleware(
@@ -67,10 +187,9 @@ async fn security_middleware(
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
-    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_host(host) {
-            return (StatusCode::BAD_REQUEST, "Invalid Host header").into_response();
-        }
+    // Missing Host is rejected too (DNS-rebinding guard).
+    if !request_host(&req).map(|h| is_allowed_host(&h)).unwrap_or(false) {
+        return (StatusCode::BAD_REQUEST, "Invalid Host header").into_response();
     }
 
     if path.starts_with("/api/") && method != Method::OPTIONS {
@@ -88,14 +207,18 @@ async fn security_middleware(
             }
         }
 
+        let is_public = path == "/api/health" || path == "/api/session";
         let is_asset_get = method == Method::GET && path.starts_with("/api/notes/assets/");
-        if path != "/api/health" && path != "/api/session" && !is_asset_get {
-            let provided = req
-                .headers()
+        if !is_public {
+            let headers = req.headers();
+            let header_ok = headers
                 .get("x-studymd-token")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if provided.as_bytes() != state.session_token.as_bytes() {
+                .map(|t| ct_eq(t.as_bytes(), state.session_token.as_bytes()))
+                .unwrap_or(false);
+            let cookie_ok = cookie_context_ok(headers) && has_valid_cookie(&state, headers);
+            let dev_asset = state.dev_mode && is_asset_get;
+            if !(header_ok || cookie_ok || dev_asset) {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(serde_json::json!({ "detail": "유효한 세션 토큰이 필요합니다." })),
@@ -133,26 +256,34 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         "status": "ok",
         "provider": settings.provider,
         "model": settings.model,
-        "engine": "rust-standalone"
+        "engine": ENGINE_NAME
     }))
     .into_response()
 }
 
 async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let sfs = req
-        .headers()
+    let headers = req.headers();
+    let sfs = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let origin = req
-        .headers()
+    let origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !sfs.eq_ignore_ascii_case("same-origin") && !is_allowed_origin(origin) {
+    let origin_port = if state.dev_mode { None } else { Some(state.port) };
+    if !sfs.eq_ignore_ascii_case("same-origin") && !is_allowed_origin(origin, origin_port) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "detail": "허용되지 않은 출처의 세션 요청입니다." })),
+        )
+            .into_response();
+    }
+    if !state.dev_mode && !(cookie_context_ok(headers) && has_valid_cookie(&state, headers)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "detail": "앱 아이콘으로 다시 열어 주세요." })),
         )
             .into_response();
     }
@@ -173,8 +304,30 @@ fn decompress_if_needed(asset: &EmbeddedAsset) -> Vec<u8> {
     out
 }
 
+fn relaunch_page() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(RELAUNCH_PAGE),
+    )
+        .into_response()
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(query?.as_bytes())
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
 async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let raw_path = req.uri().path().trim_start_matches('/');
+    if raw_path == "api" || raw_path.starts_with("api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "detail": "없는 API 주소입니다." })),
+        )
+            .into_response();
+    }
     let accepts_gzip = req
         .headers()
         .get(header::ACCEPT_ENCODING)
@@ -206,22 +359,81 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
         }
     }
 
-    // Serve index.html with injected session token
+    // Launch link from the app icon: trade the launch secret for an HttpOnly session cookie.
+    if let Some(secret) = query_param(req.uri().query(), "launch") {
+        if !ct_eq(secret.as_bytes(), state.launch_secret.as_bytes()) {
+            return relaunch_page();
+        }
+        let cookie = format!(
+            "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+            state.session_token
+        );
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, "/".to_string()),
+                (header::SET_COOKIE, cookie),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+        )
+            .into_response();
+    }
+
+    if !state.dev_mode && !has_valid_cookie(&state, req.headers()) {
+        return relaunch_page();
+    }
+
     let Some(index_asset) = get_asset("index.html") else {
         return (StatusCode::NOT_FOUND, "Frontend bundle not found").into_response();
     };
     let html_bytes = decompress_if_needed(&index_asset);
-    let mut html = String::from_utf8_lossy(&html_bytes).to_string();
-    let meta = format!(
-        r#"<meta name="studymd-token" content="{}" />"#,
-        state.session_token
-    );
-    if let Some(pos) = html.find("</head>") {
-        html.insert_str(pos, &format!("  {meta}\n  "));
-    } else {
-        html = format!("{meta}{html}");
-    }
+    let html = String::from_utf8_lossy(&html_bytes).to_string();
     ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
+}
+
+fn read_instance(path: &Path) -> Option<InstanceInfo> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// True if an earlier copy of this app is answering on `port`.
+async fn instance_alive(port: u16) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{port}/api/health"))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("engine").and_then(|e| e.as_str()).map(|e| e == ENGINE_NAME))
+        .unwrap_or(false)
+}
+
+/// Prefers the last used port so the page origin (and its saved browser data) stays the same.
+async fn bind_listener(preferred: Option<u16>) -> TcpListener {
+    let mut candidates: Vec<u16> = preferred.filter(|p| *p != 0).into_iter().collect();
+    candidates.extend(8000..=8015);
+    for port in candidates {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+            return l;
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("failed to bind local port")
 }
 
 fn launch_app_window(url: &str) {
@@ -271,13 +483,55 @@ fn launch_app_window(url: &str) {
 #[tokio::main]
 async fn main() {
     let no_browser = std::env::args().any(|a| a == "--no-browser");
+    let dev_mode = std::env::var("MTL_DEV").map(|v| v.trim() == "1").unwrap_or(false);
     let config = ConfigManager::new();
     let _ = config.load();
 
+    // Single instance: if an earlier copy is still running, just open its window.
+    let instance_path = config.data_dir.join("instance.json");
+    let previous = read_instance(&instance_path);
+    if let Some(prev) = &previous {
+        if !prev.launch_secret.is_empty() && instance_alive(prev.port).await {
+            println!(
+                "My Tiny Library가 이미 실행 중입니다 (http://127.0.0.1:{}). 기존 창을 엽니다.",
+                prev.port
+            );
+            if !no_browser {
+                launch_app_window(&format!(
+                    "http://127.0.0.1:{}/?launch={}",
+                    prev.port, prev.launch_secret
+                ));
+            }
+            return;
+        }
+    }
+
+    let listener = bind_listener(previous.as_ref().map(|p| p.port)).await;
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(e) => {
+            eprintln!("로컬 포트를 확인하지 못했습니다: {e}");
+            return;
+        }
+    };
+
+    let launch_secret = generate_token();
+    let info = InstanceInfo {
+        port,
+        launch_secret: launch_secret.clone(),
+    };
+    match serde_json::to_vec_pretty(&info) {
+        Ok(bytes) => {
+            if let Err(e) = atomic_write_bytes(&instance_path, &bytes, true) {
+                eprintln!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}");
+            }
+        }
+        Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
+    }
+
     let http_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
         .build()
         .expect("failed to build HTTP client");
 
@@ -286,6 +540,9 @@ async fn main() {
         stats_cache: Arc::new(RwLock::new(HashMap::new())),
         http_client,
         session_token: generate_token(),
+        launch_secret: launch_secret.clone(),
+        dev_mode,
+        port,
         sse_semaphore: Arc::new(Semaphore::new(4)),
     });
 
@@ -311,42 +568,89 @@ async fn main() {
                 .delete(notes::delete_note),
         )
         .fallback(serve_spa)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             security_middleware,
         ))
         .with_state(state);
 
-    // Bind 127.0.0.1:8000 (or next free port if 8000 is busy)
-    let mut listener = None;
-    for port in 8000..=8015 {
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
-            listener = Some(l);
-            break;
-        }
-    }
-    let listener = match listener {
-        Some(l) => l,
-        None => TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("failed to bind local port"),
-    };
-
-    let addr = listener.local_addr().unwrap();
-    let url = format!("http://127.0.0.1:{}", addr.port());
+    let url = format!("http://127.0.0.1:{port}");
+    let launch_url = format!("{url}/?launch={launch_secret}");
     println!("============================================");
     println!("  My Tiny Library (초경량 단독 실행 버전)");
     println!("  주소: {url}");
+    if no_browser {
+        println!("  브라우저에서 이 주소로 여세요: {launch_url}");
+    }
+    if dev_mode {
+        println!("  [개발 모드] MTL_DEV=1: 세션 쿠키 확인을 건너뜁니다.");
+    }
     println!("  종료하려면 이 창을 닫거나 Ctrl+C를 누르세요.");
     println!("============================================");
 
     if !no_browser {
-        let launch_url = url.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             launch_app_window(&launch_url);
         });
     }
 
-    axum::serve(listener, app).await.expect("server error");
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("서버 오류: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_header_parsing() {
+        assert_eq!(parse_host_header("127.0.0.1:8000"), Some(("127.0.0.1".into(), Some(8000))));
+        assert_eq!(parse_host_header("LOCALHOST"), Some(("localhost".into(), None)));
+        assert_eq!(parse_host_header("[::1]:8000"), Some(("::1".into(), Some(8000))));
+        assert_eq!(parse_host_header("[::1]"), Some(("::1".into(), None)));
+        assert_eq!(parse_host_header(""), None);
+        assert_eq!(parse_host_header("::1"), None);
+        assert_eq!(parse_host_header("[::1]x"), None);
+        assert_eq!(parse_host_header("host:notaport"), None);
+
+        assert!(is_allowed_host("127.0.0.1:8000"));
+        assert!(is_allowed_host("localhost:8003"));
+        assert!(is_allowed_host("[::1]:8000"));
+        assert!(!is_allowed_host("evil.com"));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:8000"));
+        assert!(!is_allowed_host("localhost.evil.com"));
+        assert!(!is_allowed_host(""));
+    }
+
+    #[test]
+    fn origin_check() {
+        assert!(is_allowed_origin("http://127.0.0.1:8000", Some(8000)));
+        assert!(is_allowed_origin("http://localhost:8000", Some(8000)));
+        assert!(is_allowed_origin("http://[::1]:8000", Some(8000)));
+        assert!(!is_allowed_origin("http://127.0.0.1:3000", Some(8000)));
+        assert!(is_allowed_origin("http://localhost:5173", None));
+        assert!(!is_allowed_origin("https://evil.com", None));
+        assert!(!is_allowed_origin("null", None));
+    }
+
+    #[test]
+    fn cookie_parsing_and_compare() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_static("a=1; mtl_session=abc ; b=2"));
+        assert_eq!(cookie_value(&h, "mtl_session"), Some("abc"));
+        assert_eq!(cookie_value(&h, "missing"), None);
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn launch_query_param() {
+        assert_eq!(query_param(Some("launch=xyz&a=1"), "launch").as_deref(), Some("xyz"));
+        assert_eq!(query_param(Some("a=1"), "launch"), None);
+        assert_eq!(query_param(None, "launch"), None);
+    }
 }

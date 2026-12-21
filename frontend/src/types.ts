@@ -10,6 +10,8 @@ export interface NoteContent {
   name: string;
   content: string;
   updated_at: string;
+  /** File modified time (ms since epoch). Missing on older servers. */
+  mtime?: number;
 }
 
 export interface AppSettings {
@@ -21,6 +23,10 @@ export interface AppSettings {
   notes_dir: string;
   system_prompt: string;
   presets: Record<string, string[]>;
+  /** Per-provider base URLs (newer servers). */
+  provider_bases?: Partial<Record<'ollama' | 'custom', string>>;
+  /** Absolute path of settings.json (newer servers). */
+  settings_file?: string;
 }
 
 export interface ChatMessage {
@@ -28,6 +34,8 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: string;
+  /** Error notice shown in the chat; never sent back to the AI. */
+  isError?: boolean;
 }
 
 export interface TocItem {
@@ -57,6 +65,11 @@ export interface FollowUpSelection {
   text: string;
   prefix?: string;
   suffix?: string;
+  /** Exact source offsets when known (editor selection or preview mapping). */
+  start?: number;
+  end?: number;
+  /** markdown.slice(start, end) at capture time, to detect stale offsets. */
+  sourceSlice?: string;
 }
 
 export type InsertMode = 'below_details' | 'below_callout' | 'footnote';

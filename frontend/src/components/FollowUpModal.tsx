@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Sparkles,
@@ -111,9 +111,30 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
     abortRef.current?.abort();
     onClose();
   };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
+
+  // Escape closes the dialog (ignored while the Korean IME is composing)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        handleCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Stop a running answer if the dialog goes away
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+    >
       <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
@@ -180,7 +201,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               >
                 <Quote className="h-4 w-4 shrink-0" />
                 <div>
-                  <div className="font-medium">아래 삽입 (인용구)</div>
+                  <div className="font-medium">아래 삽입 (콜아웃)</div>
                   <div className="text-[10px] opacity-75">&gt; 콜아웃 블록</div>
                 </div>
               </button>

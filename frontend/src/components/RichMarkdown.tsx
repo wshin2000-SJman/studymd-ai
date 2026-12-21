@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ImageOff } from 'lucide-react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import remarkMath from 'remark-math';
@@ -17,7 +18,22 @@ import {
   HelpCircle,
   Bookmark,
 } from 'lucide-react';
-import { slugifyHeading } from '../utils/markdown';
+import { extractToc, isRemoteUrl, remoteHost } from '../utils/markdown';
+import remarkHighlight from '../utils/remarkHighlight';
+
+// Only class names produced by the Markdown pipeline are kept, so a note can't
+// borrow app styles (e.g. "fixed inset-0") to draw over the screen.
+const SAFE_CLASS_NAME: [string, ...(string | RegExp)[]] = [
+  'className',
+  /^language-./,
+  /^hljs/,
+  /^math/,
+  /^katex/,
+  /^footnote/,
+  /^data-footnote/,
+  'contains-task-list',
+  'task-list-item',
+];
 
 const SANITIZE_SCHEMA = {
   ...defaultSchema,
@@ -31,16 +47,19 @@ const SANITIZE_SCHEMA = {
   attributes: {
     ...(defaultSchema.attributes || {}),
     details: ['open'],
-    code: [...(defaultSchema.attributes?.code || []), 'className'],
-    span: [...(defaultSchema.attributes?.span || []), 'className'],
-    div: [...(defaultSchema.attributes?.div || []), 'className'],
+    code: [SAFE_CLASS_NAME],
+    span: [...(defaultSchema.attributes?.span || []), SAFE_CLASS_NAME],
+    div: [...(defaultSchema.attributes?.div || []), SAFE_CLASS_NAME],
+    ul: [...(defaultSchema.attributes?.ul || []), SAFE_CLASS_NAME],
+    ol: [...(defaultSchema.attributes?.ol || []), SAFE_CLASS_NAME],
+    li: [SAFE_CLASS_NAME],
     a: [
       ...(defaultSchema.attributes?.a || []),
       'dataFootnoteRef',
       'dataFootnoteBackref',
       'ariaDescribedBy',
     ],
-    section: ['dataFootnotes', 'className'],
+    section: ['dataFootnotes', SAFE_CLASS_NAME],
   },
 };
 
@@ -51,7 +70,7 @@ function ensureKatexCss() {
   void import('katex/dist/katex.min.css');
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkMath];
+const REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkMath, remarkHighlight];
 // IMPORTANT: rehypeSanitize runs right after rehypeRaw (before rehypeKatex & rehypeHighlight)
 // so untrusted raw HTML is stripped while KaTeX math and syntax highlighting render cleanly.
 const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
@@ -60,38 +79,6 @@ const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['re
   [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 200, throwOnError: false }],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
-
-function preprocessHighlights(markdown: string): string {
-  // Fast path: skip line splitting if no highlight markers exist
-  if (!markdown.includes('==')) return markdown;
-  // Convert ==text== to <mark>text</mark> outside fenced code blocks, math blocks ($$), and inline code
-  const lines = markdown.split(/\r?\n/);
-  let inFence = false;
-  let inMathBlock = false;
-  return lines
-    .map((line) => {
-      if (/^\s*(```|~~~)/.test(line)) {
-        inFence = !inFence;
-        return line;
-      }
-      if (inFence) return line;
-      if (/^\s*\$\$\s*$/.test(line)) {
-        inMathBlock = !inMathBlock;
-        return line;
-      }
-      if (inMathBlock) return line;
-      // Split by inline code spans and inline math ($...$) so we don't touch `==` inside them
-      return line
-        .split(/(`[^`]*`|\$[^$\n]+\$)/g)
-        .map((segment, idx) =>
-          idx % 2 === 1
-            ? segment
-            : segment.replace(/==([^=\n]+?)==/g, '<mark>$1</mark>')
-        )
-        .join('');
-    })
-    .join('\n');
-}
 
 function getTextFromChildren(children: React.ReactNode): string {
   if (typeof children === 'string' || typeof children === 'number') {
@@ -161,7 +148,7 @@ const CALLOUT_STYLES: Record<
   },
 };
 
-const CodeBlock: React.FC<{ children?: React.ReactNode }> = React.memo(({ children }) => {
+const CodeBlock: React.FC<{ children?: React.ReactNode; srcAttrs?: Record<string, number> }> = React.memo(({ children, srcAttrs }) => {
   const [copied, setCopied] = useState(false);
 
   let codeText = '';
@@ -187,7 +174,7 @@ const CodeBlock: React.FC<{ children?: React.ReactNode }> = React.memo(({ childr
   };
 
   return (
-    <div className="group/code relative my-3 overflow-hidden rounded-lg border border-slate-800 bg-slate-900">
+    <div {...srcAttrs} className="group/code relative my-3 overflow-hidden rounded-lg border border-slate-800 bg-slate-900">
       <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-950/50 px-3 py-1 text-[10px] text-slate-400">
         <span className="font-mono uppercase tracking-wider">{lang || 'code'}</span>
         <button
@@ -215,186 +202,305 @@ const CodeBlock: React.FC<{ children?: React.ReactNode }> = React.memo(({ childr
   );
 });
 
+interface HastLike {
+  position?: {
+    start?: { line?: number; offset?: number };
+    end?: { line?: number; offset?: number };
+  };
+}
+
 interface RichMarkdownProps {
   content: string;
   enableHeadingIds?: boolean;
-  onToggleCheckbox?: (index: number) => void;
-  onFootnoteClick?: (fnKey: string) => void;
+  /** Adds data-src-start/end (source offsets) on block elements. */
+  sourcePositions?: boolean;
+  /** Called with the 1-based source line of the clicked task item. */
+  onToggleCheckbox?: (line: number) => void;
+  /** Return true when the footnote was found and shown. */
+  onFootnoteClick?: (fnKey: string) => boolean;
+}
+
+/** Scrolls to an in-page anchor (#id) inside the nearest Markdown container. */
+function scrollToAnchor(from: HTMLElement, rawId: string): boolean {
+  let id = rawId;
+  try {
+    id = decodeURIComponent(rawId);
+  } catch {
+    // keep raw
+  }
+  if (!id) return false;
+  const root = (from.closest('.markdown-body, .prose') as HTMLElement | null) || document.body;
+  const candidates = [id, `user-content-${id}`, `user-content-user-content-${id.replace(/^user-content-/, '')}`];
+  let target: Element | null = null;
+  for (const c of candidates) {
+    target = root.querySelector(`[id="${CSS.escape(c)}"]`);
+    if (target) break;
+  }
+  if (!target) {
+    const lowered = id.toLowerCase();
+    target =
+      root.querySelector(`[data-heading-id="${CSS.escape(id)}"]`) ||
+      root.querySelector(`[data-heading-id="${CSS.escape(lowered)}"]`);
+  }
+  if (!target) return false;
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  return true;
 }
 
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
-  ({ content, enableHeadingIds = false, onToggleCheckbox, onFootnoteClick }) => {
-    const processed = useMemo(() => preprocessHighlights(content), [content]);
-
+  ({ content, enableHeadingIds = false, sourcePositions = false, onToggleCheckbox, onFootnoteClick }) => {
     useEffect(() => {
       if (content.includes('$')) {
         ensureKatexCss();
       }
     }, [content]);
 
-    const slugCount: Record<string, number> = {};
-    let checkboxIndex = 0;
+    // Heading ids come from the same TOC list the sidebar uses (looked up by
+    // source line), so clicking a TOC entry always finds its heading.
+    const headingIdByLine = useMemo(() => {
+      const map = new Map<number, string>();
+      if (!enableHeadingIds) return map;
+      for (const item of extractToc(content)) map.set(item.line, item.id);
+      return map;
+    }, [content, enableHeadingIds]);
 
-    const nextHeadingId = (rawChildren: React.ReactNode) => {
-      if (!enableHeadingIds) return undefined;
-      const plain = getTextFromChildren(rawChildren).replace(/\[\^\d+\]/g, '').trim();
-      const base = slugifyHeading(plain) || 'heading';
-      const count = slugCount[base] || 0;
-      slugCount[base] = count + 1;
-      return count === 0 ? base : `${base}-${count}`;
-    };
+    // Components are kept stable (values read through refs) so React updates
+    // the rendered blocks in place instead of re-creating them on every edit.
+    const headingIdByLineRef = useRef(headingIdByLine);
+    headingIdByLineRef.current = headingIdByLine;
+    const onToggleRef = useRef(onToggleCheckbox);
+    onToggleRef.current = onToggleCheckbox;
+    const onFootnoteRef = useRef(onFootnoteClick);
+    onFootnoteRef.current = onFootnoteClick;
+    const canToggle = Boolean(onToggleCheckbox);
+    const canFootnote = Boolean(onFootnoteClick);
 
-    return (
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={{
-          h1: ({ children, ...props }) => (
-            <h1 data-heading-id={nextHeadingId(children)} {...props}>
-              {children}
-            </h1>
-          ),
-          h2: ({ children, ...props }) => (
-            <h2 data-heading-id={nextHeadingId(children)} {...props}>
-              {children}
-            </h2>
-          ),
-          h3: ({ children, ...props }) => (
-            <h3 data-heading-id={nextHeadingId(children)} {...props}>
-              {children}
-            </h3>
-          ),
-          h4: ({ children, ...props }) => (
-            <h4 data-heading-id={nextHeadingId(children)} {...props}>
-              {children}
-            </h4>
-          ),
-          h5: ({ children, ...props }) => (
-            <h5 data-heading-id={nextHeadingId(children)} {...props}>
-              {children}
-            </h5>
-          ),
-          h6: ({ children, ...props }) => (
-            <h6 data-heading-id={nextHeadingId(children)} {...props}>
-              {children}
-            </h6>
-          ),
-          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-          blockquote: ({ children, ...props }) => {
-            const childArray = React.Children.toArray(children);
-            // Find first non-whitespace React element (usually <p>)
-            const firstElemIdx = childArray.findIndex((c) => React.isValidElement(c));
-            if (firstElemIdx !== -1) {
-              const firstElem = childArray[firstElemIdx] as React.ReactElement<{
-                children?: React.ReactNode;
-              }>;
-              const pChildren = React.Children.toArray(firstElem.props?.children);
-              const firstText = typeof pChildren[0] === 'string' ? pChildren[0] : '';
-              const headerMatch = firstText.match(/^\[!(\w+)\][+-]?\s*([^\n]*)(?:\n([\s\S]*))?$/i);
-              if (headerMatch) {
-                const typeKey = headerMatch[1].toLowerCase();
-                const style = CALLOUT_STYLES[typeKey] || CALLOUT_STYLES.note;
-                const customTitle = headerMatch[2]?.trim() || style.label;
-                const Icon = style.Icon;
+    const components = useMemo((): Components => {
+      const src = (node: unknown): Record<string, number> | undefined => {
+        if (!sourcePositions) return undefined;
+        const pos = (node as HastLike | undefined)?.position;
+        const start = pos?.start?.offset;
+        const end = pos?.end?.offset;
+        if (typeof start !== 'number' || typeof end !== 'number') return undefined;
+        return { 'data-src-start': start, 'data-src-end': end };
+      };
 
-                // Preserve all remaining inline React nodes (bold, code, links, math, mark, etc.)
-                const restInFirstP: React.ReactNode[] = [];
-                if (headerMatch[3]) {
-                  restInFirstP.push(headerMatch[3]);
-                }
-                let startSlice = 1;
-                // Skip leading <br> inserted by remarkBreaks right after the callout header line
-                if (
-                  pChildren[1] &&
-                  React.isValidElement(pChildren[1]) &&
-                  pChildren[1].type === 'br'
-                ) {
-                  startSlice = 2;
-                }
-                restInFirstP.push(...pChildren.slice(startSlice));
+      const headingId = (node: unknown) => {
+        if (!enableHeadingIds) return undefined;
+        const line = (node as HastLike | undefined)?.position?.start?.line;
+        return typeof line === 'number' ? headingIdByLineRef.current.get(line) : undefined;
+      };
 
-                const restBlocks = childArray.slice(firstElemIdx + 1);
-                const hasBody = restInFirstP.length > 0 || restBlocks.length > 0;
+      const heading = (Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') =>
+        ({ node, children, ...props }: { node?: unknown; children?: React.ReactNode } & React.HTMLAttributes<HTMLHeadingElement>) => (
+          <Tag data-heading-id={headingId(node)} {...src(node)} {...props}>
+            {children}
+          </Tag>
+        );
 
-                return (
+      return {
+        h1: heading('h1'),
+        h2: heading('h2'),
+        h3: heading('h3'),
+        h4: heading('h4'),
+        h5: heading('h5'),
+        h6: heading('h6'),
+        p: ({ node, children, ...props }) => (
+          <p {...src(node)} {...props}>
+            {children}
+          </p>
+        ),
+        ul: ({ node, children, ...props }) => (
+          <ul {...src(node)} {...props}>
+            {children}
+          </ul>
+        ),
+        ol: ({ node, children, ...props }) => (
+          <ol {...src(node)} {...props}>
+            {children}
+          </ol>
+        ),
+        li: ({ node, children, ...props }) => {
+          const line = (node as HastLike | undefined)?.position?.start?.line;
+          return (
+            <li data-src-line={line} {...src(node)} {...props}>
+              {children}
+            </li>
+          );
+        },
+        table: ({ node, children, ...props }) => (
+          <table {...src(node)} {...props}>
+            {children}
+          </table>
+        ),
+        details: ({ node, children, ...props }) => (
+          <details {...src(node)} {...props}>
+            {children}
+          </details>
+        ),
+        pre: ({ node, children }) => <CodeBlock srcAttrs={src(node)}>{children}</CodeBlock>,
+        img: ({ node: _node, src: imgSrc, alt, ...props }) => {
+          if (isRemoteUrl(imgSrc)) {
+            // Remote images are not loaded (privacy + offline); show a link instead.
+            return (
+              <a
+                href={imgSrc}
+                target="_blank"
+                rel="noreferrer noopener"
+                title={alt || imgSrc}
+                className="not-prose inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 no-underline hover:border-indigo-500 hover:text-slate-100"
+              >
+                <ImageOff className="h-3 w-3 shrink-0 text-slate-500" />
+                외부 이미지: {remoteHost(imgSrc || '')} (클릭하면 새 창에서 열림)
+              </a>
+            );
+          }
+          return <img src={imgSrc} alt={alt} loading="lazy" {...props} />;
+        },
+        blockquote: ({ node, children, ...props }) => {
+          const childArray = React.Children.toArray(children);
+          // Find first non-whitespace React element (usually <p>)
+          const firstElemIdx = childArray.findIndex((c) => React.isValidElement(c));
+          if (firstElemIdx !== -1) {
+            const firstElem = childArray[firstElemIdx] as React.ReactElement<{
+              children?: React.ReactNode;
+            }>;
+            const pChildren = React.Children.toArray(firstElem.props?.children);
+            const firstText = typeof pChildren[0] === 'string' ? pChildren[0] : '';
+            const headerMatch = firstText.match(/^\[!(\w+)\][+-]?\s*([^\n]*)(?:\n([\s\S]*))?$/i);
+            if (headerMatch) {
+              const typeKey = headerMatch[1].toLowerCase();
+              const style = CALLOUT_STYLES[typeKey] || CALLOUT_STYLES.note;
+              const customTitle = headerMatch[2]?.trim() || style.label;
+              const Icon = style.Icon;
+
+              // Preserve all remaining inline React nodes (bold, code, links, math, mark, etc.)
+              const restInFirstP: React.ReactNode[] = [];
+              if (headerMatch[3]) {
+                restInFirstP.push(headerMatch[3]);
+              }
+              let startSlice = 1;
+              // Skip leading <br> inserted by remarkBreaks right after the callout header line
+              if (
+                pChildren[1] &&
+                React.isValidElement(pChildren[1]) &&
+                pChildren[1].type === 'br'
+              ) {
+                startSlice = 2;
+              }
+              restInFirstP.push(...pChildren.slice(startSlice));
+
+              const restBlocks = childArray.slice(firstElemIdx + 1);
+              const hasBody = restInFirstP.length > 0 || restBlocks.length > 0;
+
+              return (
+                <div
+                  {...src(node)}
+                  className={`my-3 rounded-lg border-l-4 ${style.border} ${style.bg} px-4 py-3 text-sm`}
+                >
                   <div
-                    className={`my-3 rounded-lg border-l-4 ${style.border} ${style.bg} px-4 py-3 text-sm`}
+                    className={`mb-1 flex items-center gap-1.5 font-semibold ${style.titleColor}`}
                   >
-                    <div
-                      className={`mb-1 flex items-center gap-1.5 font-semibold ${style.titleColor}`}
-                    >
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span>{customTitle}</span>
-                    </div>
-                    {hasBody && (
-                      <div className="space-y-1.5 text-slate-200 leading-relaxed [&>p]:my-1">
-                        {restInFirstP.length > 0 && <p>{restInFirstP}</p>}
-                        {restBlocks}
-                      </div>
-                    )}
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span>{customTitle}</span>
                   </div>
-                );
-              }
+                  {hasBody && (
+                    <div className="space-y-1.5 text-slate-200 leading-relaxed [&>p]:my-1">
+                      {restInFirstP.length > 0 && <p>{restInFirstP}</p>}
+                      {restBlocks}
+                    </div>
+                  )}
+                </div>
+              );
             }
-            return <blockquote {...props}>{children}</blockquote>;
-          },
-          input: ({ type, checked, disabled: _disabled, ...props }) => {
-            if (type === 'checkbox') {
-              const idx = checkboxIndex++;
-              if (onToggleCheckbox) {
-                return (
-                  <input
-                    type="checkbox"
-                    checked={Boolean(checked)}
-                    onChange={() => onToggleCheckbox(idx)}
-                    className="mr-1.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-600 align-middle accent-indigo-500"
-                    {...props}
-                  />
-                );
-              }
+          }
+          return (
+            <blockquote {...src(node)} {...props}>
+              {children}
+            </blockquote>
+          );
+        },
+        input: ({ node: _node, type, checked, disabled: _disabled, ...props }) => {
+          if (type === 'checkbox') {
+            if (canToggle) {
               return (
                 <input
                   type="checkbox"
                   checked={Boolean(checked)}
-                  readOnly
-                  className="mr-1.5 h-3.5 w-3.5 rounded border-slate-600 align-middle accent-indigo-500"
+                  onChange={(e) => {
+                    const li = (e.currentTarget as HTMLElement).closest('[data-src-line]');
+                    const line = Number(li?.getAttribute('data-src-line'));
+                    if (Number.isFinite(line) && line > 0) onToggleRef.current?.(line);
+                  }}
+                  className="mr-1.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-600 align-middle accent-indigo-500"
                   {...props}
                 />
               );
             }
-            return <input type={type} checked={checked} {...props} />;
-          },
-          a: ({ href, children, ...props }) => {
-            const isFnRef =
-              Boolean(href) &&
-              ((href!.startsWith('#') && href!.includes('fn-')) ||
-                (props as Record<string, unknown>)['data-footnote-ref'] !== undefined);
-            if (isFnRef && href && onFootnoteClick) {
-              const keyMatch = href.match(/fn-(.+)$/);
-              const fnKey = keyMatch ? keyMatch[1] : getTextFromChildren(children).trim();
-              return (
-                <a
-                  href={href}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    onFootnoteClick(fnKey);
-                  }}
-                  title="클릭하여 주석 보기"
-                  {...props}
-                >
-                  {children}
-                </a>
-              );
-            }
             return (
-              <a href={href} target="_blank" rel="noreferrer" {...props}>
+              <input
+                type="checkbox"
+                checked={Boolean(checked)}
+                readOnly
+                className="mr-1.5 h-3.5 w-3.5 rounded border-slate-600 align-middle accent-indigo-500"
+                {...props}
+              />
+            );
+          }
+          return <input type={type} checked={checked} {...props} />;
+        },
+        a: ({ node: _node, href, children, ...props }) => {
+          const isFnRef =
+            Boolean(href) &&
+            ((href!.startsWith('#') && href!.includes('fn-')) ||
+              (props as Record<string, unknown>)['data-footnote-ref'] !== undefined);
+          if (isFnRef && href && canFootnote) {
+            const keyMatch = href.match(/fn-(.+)$/);
+            const fnKey = keyMatch ? keyMatch[1] : getTextFromChildren(children).trim();
+            return (
+              <a
+                href={href}
+                onClick={(e) => {
+                  if (onFootnoteRef.current?.(fnKey)) {
+                    e.preventDefault();
+                  } else if (scrollToAnchor(e.currentTarget, href.slice(1))) {
+                    e.preventDefault();
+                  }
+                }}
+                title="클릭하여 주석 보기"
+                {...props}
+              >
                 {children}
               </a>
             );
-          },
-        }}
-      >
-        {processed}
+          }
+          if (href && href.startsWith('#')) {
+            // In-page link: scroll inside the app instead of opening a new window.
+            return (
+              <a
+                href={href}
+                onClick={(e) => {
+                  e.preventDefault();
+                  scrollToAnchor(e.currentTarget, href.slice(1));
+                }}
+                {...props}
+              >
+                {children}
+              </a>
+            );
+          }
+          return (
+            <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
+              {children}
+            </a>
+          );
+        },
+      };
+    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote]);
+
+    return (
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} components={components}>
+        {content}
       </ReactMarkdown>
     );
   }

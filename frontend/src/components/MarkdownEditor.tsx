@@ -59,7 +59,11 @@ export interface MarkdownEditorHandle {
   insertText: (text: string, selectOffset?: number, selectLength?: number) => void;
   scrollToLine: (lineNumber: number) => void;
   getSelectedText: () => string;
+  /** Current selection (trimmed) with its exact offsets in the document. */
+  getSelectionRange: () => { from: number; to: number; text: string } | null;
   openSearch: () => void;
+  /** Opens the find & replace panel with the replace field focused. */
+  openReplace: () => void;
   setSearchTerm: (term: string) => void;
   findNextMatch: () => void;
   findPrevMatch: () => void;
@@ -189,6 +193,30 @@ const editorTheme = EditorView.theme({
   },
 });
 
+function openReplacePanel(view: EditorView): boolean {
+  openSearchPanel(view);
+  requestAnimationFrame(() => {
+    const input = view.dom.querySelector<HTMLInputElement>('.cm-search input[name="replace"]');
+    input?.focus();
+    input?.select();
+  });
+  return true;
+}
+
+/** Smallest single change that turns `from` into `to` (common prefix/suffix kept). */
+function minimalChange(from: string, to: string): { from: number; to: number; insert: string } {
+  let start = 0;
+  const maxStart = Math.min(from.length, to.length);
+  while (start < maxStart && from.charCodeAt(start) === to.charCodeAt(start)) start += 1;
+  let endFrom = from.length;
+  let endTo = to.length;
+  while (endFrom > start && endTo > start && from.charCodeAt(endFrom - 1) === to.charCodeAt(endTo - 1)) {
+    endFrom -= 1;
+    endTo -= 1;
+  }
+  return { from: start, to: endFrom, insert: to.slice(start, endTo) };
+}
+
 function runFormat(
   view: EditorView,
   prefix: string,
@@ -291,6 +319,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     const onScrollRef = useRef(onScrollFraction);
     const onPasteImageRef = useRef(onPasteImage);
     const syncingScrollRef = useRef(false);
+    // Values this editor sent up through onChange that React may still echo back.
+    const emittedRef = useRef<string[]>([]);
+    const latestValueRef = useRef(value);
+    latestValueRef.current = value;
 
     onChangeRef.current = onChange;
     onFocusRef.current = onFocus;
@@ -339,6 +371,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           },
         },
         {
+          key: 'Mod-h',
+          preventDefault: true,
+          run: (view) => openReplacePanel(view),
+        },
+        {
           key: 'Mod-Shift-h',
           run: (view) => {
             runFormat(view, '==', '==', '형광펜 강조');
@@ -350,6 +387,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       const domEvents = EditorView.domEventHandlers({
         focus: () => {
           onFocusRef.current?.();
+          return false;
+        },
+        compositionend: () => {
+          // Apply an external change that arrived while Korean IME was composing.
+          setTimeout(() => syncExternalValueRef.current(), 0);
           return false;
         },
         paste: (event) => {
@@ -382,7 +424,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
 
       const updateListener = EditorView.updateListener.of((update) => {
         if (update.docChanged) {
-          onChangeRef.current(update.state.doc.toString());
+          const doc = update.state.doc.toString();
+          const queue = emittedRef.current;
+          queue.push(doc);
+          if (queue.length > 20) queue.shift();
+          onChangeRef.current(doc);
         }
         if (update.selectionSet || update.docChanged) {
           const sel = update.state.selection.main;
@@ -446,16 +492,30 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       };
     }, []);
 
-    // Sync external value changes (e.g., switching notes, AI append, checkbox toggle)
-    useEffect(() => {
+    // Sync external value changes (AI append, checkbox toggle, reload...).
+    // - echoes of what we just typed are ignored (no reverting fast keystrokes)
+    // - nothing is replaced while the IME is composing (Korean input)
+    // - only the changed range is replaced, so cursor and undo history survive
+    const syncExternalValue = () => {
       const view = viewRef.current;
       if (!view) return;
+      const target = latestValueRef.current;
       const currentDoc = view.state.doc.toString();
-      if (currentDoc !== value) {
-        view.dispatch({
-          changes: { from: 0, to: currentDoc.length, insert: value },
-        });
+      if (currentDoc === target) {
+        emittedRef.current = [];
+        return;
       }
+      if (emittedRef.current.includes(target)) return;
+      if (view.composing) return; // retried on compositionend
+      emittedRef.current = [];
+      view.dispatch({ changes: minimalChange(currentDoc, target) });
+    };
+    const syncExternalValueRef = useRef(syncExternalValue);
+    syncExternalValueRef.current = syncExternalValue;
+
+    useEffect(() => {
+      syncExternalValue();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [value]);
 
     useImperativeHandle(
@@ -498,10 +558,26 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           const sel = view.state.selection.main;
           return view.state.sliceDoc(sel.from, sel.to).trim();
         },
+        getSelectionRange: () => {
+          const view = viewRef.current;
+          if (!view) return null;
+          const sel = view.state.selection.main;
+          const raw = view.state.sliceDoc(sel.from, sel.to);
+          const text = raw.trim();
+          if (!text) return null;
+          const lead = raw.length - raw.trimStart().length;
+          const from = sel.from + lead;
+          return { from, to: from + text.length, text };
+        },
         openSearch: () => {
           const view = viewRef.current;
           if (!view) return;
           openSearchPanel(view);
+        },
+        openReplace: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          openReplacePanel(view);
         },
         setSearchTerm: (term: string) => {
           const view = viewRef.current;

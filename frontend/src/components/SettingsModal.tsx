@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw, Palette } from 'lucide-react';
-import { fetchLiveModels, getApiBaseUrl, setApiBaseUrl, updateSettings } from '../api/client';
+import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
 
@@ -8,6 +8,34 @@ interface SettingsModalProps {
   settings: AppSettings;
   onClose: () => void;
   onSaved: (updated: AppSettings) => void;
+  /** Called before saving a new notes folder; return false to cancel the save. */
+  onBeforeNotesDirChange?: () => Promise<boolean>;
+  /** True when the real settings could not be loaded: saving is blocked so defaults never overwrite them. */
+  readOnly?: boolean;
+}
+
+/** Providers that can use their own server address (Base URL). */
+const BASE_URL_PROVIDERS = ['ollama', 'custom'] as const;
+type BaseUrlProvider = (typeof BASE_URL_PROVIDERS)[number];
+
+const BASE_URL_HINTS: Record<BaseUrlProvider, { label: string; placeholder: string }> = {
+  ollama: { label: 'Ollama 주소 (선택 — 비우면 내 PC의 Ollama)', placeholder: '예: http://localhost:11434' },
+  custom: { label: 'Custom / LiteLLM 프록시 주소', placeholder: '예: http://localhost:4000' },
+};
+
+function isBaseUrlProvider(p: string): p is BaseUrlProvider {
+  return (BASE_URL_PROVIDERS as readonly string[]).includes(p);
+}
+
+function initialBases(settings: AppSettings): Record<BaseUrlProvider, string> {
+  const result: Record<BaseUrlProvider, string> = { ollama: '', custom: '' };
+  if (settings.provider_bases) {
+    for (const p of BASE_URL_PROVIDERS) result[p] = settings.provider_bases[p] || '';
+  } else if (isBaseUrlProvider(settings.provider) && settings.api_base) {
+    // Older server: a single address belonging to the current provider
+    result[settings.provider] = settings.api_base;
+  }
+  return result;
 }
 
 const PROVIDERS = [
@@ -23,6 +51,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onClose,
   onSaved,
+  onBeforeNotesDirChange,
+  readOnly = false,
 }) => {
   const initialThemeRef = useRef<ThemeId>(getSavedTheme());
   const [theme, setTheme] = useState<ThemeId>(initialThemeRef.current);
@@ -35,10 +65,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     openrouter: '',
     custom: '',
   });
-  const [apiBase, setApiBase] = useState(settings.api_base);
+  const initialBasesRef = useRef(initialBases(settings));
+  const [bases, setBases] = useState<Record<BaseUrlProvider, string>>(initialBasesRef.current);
+  const currentBase = isBaseUrlProvider(provider) ? bases[provider] : '';
+  const customBaseChanged =
+    bases.custom.trim().replace(/\/+$/, '') !==
+    initialBasesRef.current.custom.trim().replace(/\/+$/, '');
   const [notesDir, setNotesDir] = useState(settings.notes_dir);
   const [systemPrompt, setSystemPrompt] = useState(settings.system_prompt);
-  const [remoteBackendUrl, setRemoteBackendUrl] = useState(getApiBaseUrl());
   const [saving, setSaving] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
   const [liveModels, setLiveModels] = useState<string[]>([]);
@@ -67,7 +101,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const res = await fetchLiveModels({
         provider,
         api_key: apiKeys[provider] || undefined,
-        api_base: apiBase || undefined,
+        api_base: currentBase.trim() || undefined,
       });
       setLiveModels(res.models);
       if (res.models.length === 0) {
@@ -92,11 +126,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      setError('설정을 불러오지 못해 지금은 저장할 수 없습니다. 창을 닫았다가 다시 열어 주세요.');
+      return;
+    }
     setSaving(true);
     setError(null);
-    const prevRemoteUrl = getApiBaseUrl();
+    if (notesDir.trim() !== settings.notes_dir && onBeforeNotesDirChange) {
+      const ok = await onBeforeNotesDirChange();
+      if (!ok) {
+        setSaving(false);
+        return;
+      }
+    }
     try {
-      setApiBaseUrl(remoteBackendUrl);
 
       const keysToSend: Record<string, string> = {};
       for (const [k, v] of Object.entries(apiKeys)) {
@@ -105,14 +148,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
-      const effectiveApiBase =
-        provider === 'ollama' || provider === 'custom' ? apiBase : '';
+      // Send only the addresses that changed (an empty string clears one).
+      const changedBases: Record<string, string> = {};
+      for (const p of BASE_URL_PROVIDERS) {
+        const next = bases[p].trim();
+        if (next !== initialBasesRef.current[p].trim()) changedBases[p] = next;
+      }
 
       const updated = await updateSettings({
         provider,
         model,
         api_keys: Object.keys(keysToSend).length > 0 ? keysToSend : undefined,
-        api_base: effectiveApiBase,
+        ...(settings.provider_bases
+          ? Object.keys(changedBases).length > 0
+            ? { provider_bases: changedBases }
+            : {}
+          : { api_base: currentBase.trim() }),
         notes_dir: notesDir,
         system_prompt: systemPrompt,
       });
@@ -120,12 +171,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onSaved(updated);
       onClose();
     } catch (err) {
-      // Revert remote URL if save failed
-      try {
-        setApiBaseUrl(prevRemoteUrl);
-      } catch {
-        // ignore
-      }
       setError((err as Error).message || '설정 저장에 실패했습니다.');
     } finally {
       setSaving(false);
@@ -133,7 +178,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+    >
       <form
         onSubmit={handleSave}
         className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl"
@@ -251,7 +300,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
               />
               <p className="mt-1 text-[11px] text-slate-500">
-                키는 내 PC의 <code className="text-slate-400">backend/data/settings.json</code>에만 로컬 저장됩니다.
+                키는 내 PC의 설정 파일
+                {settings.settings_file ? (
+                  <>
+                    {' '}
+                    (<code className="break-all text-slate-400">{settings.settings_file}</code>)
+                  </>
+                ) : null}
+                에만 저장됩니다.
               </p>
             </div>
           )}
@@ -308,19 +364,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Optional API Base URL for Ollama / Custom */}
-          {(provider === 'ollama' || provider === 'custom' || provider === 'openai') && (
+          {/* Server address (Base URL), saved separately for each provider */}
+          {isBaseUrlProvider(provider) && (
             <div>
               <label className="mb-1.5 block font-medium text-slate-300">
-                API Base URL (선택 — Ollama / LiteLLM 프록시용)
+                {BASE_URL_HINTS[provider].label}
               </label>
               <input
                 type="text"
-                value={apiBase}
-                onChange={(e) => setApiBase(e.target.value)}
-                placeholder="예: http://localhost:11434"
+                value={bases[provider]}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setBases((prev) => ({ ...prev, [provider]: value }));
+                }}
+                placeholder={BASE_URL_HINTS[provider].placeholder}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
               />
+              {provider === 'custom' &&
+                customBaseChanged &&
+                settings.has_api_keys.custom &&
+                !apiKeys.custom.trim() && (
+                  <p className="mt-1 text-[11px] text-amber-400">
+                    주소를 바꾸면 안전을 위해 저장된 Custom 키가 지워집니다. 새 주소에 맞는 키를 위 칸에 함께 입력해 주세요.
+                  </p>
+                )}
             </div>
           )}
 
@@ -351,21 +418,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
-          {/* Remote Backend URL (for mobile / Android Capacitor) */}
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">
-              <Server className="h-3.5 w-3.5 text-slate-400" />
-              원격 백엔드 서버 주소 (선택 — 모바일/안드로이드 연결 시 사용)
-            </label>
-            <input
-              type="text"
-              value={remoteBackendUrl}
-              onChange={(e) => setRemoteBackendUrl(e.target.value)}
-              placeholder="기본값 비움 (현재 로컬 서버 사용)"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
-
           {error && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-rose-300">
               {error}
@@ -383,7 +435,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || readOnly}
+            title={readOnly ? '설정을 불러오지 못해 지금은 저장할 수 없습니다.' : undefined}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
