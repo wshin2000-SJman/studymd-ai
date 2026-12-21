@@ -6,8 +6,11 @@ import type {
   SearchMatch,
 } from '../types';
 
-const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
+// Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
+const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
+// Live model lists may need a 5 s DNS check plus the provider's 30 s list call.
+const MODEL_LIST_TIMEOUT_MS = 45_000;
 const SSE_IDLE_TIMEOUT_MS = 90_000;
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
@@ -141,8 +144,8 @@ async function withTimeout<T>(
 }
 
 /** A JSON API call with the 30 s timeout. */
-function apiJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  return withTimeout(init.signal, REQUEST_TIMEOUT_MS, async (signal) =>
+function apiJson<T>(path: string, init: RequestInit = {}, ms = REQUEST_TIMEOUT_MS): Promise<T> {
+  return withTimeout(init.signal, ms, async (signal) =>
     handleJson<T>(await apiFetch(path, { ...init, signal }))
   );
 }
@@ -281,7 +284,7 @@ export async function fetchLiveModels(payload: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
-  });
+  }, MODEL_LIST_TIMEOUT_MS);
 }
 
 /**
@@ -400,7 +403,10 @@ async function streamSse(
       return;
     }
     if (!res.ok) {
-      fail(await errorDetail(res));
+      const detail = await errorDetail(res);
+      // Aborted (user or idle timeout) while reading the error body: route like any abort.
+      if (controller.signal.aborted) endEarly(detail);
+      else fail(detail);
       return;
     }
     reader = res.body?.getReader() ?? null;
@@ -442,7 +448,7 @@ async function streamSse(
         fail('응답 스트림이 완료되기 전에 연결이 끊겼습니다.');
         return;
       }
-      if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
         fail('스트리밍 응답 버퍼 한도를 초과했습니다.');
         return;
       }
