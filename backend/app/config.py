@@ -60,8 +60,11 @@ MODEL_PRESETS: Dict[str, List[str]] = {
         "openrouter/anthropic/claude-sonnet-5-5",
     ],
     "ollama": [
-        "ollama/gemma3",
-        "ollama/qwen2.5:7b",
+        "ollama/gemma4:12b",
+        "ollama/gemma4:e4b",
+        "ollama/qwen3.5:9b",
+        "ollama/qwen3.8:27b",
+        "ollama/gpt-oss:20b",
         "ollama/llama3.2",
     ],
     "custom": [],

@@ -275,8 +275,12 @@ pub fn model_presets() -> HashMap<String, Vec<String>> {
     m.insert(
         "ollama".into(),
         vec![
-            "ollama/gemma3".into(),
-            "ollama/qwen2.5:7b".into(),
+            // 2026-12-21 ollama.com/library 기준. 개인 PC에서 돌릴 만한 크기만.
+            "ollama/gemma4:12b".into(),
+            "ollama/gemma4:e4b".into(),
+            "ollama/qwen3.5:9b".into(),
+            "ollama/qwen3.8:27b".into(),
+            "ollama/gpt-oss:20b".into(),
             "ollama/llama3.2".into(),
         ],
     );
