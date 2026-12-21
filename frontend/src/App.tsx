@@ -47,6 +47,7 @@ import {
   findSurroundingContext,
 } from './utils/markdown';
 import type { NoteContent } from './types';
+import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
   FollowUpSelection,
@@ -97,6 +98,7 @@ export default function App() {
   const [autosaveNudge, setAutosaveNudge] = useState(0);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [serverGone, setServerGone] = useState(false);
 
   const [showLeftPane, setShowLeftPane] = useState(true);
   const [showRightPane, setShowRightPane] = useState(true);
@@ -390,6 +392,34 @@ export default function App() {
   }, [activeNotePath, isDirty, content, saveErrorCount, autosaveNudge, conflictOpen, handleSaveNote, clearAutoSaveTimer]);
 
   // Warn before closing tab with unsaved changes
+  // Check in with the server so it knows the window is open; it stops by itself a few
+  // minutes after the window is closed (there is no console window to close on Windows).
+  useEffect(() => {
+    let failures = 0;
+    const ping = () => {
+      fetch('/api/health', { cache: 'no-store', headers: { 'X-MTL-Heartbeat': '1' } })
+        .then((res) => {
+          if (!res.ok) throw new Error(String(res.status));
+          failures = 0;
+          setServerGone(false);
+        })
+        .catch(() => {
+          failures += 1;
+          if (failures >= 2) setServerGone(true);
+        });
+    };
+    ping();
+    const timer = setInterval(ping, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') ping();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
   useEffect(() => {
     if (!isDirty) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -744,7 +774,7 @@ export default function App() {
             className="flex items-center gap-2.5 rounded-lg px-1.5 py-1 text-left transition hover:bg-slate-800/70"
           >
             <img
-              src="/icon-192.png?v=mtl3"
+              src={logo192}
               alt="My Tiny Library"
               className="h-7 w-7 rounded-md object-cover shadow-sm ring-1 ring-slate-700/60"
             />
@@ -974,6 +1004,12 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {serverGone && (
+        <div className="fixed inset-x-0 top-0 z-[60] bg-rose-700 px-4 py-2 text-center text-sm font-medium text-white shadow-lg">
+          앱이 종료되어 연결이 끊겼습니다. 저장되지 않은 내용은 복사해 두고, My Tiny Library를 다시 실행해 주세요.
         </div>
       )}
 
