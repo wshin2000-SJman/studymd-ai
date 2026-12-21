@@ -47,6 +47,7 @@ import {
   findSurroundingContext,
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
+import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
@@ -125,7 +126,7 @@ export default function App() {
   // Text last confirmed on disk for the open note.
   const lastSavedBodyRef = useRef<string>('');
   // A save of `body` to `path` got no answer: it may have landed. Checked before the next save.
-  const unansweredSaveRef = useRef<{ path: string; body: string } | null>(null);
+  const unansweredSaveRef = useRef<UnansweredSave | null>(null);
   // Chat-history removals for a deleted note, run after the next note is shown.
   const afterSwitchRef = useRef<Array<() => void>>([]);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -151,6 +152,12 @@ export default function App() {
       autoSaveTimerRef.current = null;
     }
   }, []);
+
+  /** The open note has text that is not on disk yet (refs: current even between renders). */
+  const hasUnsavedEdits = useCallback(
+    () => Boolean(activeNotePathRef.current) && contentRef.current !== lastSavedBodyRef.current,
+    []
+  );
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -333,27 +340,35 @@ export default function App() {
       let failedPath = '';
       const result = await saveQueue.enqueue(async (): Promise<SaveResult> => {
         // Read the path at our turn: a rename/move that ran before us changed it.
+        // (A rename/move/delete is itself a queue job, so none runs during this one.)
         const targetPath = activeNotePathRef.current;
         if (!targetPath || sessionRef.current !== session) return 'skipped';
-        if (pathOpRef.current === targetPath) return 'skipped';
+        // A conflict is waiting for the user: don't stack a second dialog or toast.
+        if (conflictResolveRef.current) return 'skipped';
+        if (!options.manual && autosaveBlockedRef.current === targetPath) return 'skipped';
         if (options.manual) setBlocked(null);
 
         // An earlier save got no answer (timeout). If it did land, take the file's
         // new time as our base so this save is not reported as a conflict.
-        const unanswered = unansweredSaveRef.current;
-        if (unanswered && unanswered.path === targetPath) {
+        // Returns true when it landed (the check is then done).
+        const adoptIfLanded = async (): Promise<boolean> => {
+          const unanswered = unansweredSaveRef.current;
+          if (!unanswered || unanswered.path !== targetPath) return false;
           try {
             const onDisk = await getNote(targetPath);
-            if (sessionRef.current !== session) return 'skipped';
+            if (sessionRef.current !== session) return false;
+            const landed = adoptLandedSave(unanswered, targetPath, onDisk);
+            if (!landed) return false;
+            baseMtimeRef.current = landed.baseMtime;
+            lastSavedBodyRef.current = landed.lastSavedBody;
             unansweredSaveRef.current = null;
-            if (onDisk.content === unanswered.body && typeof onDisk.mtime === 'number') {
-              baseMtimeRef.current = onDisk.mtime;
-              lastSavedBodyRef.current = unanswered.body;
-            }
+            return true;
           } catch {
-            // Keep the check for next time; the save below reports its own error.
+            return false; // keep the check for next time; the save reports its own error
           }
-        }
+        };
+        await adoptIfLanded();
+        if (sessionRef.current !== session) return 'skipped';
 
         const body = overrideContent ?? contentRef.current;
         if (!options.force && body === lastSavedBodyRef.current) {
@@ -364,13 +379,20 @@ export default function App() {
 
         setIsSaving(true);
         try {
-          const saved = await saveNote(targetPath, body, {
-            baseMtime: baseMtimeRef.current,
-            force: options.force,
-          });
+          const put = () =>
+            saveNote(targetPath, body, { baseMtime: baseMtimeRef.current, force: options.force });
+          let saved;
+          try {
+            saved = await put();
+          } catch (err) {
+            // The unanswered save may have landed after our check: not a real conflict.
+            if (getErrorStatus(err) !== 409 || !(await adoptIfLanded())) throw err;
+            saved = await put();
+          }
           if (sessionRef.current === session) {
             if (typeof saved?.mtime === 'number') baseMtimeRef.current = saved.mtime;
             lastSavedBodyRef.current = body;
+            if (unansweredSaveRef.current?.path === targetPath) unansweredSaveRef.current = null;
             setSavedContent(body);
             setSaveErrorCount(0);
           }
@@ -481,16 +503,16 @@ export default function App() {
    * failed asks whether to leave anyway ('skipped' never asks).
    * 'stay': the user wants to stay; 'discard': leave without saving.
    */
-  const saveBeforeLeave = useCallback(async (): Promise<'ok' | 'discard' | 'stay'> => {
+  const saveBeforeLeave = useCallback(async (): Promise<LeaveResult> => {
     clearAutoSaveTimer();
-    if (!activeNotePathRef.current || !isDirtyRef.current) {
+    if (!hasUnsavedEdits()) {
       await saveQueue.idle();
       return 'ok';
     }
     const result = await handleSaveNote(undefined, { manual: true });
     if (result !== 'failed') return 'ok';
     return window.confirm('저장에 실패했습니다. 저장하지 않고 이동할까요?') ? 'discard' : 'stay';
-  }, [clearAutoSaveTimer, handleSaveNote, saveQueue]);
+  }, [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, saveQueue]);
 
   /** Returns false when the user wants to stay on the open note. */
   const ensureSavedBeforeLeave = useCallback(
@@ -504,28 +526,20 @@ export default function App() {
         setMobileTab('note');
         return true;
       }
-      const leave = await saveBeforeLeave();
-      if (leave === 'stay') return false;
       const session = sessionRef.current;
-      const loaded = await fetchNoteToShow(nextPath);
-      if (!loaded) return false;
-      // Typing continued in the old note while the next one was loading: save it
-      // before switching so those keystrokes are not dropped.
-      if (
-        leave === 'ok' &&
-        sessionRef.current === session &&
-        activeNotePathRef.current &&
-        isDirtyRef.current
-      ) {
-        const again = await saveBeforeLeave();
-        if (again === 'stay' || loaded.signal.aborted) return false;
-      }
-      if (loaded.signal.aborted) return false;
-      showLoadedNote(loaded.data);
-      setMobileTab('note');
-      return true;
+      // Saves, loads, then keeps saving any typing done meanwhile before switching.
+      const ok = await switchNote({
+        save: saveBeforeLeave,
+        fetch: () => fetchNoteToShow(nextPath),
+        isSameNote: () => sessionRef.current === session,
+        hasUnsavedEdits,
+        currentText: () => contentRef.current,
+        show: showLoadedNote,
+      });
+      if (ok) setMobileTab('note');
+      return ok;
     },
-    [fetchNoteToShow, saveBeforeLeave, showLoadedNote]
+    [fetchNoteToShow, hasUnsavedEdits, saveBeforeLeave, showLoadedNote]
   );
 
   const handleCreateNote = useCallback(
@@ -569,7 +583,12 @@ export default function App() {
         }
         // Claim the queue: no save can run between our turn and the delete.
         const deleted = await saveQueue.enqueue(() =>
-          withPathOp(notePath, () => deleteNote(notePath))
+          withPathOp(notePath, async () => {
+            const res = await deleteNote(notePath);
+            // Saves queued behind us for the deleted note have nothing to save to.
+            if (activeNotePathRef.current === notePath) sessionRef.current += 1;
+            return res;
+          })
         );
         removeChatHistory(notePath);
         // The chat panel may write a mid-answer history for this note when it
@@ -577,8 +596,9 @@ export default function App() {
         if (activeNotePathRef.current === notePath) {
           afterSwitchRef.current.push(() => removeChatHistory(notePath));
         }
+        // The note is gone: if the list can't be read, close it rather than leave it open.
         const [nextList, statsData] = await Promise.all([
-          fetchNoteList(),
+          fetchNoteList().catch(() => [] as NoteSummary[]),
           getLibraryStats().catch(() => null),
         ]);
         if (statsData) setLibraryStats(statsData);
@@ -632,20 +652,22 @@ export default function App() {
           if (isDirtyRef.current) await handleSaveNote(undefined, { manual: true });
         }
         const deleted = await saveQueue.enqueue(() =>
-          withPathOp(affectsActive && activeAtStart ? activeAtStart : folderPath, () =>
-            deleteFolder(folderPath, hasChildren)
-          )
+          withPathOp(affectsActive && activeAtStart ? activeAtStart : folderPath, async () => {
+            const res = await deleteFolder(folderPath, hasChildren);
+            if (affectsActive && activeNotePathRef.current === activeAtStart) sessionRef.current += 1;
+            return res;
+          })
         );
         removeFolderChatHistory(folderPath);
         if (affectsActive && activeNotePathRef.current === activeAtStart) {
           afterSwitchRef.current.push(() => removeFolderChatHistory(folderPath));
         }
         const [nextNotes, nextFolders, statsData] = await Promise.all([
-          fetchNoteList(),
-          listFolders(),
+          fetchNoteList().catch(() => [] as NoteSummary[]),
+          listFolders().catch(() => null),
           getLibraryStats().catch(() => null),
         ]);
-        setFolders(nextFolders);
+        if (nextFolders) setFolders(nextFolders);
         if (statsData) setLibraryStats(statsData);
         if (affectsActive && activeNotePathRef.current === activeAtStart) {
           if (nextNotes.length > 0) {

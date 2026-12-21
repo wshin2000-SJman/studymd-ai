@@ -1,0 +1,66 @@
+/** Pure helpers for saving and switching notes (kept framework-free for tests). */
+
+/** A save that got no answer (timeout): it may still have reached the disk. */
+export type UnansweredSave = { path: string; body: string };
+
+/**
+ * If the unanswered save to `targetPath` did land (the disk holds exactly the
+ * text that was sent), returns the file time to use as the new base and the
+ * text now known to be saved. Otherwise null (keep the current behaviour).
+ */
+export function adoptLandedSave(
+  unanswered: UnansweredSave | null,
+  targetPath: string,
+  onDisk: { content: string; mtime?: number }
+): { baseMtime: number; lastSavedBody: string } | null {
+  if (!unanswered || unanswered.path !== targetPath) return null;
+  if (onDisk.content !== unanswered.body) return null;
+  if (typeof onDisk.mtime !== 'number') return null;
+  return { baseMtime: onDisk.mtime, lastSavedBody: unanswered.body };
+}
+
+/** 'ok': saved or nothing to save. 'discard': leave without saving. 'stay': don't leave. */
+export type LeaveResult = 'ok' | 'discard' | 'stay';
+
+export type SwitchNoteDeps<T> = {
+  /** Saves the open note before leaving (asks the user only when a save really failed). */
+  save: () => Promise<LeaveResult>;
+  /** Loads the next note; null when it failed or a newer load replaced it. */
+  fetch: () => Promise<{ data: T; signal: AbortSignal } | null>;
+  /** True while the note that was open at the start is still the open one. */
+  isSameNote: () => boolean;
+  /** True when the open note has text that is not on disk yet. */
+  hasUnsavedEdits: () => boolean;
+  /** Current editor text (to notice whether anything new was typed). */
+  currentText: () => string;
+  /** Shows the loaded note. */
+  show: (data: T) => void;
+};
+
+/**
+ * Leaves the open note for another one without dropping edits: saves, loads
+ * the next note, and then keeps saving while the old note got new typing
+ * (during the load or during a save) before showing the next note.
+ * Returns true when the next note is shown.
+ */
+export async function switchNote<T>(deps: SwitchNoteDeps<T>): Promise<boolean> {
+  const first = await deps.save();
+  if (first === 'stay') return false;
+  const loaded = await deps.fetch();
+  if (!loaded) return false;
+
+  if (first === 'ok') {
+    while (!loaded.signal.aborted && deps.isSameNote() && deps.hasUnsavedEdits()) {
+      const tried = deps.currentText();
+      const result = await deps.save();
+      if (result === 'stay') return false;
+      if (result === 'discard') break;
+      // A save that changed nothing (skipped) with no new typing: stop, don't spin.
+      if (deps.hasUnsavedEdits() && deps.currentText() === tried) break;
+    }
+  }
+
+  if (loaded.signal.aborted) return false;
+  deps.show(loaded.data);
+  return true;
+}
