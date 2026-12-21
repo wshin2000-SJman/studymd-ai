@@ -709,6 +709,10 @@ impl ConfigManager {
     }
 
     pub fn load(&self) -> AppSettings {
+        self.load_with(&backup_settings_file)
+    }
+
+    fn load_with(&self, backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> AppSettings {
         let mtime = fs::metadata(&self.settings_file)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -721,21 +725,33 @@ impl ConfigManager {
             }
         }
 
-        if !self.settings_file.exists() {
-            let defaults = AppSettings::default_with_notes_dir(&self.default_notes_dir);
-            let _ = self.save(&defaults);
-            return defaults;
-        }
-
-        let content = fs::read_to_string(&self.settings_file).unwrap_or_default();
+        let defaults = || AppSettings::default_with_notes_dir(&self.default_notes_dir);
+        let content = match fs::read_to_string(&self.settings_file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // First run: create the defaults file.
+                let d = defaults();
+                let _ = self.save(&d);
+                return d;
+            }
+            Err(_) => {
+                // Could not read it (sharing violation, I/O error, ...): never write over it,
+                // never cache; run on defaults for this call only.
+                eprintln!("{SETTINGS_UNREADABLE_LOG}");
+                return defaults();
+            }
+        };
         let trimmed = content.trim_start_matches('\u{feff}');
         let mut settings: AppSettings = match serde_json::from_str(trimmed) {
             Ok(s) => s,
             Err(_) => {
-                let _ = fs::copy(&self.settings_file, self.settings_file.with_extension("json.bak"));
-                let defaults = AppSettings::default_with_notes_dir(&self.default_notes_dir);
-                let _ = self.save(&defaults);
-                return defaults;
+                let d = defaults();
+                // Only replace the file when the unparsable original is safely backed up.
+                if backup(&self.settings_file).is_ok() {
+                    let _ = self.save(&d);
+                    prune_settings_backups(&self.settings_file, 3);
+                }
+                return d;
             }
         };
         settings.migrate_legacy_base();
@@ -797,9 +813,169 @@ impl ConfigManager {
     }
 }
 
+const SETTINGS_UNREADABLE_LOG: &str =
+    "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다)";
+
+/// Copy the settings file to `settings.json.bak-YYYYMMDD-HHMMSS` (`-1`, `-2`, ... if that
+/// name exists). Returns the backup path; never overwrites an existing backup.
+fn backup_settings_file(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let base = format!("{name}.bak-{stamp}");
+    for i in 0..1000u32 {
+        let cand = if i == 0 { base.clone() } else { format!("{base}-{i}") };
+        let dest = path.with_file_name(cand);
+        if dest.exists() {
+            continue;
+        }
+        fs::copy(path, &dest)?;
+        return Ok(dest);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many backups"))
+}
+
+/// Keep only the newest `keep` `settings.json.bak-*` files (by modification time, name as tie-break).
+fn prune_settings_backups(path: &Path, keep: usize) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let prefix = format!("{}.bak-", name.to_string_lossy());
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut found: Vec<(SystemTime, String, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with(&prefix) {
+                return None;
+            }
+            let m = e.metadata().ok()?.modified().ok()?;
+            Some((m, n, e.path()))
+        })
+        .collect();
+    found.sort();
+    let excess = found.len().saturating_sub(keep);
+    for (_, _, p) in found.into_iter().take(excess) {
+        let _ = fs::remove_file(p);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TmpDir(PathBuf);
+    impl TmpDir {
+        fn new() -> Self {
+            // Under target/ (not the OS temp dir): on macOS /var is rejected by the notes-dir policy.
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!("cfg-{}", rand::random::<u64>()));
+            fs::create_dir_all(&p).unwrap();
+            TmpDir(p)
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(self.0.join("data/settings.json"), fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cm_in(t: &TmpDir) -> ConfigManager {
+        let data = t.0.join("data");
+        fs::create_dir_all(&data).unwrap();
+        ConfigManager {
+            settings_file: data.join("settings.json"),
+            data_dir: data,
+            default_notes_dir: t.0.join("notes"),
+            cache: RwLock::new(None),
+        }
+    }
+
+    fn backups(cm: &ConfigManager) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&cm.data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("settings.json.bak-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn garbage_settings_are_backed_up_then_reset_and_backups_pruned() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        let s = cm.load();
+        assert_eq!(s.provider, AppSettings::default_with_notes_dir(&cm.default_notes_dir).provider);
+        let b = backups(&cm);
+        assert_eq!(b.len(), 1);
+        assert_eq!(fs::read_to_string(cm.data_dir.join(&b[0])).unwrap(), "{ not json");
+        // defaults were saved
+        assert!(serde_json::from_str::<AppSettings>(&fs::read_to_string(&cm.settings_file).unwrap()).is_ok());
+
+        // second garbage event in the same second keeps the first backup
+        fs::write(&cm.settings_file, "garbage two").unwrap();
+        *cm.cache.write().unwrap() = None;
+        cm.load();
+        let b = backups(&cm);
+        assert_eq!(b.len(), 2);
+        let contents: Vec<String> = b.iter().map(|n| fs::read_to_string(cm.data_dir.join(n)).unwrap()).collect();
+        assert!(contents.contains(&"{ not json".to_string()));
+        assert!(contents.contains(&"garbage two".to_string()));
+
+        // more than 3 -> oldest removed
+        for i in 0..4 {
+            fs::write(&cm.settings_file, format!("bad {i}")).unwrap();
+            *cm.cache.write().unwrap() = None;
+            cm.load();
+        }
+        let b = backups(&cm);
+        assert_eq!(b.len(), 3);
+        let contents: Vec<String> = b.iter().map(|n| fs::read_to_string(cm.data_dir.join(n)).unwrap()).collect();
+        assert!(!contents.contains(&"{ not json".to_string()));
+        assert!(contents.contains(&"bad 3".to_string()));
+    }
+
+    #[test]
+    fn failed_backup_means_nothing_is_written() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        let fail = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "no space"))
+        };
+        let s = cm.load_with(&fail);
+        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ not json");
+        assert!(backups(&cm).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_are_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let original = r#"{"provider":"gemini","api_keys":{"gemini":"k"}}"#;
+        fs::write(&cm.settings_file, original).unwrap();
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&cm.settings_file).is_ok() {
+            // running as root: permissions do not apply
+            return;
+        }
+        let s = cm.load();
+        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        assert!(cm.cache.read().unwrap().is_none());
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
+        assert!(backups(&cm).is_empty());
+    }
 
     #[test]
     fn old_settings_without_free_keys_load() {

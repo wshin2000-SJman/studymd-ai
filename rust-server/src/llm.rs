@@ -294,6 +294,7 @@ pub async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SettingsUpdate>,
 ) -> Response {
+    let _settings_guard = state.settings_lock.lock().await;
     let mut settings = state.config.load();
     if let Some(p) = req.provider {
         let p = p.trim().to_lowercase();

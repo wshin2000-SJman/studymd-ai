@@ -80,6 +80,8 @@ pub struct AppState {
     /// Seconds since `started` when the app window last checked in.
     pub last_seen_secs: AtomicU64,
     pub had_client: AtomicBool,
+    /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
+    pub settings_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -647,6 +649,7 @@ async fn main() {
         started: Instant::now(),
         last_seen_secs: AtomicU64::new(0),
         had_client: AtomicBool::new(false),
+        settings_lock: tokio::sync::Mutex::new(()),
     });
     // Without a console window there is nothing to close, so stop when the app window is gone.
     // Not with --no-browser or the dev server, where the user stops it by hand.
