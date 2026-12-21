@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
-use crate::config::{looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS};
+use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS, WEB_SEARCH_PROVIDERS};
 use crate::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,6 +32,14 @@ const DEFAULT_OLLAMA_BASE: &str = "http://localhost:11434";
 
 const TRUNCATED_NOTICE: &str = "\n\n> ⚠️ 답변이 길이 제한으로 잘렸습니다.";
 const SAFETY_NOTICE: &str = "\n\n> ⚠️ AI 안전 정책 때문에 답변이 중간에 멈췄습니다.";
+const PAUSE_NOTICE: &str = "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)";
+pub(crate) const NO_SEARCH_LINE: &str = "(이번 답은 웹 검색 없이 작성되었습니다)";
+pub(crate) const SEARCH_DENIED_MSG: &str =
+    "웹 검색이 거부되었습니다. 무료 키이거나 검색 한도를 넘었을 수 있습니다. 설정에서 '무료 키'를 표시하면 이 스위치가 꺼집니다.";
+pub(crate) const SEARCH_OFF_HINT: &str = " 웹 검색을 끄고 다시 해 보세요.";
+pub(crate) const FREE_503_HINT: &str = "무료 키는 서버가 붐빌 때 먼저 거절됩니다. Flash 계열 모델을 쓰면 덜 막힙니다.";
+const MAX_SOURCES: usize = 5;
+const MAX_TITLE_CHARS: usize = 80;
 const CUSTOM_BASE_REQUIRED: &str = "Custom 주소(Base URL)를 먼저 입력해 주세요.";
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +54,8 @@ pub struct ChatStreamRequest {
     pub note_title: Option<String>,
     pub note_context: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +68,8 @@ pub struct FollowUpStreamRequest {
     #[serde(default = "default_insert_mode")]
     pub insert_mode: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 fn default_insert_mode() -> String {
@@ -362,6 +374,9 @@ pub async fn update_settings(
             settings.api_keys.insert(k, v);
         }
     }
+    if let Some(fk) = req.free_keys {
+        crate::config::apply_free_keys(&mut settings, &fk);
+    }
     // Never send an old custom key to a new, different server.
     if custom_base_changed && !new_custom_key {
         settings.api_keys.insert("custom".into(), String::new());
@@ -437,14 +452,69 @@ async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8>
     out
 }
 
-/// Friendly Korean message plus a short excerpt of what the provider said.
-async fn http_error_message(resp: reqwest::Response) -> String {
-    let status = resp.status().as_u16();
-    let base = map_http_error(status);
+pub(crate) fn retry_status(n: u32) -> String {
+    format!("AI 서버가 붐벼 다시 시도하는 중… ({n}/2)")
+}
+
+/// Wait before retry number `attempt + 1` (attempt starts at 0); only 502/503/504, at most 2 retries.
+pub(crate) fn retry_delay(status: u16, attempt: u32) -> Option<Duration> {
+    match status {
+        502 | 503 | 504 if attempt < 2 => Some(Duration::from_secs(2u64 << attempt)),
+        _ => None,
+    }
+}
+
+/// Extra guidance for 400/402/403/429 when web search was on.
+pub(crate) fn search_error_hint(status: u16, body_detail: &str, web_search: bool) -> Option<&'static str> {
+    if !web_search || !matches!(status, 400 | 402 | 403 | 429) {
+        return None;
+    }
+    let d = body_detail.to_lowercase();
+    if ["search", "grounding", "tool"].iter().any(|k| d.contains(k)) {
+        Some(SEARCH_DENIED_MSG)
+    } else if matches!(status, 403 | 429) {
+        Some(SEARCH_OFF_HINT)
+    } else {
+        None
+    }
+}
+
+/// Composes the final error text from the general message, the provider's detail and the hints.
+fn final_error_message(
+    status: u16,
+    base_msg: String,
+    detail: Option<&str>,
+    provider: &str,
+    free: bool,
+    web_search: bool,
+) -> String {
+    let hint = search_error_hint(status, detail.unwrap_or(""), web_search);
+    let mut msg = if hint == Some(SEARCH_DENIED_MSG) { SEARCH_DENIED_MSG.to_string() } else { base_msg };
+    if (500..=599).contains(&status) && free && provider == "gemini" {
+        msg.push('\n');
+        msg.push_str(FREE_503_HINT);
+    }
+    if let Some(d) = detail {
+        msg.push_str(&format!("\n(AI 서버 메시지: {d})"));
+    }
+    if hint == Some(SEARCH_OFF_HINT) {
+        msg.push_str(SEARCH_OFF_HINT);
+    }
+    msg
+}
+
+/// Reads the (size- and time-limited) error body of a failed response.
+async fn read_error_detail(resp: reqwest::Response) -> Option<String> {
     let body = tokio::time::timeout(Duration::from_secs(10), read_body_limited(resp, 16 * 1024))
         .await
         .unwrap_or_default();
-    match extract_error_detail(&body) {
+    extract_error_detail(&body)
+}
+
+/// Friendly Korean message plus a short excerpt of what the provider said.
+async fn http_error_message(resp: reqwest::Response) -> String {
+    let base = map_http_error(resp.status().as_u16());
+    match read_error_detail(resp).await {
         Some(detail) => format!("{base}\n(AI 서버 메시지: {detail})"),
         None => base,
     }
@@ -710,11 +780,43 @@ struct LlmTarget {
     model_id: String,
     api_key: String,
     base: Option<ValidatedBase>,
+    free: bool,
+    web_search: bool,
+}
+
+pub(crate) const FREE_BLOCK_MSG: &str =
+    "무료 API에서는 웹 검색을 쓸 수 없습니다. 설정에서 '무료 키' 표시를 끄거나 유료 키를 쓰세요.";
+
+fn unsupported_msg(label: &str) -> String {
+    format!("지금 고른 AI({label})는 이 앱에서 웹 검색을 지원하지 않습니다.")
+}
+
+pub(crate) fn provider_label(provider: &str) -> &'static str {
+    match provider {
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        "anthropic" => "Claude",
+        "openrouter" => "OpenRouter",
+        "ollama" => "Ollama",
+        _ => "사용자 지정",
+    }
+}
+
+/// Returns the user-facing refusal when web search can't be used (unsupported first, then free key).
+pub(crate) fn web_search_block(provider: &str, free: bool) -> Option<String> {
+    if !WEB_SEARCH_PROVIDERS.contains(&provider) {
+        Some(unsupported_msg(provider_label(provider)))
+    } else if free {
+        Some(FREE_BLOCK_MSG.to_string())
+    } else {
+        None
+    }
 }
 
 async fn resolve_target(
     state: &AppState,
     model_override: Option<&str>,
+    web_search: bool,
 ) -> Result<LlmTarget, Response> {
     let settings = state.config.load();
     let full_model = model_override
@@ -736,6 +838,13 @@ async fn resolve_target(
         model_id = normalize_gemini_model(&model_id).ok_or_else(|| {
             err_resp(StatusCode::BAD_REQUEST, "Gemini 모델 이름에 사용할 수 없는 문자가 있습니다.")
         })?;
+    }
+
+    let free = is_free(&settings, &provider, &model_id);
+    if web_search {
+        if let Some(msg) = web_search_block(&provider, free) {
+            return Err(err_resp(StatusCode::BAD_REQUEST, msg));
+        }
     }
 
     let api_key = settings
@@ -773,6 +882,8 @@ async fn resolve_target(
         model_id,
         api_key,
         base,
+        free,
+        web_search,
     })
 }
 
@@ -832,6 +943,93 @@ pub(crate) enum StreamEvent {
     /// Shown to the user as text, but does not count as an answer.
     Notice(&'static str),
     Error(String),
+    /// A web page the provider consulted (collected for the footer, never shown inline).
+    Source { title: String, url: String },
+    SearchUsed,
+    SearchQuery(String),
+    SearchError,
+}
+
+/// Single-line text safe inside markdown link text: no brackets/backslash/angle brackets, newlines become spaces.
+fn clean_text(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '\\' | '<' | '>'))
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// Cleans one source for a markdown link. Returns None unless the URL is http(s).
+fn clean_source(title: &str, url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let safe_url = url.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
+    let mut cleaned = clean_text(title);
+    if cleaned.chars().count() > MAX_TITLE_CHARS {
+        cleaned = cleaned.chars().take(MAX_TITLE_CHARS).collect::<String>().trim_end().to_string() + "…";
+    }
+    if cleaned.is_empty() {
+        cleaned = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| safe_url.clone());
+    }
+    Some((cleaned, safe_url))
+}
+
+/// The line(s) appended after the answer when web search was requested.
+pub(crate) fn search_footer(
+    web_search: bool,
+    used: bool,
+    search_error: bool,
+    sources: &[(String, String)],
+    queries: &[String],
+) -> Option<String> {
+    if !web_search {
+        return None;
+    }
+    if search_error {
+        return Some(format!("\n\n> {SEARCH_DENIED_MSG}"));
+    }
+    if !used {
+        return Some(format!("\n\n{NO_SEARCH_LINE}"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    for (title, url) in sources {
+        if links.len() >= MAX_SOURCES {
+            break;
+        }
+        let Some((t, u)) = clean_source(title, url) else { continue };
+        if seen.contains(&u) {
+            continue;
+        }
+        links.push(format!("[{t}]({u})"));
+        seen.push(u);
+    }
+    let mut qs: Vec<String> = Vec::new();
+    for q in queries {
+        let q = clean_text(q);
+        if !q.is_empty() && !qs.contains(&q) {
+            qs.push(q);
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !links.is_empty() {
+        parts.push(format!("출처: {}", links.join(", ")));
+    }
+    if !qs.is_empty() {
+        parts.push(format!("검색어: {}", qs.join(", ")));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    // two spaces + newline = markdown hard break
+    Some(format!("\n\n{}", parts.join("  \n")))
 }
 
 fn sse_data(line: &str) -> Option<Value> {
@@ -873,6 +1071,22 @@ pub(crate) fn parse_gemini_line(line: &str, out: &mut Vec<StreamEvent>) {
             }
         }
     }
+    if let Some(g) = v.pointer("/candidates/0/groundingMetadata") {
+        let queries = g.get("webSearchQueries").and_then(|q| q.as_array());
+        let chunks = g.get("groundingChunks").and_then(|c| c.as_array());
+        if queries.is_some_and(|q| !q.is_empty()) || chunks.is_some_and(|c| !c.is_empty()) {
+            out.push(StreamEvent::SearchUsed);
+        }
+        for q in queries.into_iter().flatten().filter_map(|q| q.as_str()) {
+            out.push(StreamEvent::SearchQuery(q.to_string()));
+        }
+        for c in chunks.into_iter().flatten() {
+            if let Some(url) = c.pointer("/web/uri").and_then(|u| u.as_str()) {
+                let title = c.pointer("/web/title").and_then(|t| t.as_str()).unwrap_or("");
+                out.push(StreamEvent::Source { title: title.to_string(), url: url.to_string() });
+            }
+        }
+    }
     match v.pointer("/candidates/0/finishReason").and_then(|r| r.as_str()) {
         Some("MAX_TOKENS") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
         Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY") => {
@@ -896,9 +1110,26 @@ pub(crate) fn parse_anthropic_line(line: &str, out: &mut Vec<StreamEvent>) {
                 }
             }
         }
+        Some("content_block_start") => match v.pointer("/content_block/type").and_then(|t| t.as_str()) {
+            Some("server_tool_use") => out.push(StreamEvent::SearchUsed),
+            Some("web_search_tool_result") => match v.pointer("/content_block/content") {
+                Some(Value::Array(items)) => {
+                    for it in items {
+                        if let Some(url) = it.get("url").and_then(|u| u.as_str()) {
+                            let title = it.get("title").and_then(|t| t.as_str()).unwrap_or("");
+                            out.push(StreamEvent::Source { title: title.to_string(), url: url.to_string() });
+                        }
+                    }
+                }
+                Some(Value::Object(_)) => out.push(StreamEvent::SearchError),
+                _ => {}
+            },
+            _ => {}
+        },
         Some("message_delta") => match v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
             Some("max_tokens") => out.push(StreamEvent::Notice(TRUNCATED_NOTICE)),
             Some("refusal") => out.push(StreamEvent::Notice(SAFETY_NOTICE)),
+            Some("pause_turn") => out.push(StreamEvent::Notice(PAUSE_NOTICE)),
             _ => {}
         },
         _ => {}
@@ -914,6 +1145,22 @@ pub(crate) fn parse_openai_line(line: &str, out: &mut Vec<StreamEvent>) {
     if let Some(t) = v.pointer("/choices/0/delta/content").and_then(|x| x.as_str()) {
         if !t.is_empty() {
             out.push(StreamEvent::Delta(t.to_string()));
+        }
+    }
+    if let Some(anns) = v.pointer("/choices/0/delta/annotations").and_then(|a| a.as_array()) {
+        let mut any = false;
+        for a in anns {
+            if a.get("type").and_then(|t| t.as_str()) != Some("url_citation") {
+                continue;
+            }
+            if let Some(url) = a.pointer("/url_citation/url").and_then(|u| u.as_str()) {
+                if !any {
+                    out.push(StreamEvent::SearchUsed);
+                    any = true;
+                }
+                let title = a.pointer("/url_citation/title").and_then(|t| t.as_str()).unwrap_or("");
+                out.push(StreamEvent::Source { title: title.to_string(), url: url.to_string() });
+            }
         }
     }
     match v.pointer("/choices/0/finish_reason").and_then(|x| x.as_str()) {
@@ -983,22 +1230,77 @@ async fn send_request(
     builder: reqwest::RequestBuilder,
     wait: Duration,
     label: &str,
+    target: &LlmTarget,
     tx: &SseSender,
 ) -> Result<Option<reqwest::Response>, String> {
-    let sent = tokio::select! {
-        _ = tx.closed() => return Ok(None),
-        r = tokio::time::timeout(wait, builder.send()) => r,
-    };
-    let resp = match sent {
-        Err(_) => return Err(format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")),
-        Ok(Err(e)) if e.is_connect() => return Err(format!("{label} 서버에 연결할 수 없습니다.")),
-        Ok(Err(_)) => return Err(format!("{label} 서버와 통신하지 못했습니다.")),
-        Ok(Ok(r)) => r,
-    };
-    if !resp.status().is_success() {
-        return Err(http_error_message(resp).await);
+    let mut builder = builder;
+    let mut attempt: u32 = 0;
+    loop {
+        let next = builder.try_clone();
+        let sent = tokio::select! {
+            _ = tx.closed() => return Ok(None),
+            r = tokio::time::timeout(wait, builder.send()) => r,
+        };
+        let resp = match sent {
+            Err(_) => return Err(format!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.")),
+            Ok(Err(e)) if e.is_connect() => return Err(format!("{label} 서버에 연결할 수 없습니다.")),
+            Ok(Err(_)) => return Err(format!("{label} 서버와 통신하지 못했습니다.")),
+            Ok(Ok(r)) => r,
+        };
+        if resp.status().is_success() {
+            return Ok(Some(resp));
+        }
+        let status = resp.status().as_u16();
+        if let (Some(delay), Some(retry)) = (retry_delay(status, attempt), next) {
+            drop(resp);
+            attempt += 1;
+            let ev = json!({"type": "status", "message": retry_status(attempt)});
+            if tx.send(Ok(Event::default().data(ev.to_string()))).await.is_err() {
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = tx.closed() => return Ok(None),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            builder = retry;
+            continue;
+        }
+        let base = map_http_error(status);
+        let detail = read_error_detail(resp).await;
+        return Err(final_error_message(
+            status,
+            base,
+            detail.as_deref(),
+            &target.provider,
+            target.free,
+            target.web_search,
+        ));
     }
-    Ok(Some(resp))
+}
+
+/// Web-search facts gathered while streaming; turned into the footer at the end.
+#[derive(Default)]
+struct SearchState {
+    sources: Vec<(String, String)>,
+    queries: Vec<String>,
+    used: bool,
+    error: bool,
+}
+
+/// Decides what a normally ended stream yields: an error for an empty answer, else the optional footer.
+fn end_of_stream(
+    got_answer: bool,
+    sent_notice: bool,
+    web_search: bool,
+    search: &SearchState,
+) -> Result<Option<String>, String> {
+    if !got_answer && !sent_notice {
+        if web_search && search.error {
+            return Err(SEARCH_DENIED_MSG.into());
+        }
+        return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
+    }
+    Ok(search_footer(web_search, search.used, search.error, &search.sources, &search.queries))
 }
 
 /// Emits parsed events. Returns `Ok(false)` when the client went away.
@@ -1007,6 +1309,7 @@ async fn emit_events(
     tx: &SseSender,
     got_answer: &mut bool,
     sent_notice: &mut bool,
+    search: &mut SearchState,
 ) -> Result<bool, String> {
     for ev in events.drain(..) {
         let text = match ev {
@@ -1014,6 +1317,22 @@ async fn emit_events(
             StreamEvent::Delta(t) => {
                 *got_answer = true;
                 t
+            }
+            StreamEvent::Source { title, url } => {
+                search.sources.push((title, url));
+                continue;
+            }
+            StreamEvent::SearchQuery(q) => {
+                search.queries.push(q);
+                continue;
+            }
+            StreamEvent::SearchUsed => {
+                search.used = true;
+                continue;
+            }
+            StreamEvent::SearchError => {
+                search.error = true;
+                continue;
             }
             StreamEvent::Notice(n) => {
                 if *sent_notice {
@@ -1036,7 +1355,9 @@ async fn pump_stream(
     idle: Duration,
     tx: &SseSender,
     parse: fn(&str, &mut Vec<StreamEvent>),
+    web_search: bool,
 ) -> Result<(), String> {
+    let mut search = SearchState::default();
     let mut stream = resp.bytes_stream();
     let mut lines = LineBuffer::default();
     let mut events = Vec::new();
@@ -1058,20 +1379,80 @@ async fn pump_stream(
         for line in lines.push(&chunk)? {
             parse(&line, &mut events);
         }
-        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice).await? {
+        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice, &mut search).await? {
             return Ok(());
         }
     }
     if let Some(rest) = lines.finish() {
         parse(&rest, &mut events);
-        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice).await? {
+        if !emit_events(&mut events, tx, &mut got_answer, &mut sent_notice, &mut search).await? {
             return Ok(());
         }
     }
-    if !got_answer && !sent_notice {
-        return Err("AI가 빈 답변을 보냈습니다. 모델 이름을 확인하거나 잠시 후 다시 시도해 주세요.".into());
+    if let Some(footer) = end_of_stream(got_answer, sent_notice, web_search, &search)? {
+        let payload = json!({ "type": "delta", "content": footer }).to_string();
+        let _ = tx.send(Ok(Event::default().data(payload))).await;
     }
     Ok(())
+}
+
+/// Builds the provider-specific JSON request body (adds the provider's search tool when asked).
+fn request_body(target: &LlmTarget, system_prompt: &str, messages: &[(String, String)]) -> Value {
+    match target.provider.as_str() {
+        "gemini" => {
+            let contents: Vec<Value> = messages
+                .iter()
+                .map(|(role, text)| {
+                    let g_role = if role == "assistant" { "model" } else { "user" };
+                    json!({ "role": g_role, "parts": [{ "text": text }] })
+                })
+                .collect();
+            let mut body = json!({
+                "system_instruction": { "parts": [{ "text": system_prompt }] },
+                "contents": contents
+            });
+            if target.web_search {
+                // Grounding with Google Search: sources arrive in candidates[0].groundingMetadata.
+                body["tools"] = json!([{ "google_search": {} }]);
+            }
+            body
+        }
+        "anthropic" => {
+            let msgs: Vec<Value> = messages
+                .iter()
+                .map(|(r, c)| json!({ "role": r, "content": c }))
+                .collect();
+            let mut body = json!({
+                "model": target.model_id,
+                "max_tokens": 4096,
+                "system": system_prompt,
+                "messages": msgs,
+                "stream": true
+            });
+            if target.web_search {
+                // 2025 tool version: returns plain web_search_tool_result blocks (newer versions default to code-execution results).
+                body["tools"] = json!([{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }]);
+            }
+            body
+        }
+        provider => {
+            // ollama, openai, openrouter, custom: chat-style body
+            let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
+            for (r, c) in messages {
+                msgs.push(json!({ "role": r, "content": c }));
+            }
+            let mut body = json!({
+                "model": target.model_id,
+                "messages": msgs,
+                "stream": true
+            });
+            if target.web_search && provider == "openrouter" {
+                // "web" plugin: results arrive as url_citation annotations in the streamed delta.
+                body["plugins"] = json!([{ "id": "web", "max_results": 5 }]);
+            }
+            body
+        }
+    }
 }
 
 async fn run_provider_stream(
@@ -1090,6 +1471,7 @@ async fn run_provider_stream(
         None => shared_client,
     };
 
+    let body = request_body(target, system_prompt, messages);
     let (builder, label, wait, idle, parse): (
         reqwest::RequestBuilder,
         &str,
@@ -1102,17 +1484,6 @@ async fn run_provider_stream(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
                 target.model_id
             );
-            let contents: Vec<Value> = messages
-                .iter()
-                .map(|(role, text)| {
-                    let g_role = if role == "assistant" { "model" } else { "user" };
-                    json!({ "role": g_role, "parts": [{ "text": text }] })
-                })
-                .collect();
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": system_prompt }] },
-                "contents": contents
-            });
             let b = client
                 .post(url)
                 .header("x-goog-api-key", &target.api_key)
@@ -1120,17 +1491,6 @@ async fn run_provider_stream(
             (b, "Gemini", FIRST_RESPONSE_TIMEOUT, IDLE_TIMEOUT, parse_gemini_line)
         }
         "anthropic" => {
-            let msgs: Vec<Value> = messages
-                .iter()
-                .map(|(r, c)| json!({ "role": r, "content": c }))
-                .collect();
-            let body = json!({
-                "model": target.model_id,
-                "max_tokens": 4096,
-                "system": system_prompt,
-                "messages": msgs,
-                "stream": true
-            });
             let b = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", &target.api_key)
@@ -1144,15 +1504,6 @@ async fn run_provider_stream(
                 .as_ref()
                 .map(|b| b.url.as_str())
                 .unwrap_or(DEFAULT_OLLAMA_BASE);
-            let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
-            for (r, c) in messages {
-                msgs.push(json!({ "role": r, "content": c }));
-            }
-            let body = json!({
-                "model": target.model_id,
-                "messages": msgs,
-                "stream": true
-            });
             let b = client.post(format!("{base}/api/chat")).json(&body);
             (b, "Ollama", OLLAMA_TIMEOUT, OLLAMA_TIMEOUT, parse_ollama_line)
         }
@@ -1166,15 +1517,6 @@ async fn run_provider_stream(
                 },
                 _ => "https://api.openai.com/v1/chat/completions".to_string(),
             };
-            let mut msgs = vec![json!({ "role": "system", "content": system_prompt })];
-            for (r, c) in messages {
-                msgs.push(json!({ "role": r, "content": c }));
-            }
-            let body = json!({
-                "model": target.model_id,
-                "messages": msgs,
-                "stream": true
-            });
             let mut b = client.post(url).json(&body);
             if !target.api_key.is_empty() {
                 b = b.bearer_auth(&target.api_key);
@@ -1188,10 +1530,10 @@ async fn run_provider_stream(
         }
     };
 
-    let Some(resp) = send_request(builder, wait, label, tx).await? else {
+    let Some(resp) = send_request(builder, wait, label, target, tx).await? else {
         return Ok(());
     };
-    pump_stream(resp, idle, tx, parse).await
+    pump_stream(resp, idle, tx, parse, target.web_search).await
 }
 
 /// Validates chat history: drops empty assistant turns (e.g. a failed answer),
@@ -1240,7 +1582,7 @@ pub async fn chat_stream(
         Err(msg) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, msg),
     };
 
-    let target = match resolve_target(&state, req.model.as_deref()).await {
+    let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1270,7 +1612,7 @@ pub async fn followup_stream(
     if req.selected_text.len() > MAX_MESSAGE_BYTES || req.question.len() > MAX_MESSAGE_BYTES {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "메시지 길이가 허용 범위를 초과했습니다.");
     }
-    let target = match resolve_target(&state, req.model.as_deref()).await {
+    let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -1299,6 +1641,60 @@ pub async fn followup_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_delay_rules() {
+        let s = Duration::from_secs;
+        assert_eq!(retry_delay(503, 0), Some(s(2)));
+        assert_eq!(retry_delay(503, 1), Some(s(4)));
+        assert_eq!(retry_delay(503, 2), None);
+        assert_eq!(retry_delay(502, 0), Some(s(2)));
+        assert_eq!(retry_delay(504, 0), Some(s(2)));
+        for st in [429, 500, 401, 403, 404] {
+            assert_eq!(retry_delay(st, 0), None, "{st}");
+        }
+    }
+
+    #[test]
+    fn search_error_hint_rules() {
+        assert_eq!(search_error_hint(400, "web search not enabled", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(402, "web search plugin needs credits", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(400, "bad request", true), None);
+        assert_eq!(search_error_hint(402, "no credits", true), None);
+        assert_eq!(search_error_hint(400, "web search not enabled", false), None);
+        assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(429, "Tool use quota", true), Some(SEARCH_DENIED_MSG));
+        assert_eq!(search_error_hint(429, "quota exceeded", true), Some(SEARCH_OFF_HINT));
+        assert_eq!(search_error_hint(429, "quota exceeded", false), None);
+        assert_eq!(search_error_hint(500, "search", true), None);
+    }
+
+    #[test]
+    fn retry_status_text() {
+        assert_eq!(retry_status(1), "AI 서버가 붐벼 다시 시도하는 중… (1/2)");
+        assert_eq!(retry_status(2), "AI 서버가 붐벼 다시 시도하는 중… (2/2)");
+    }
+
+    #[test]
+    fn final_error_message_composition() {
+        let base = map_http_error(503);
+        assert_eq!(
+            final_error_message(503, base.clone(), None, "gemini", true, false),
+            format!("{base}\n{FREE_503_HINT}")
+        );
+        assert_eq!(final_error_message(503, base.clone(), None, "gemini", false, false), base);
+        assert_eq!(final_error_message(503, base.clone(), None, "openai", true, false), base);
+        let b429 = map_http_error(429);
+        assert_eq!(
+            final_error_message(429, b429.clone(), Some("quota exceeded"), "gemini", false, true),
+            format!("{b429}\n(AI 서버 메시지: quota exceeded){SEARCH_OFF_HINT}")
+        );
+        assert_eq!(
+            final_error_message(403, map_http_error(403), Some("Search grounding is not supported"), "gemini", false, true),
+            format!("{SEARCH_DENIED_MSG}\n(AI 서버 메시지: Search grounding is not supported)")
+        );
+        assert_eq!(final_error_message(429, b429.clone(), Some("x"), "gemini", false, false), format!("{b429}\n(AI 서버 메시지: x)"));
+    }
 
     #[test]
     fn line_buffer_keeps_utf8_split_across_chunks() {
@@ -1500,6 +1896,10 @@ mod tests {
         parse_anthropic_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#, &mut ev);
         parse_anthropic_line(r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#, &mut ev);
         parse_anthropic_line("event: ping", &mut ev);
+        let mut pv = Vec::new();
+        parse_anthropic_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#, &mut pv);
+        assert_eq!(pv, vec![StreamEvent::Notice(PAUSE_NOTICE)]);
+        assert_eq!(PAUSE_NOTICE, "\n\n(검색이 길어져 답이 중간에 멈췄습니다. 다시 물어 보세요.)");
         assert_eq!(ev[0], StreamEvent::Delta("a".into()));
         assert_eq!(ev[1], StreamEvent::Notice(TRUNCATED_NOTICE));
         assert!(matches!(&ev[2], StreamEvent::Error(m) if m.contains("Overloaded")));
@@ -1535,5 +1935,190 @@ mod tests {
         assert_eq!(extract_error_detail(br#"{"error":"nope"}"#).as_deref(), Some("nope"));
         assert_eq!(extract_error_detail(b"<html>502</html>"), None);
         assert_eq!(extract_error_detail(b""), None);
+    }
+
+    fn target(provider: &str, web_search: bool) -> LlmTarget {
+        LlmTarget {
+            provider: provider.into(),
+            model_id: "m".into(),
+            api_key: "k".into(),
+            base: None,
+            free: false,
+            web_search,
+        }
+    }
+
+    #[test]
+    fn web_search_block_rules() {
+        assert_eq!(web_search_block("gemini", true).as_deref(), Some(FREE_BLOCK_MSG));
+        let m = web_search_block("openai", false).unwrap();
+        assert_eq!(m, unsupported_msg("OpenAI"));
+        assert!(m.contains("OpenAI"));
+        assert_eq!(web_search_block("anthropic", false), None);
+        assert_eq!(web_search_block("ollama", true).unwrap(), unsupported_msg("Ollama"));
+        assert_eq!(provider_label("custom"), "사용자 지정");
+        assert_eq!(provider_label("anthropic"), "Claude");
+    }
+
+    #[test]
+    fn request_body_adds_search_tools() {
+        let msgs = vec![("user".to_string(), "hi".to_string())];
+        let g = request_body(&target("gemini", true), "sys", &msgs);
+        assert_eq!(g["tools"], json!([{"google_search": {}}]));
+        let a = request_body(&target("anthropic", true), "sys", &msgs);
+        assert_eq!(a["tools"][0]["name"], "web_search");
+        assert_eq!(a["tools"][0]["max_uses"], 5);
+        assert!(a["tools"][0]["type"].as_str().unwrap().starts_with("web_search_"));
+        let o = request_body(&target("openrouter", true), "sys", &msgs);
+        assert_eq!(o["plugins"], json!([{"id": "web", "max_results": 5}]));
+        for p in ["gemini", "anthropic", "openrouter"] {
+            let b = request_body(&target(p, false), "sys", &msgs);
+            assert!(b.get("tools").is_none() && b.get("plugins").is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn parse_search_events() {
+        let mut ev = Vec::new();
+        parse_gemini_line(
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"a"}]},"groundingMetadata":{"webSearchQueries":["날씨"],"groundingChunks":[{"web":{"uri":"https://x.com/a","title":"X"}}]}}]}"#,
+            &mut ev,
+        );
+        assert_eq!(ev[0], StreamEvent::Delta("a".into()));
+        assert!(ev.contains(&StreamEvent::SearchUsed));
+        assert!(ev.contains(&StreamEvent::SearchQuery("날씨".into())));
+        assert!(ev.contains(&StreamEvent::Source { title: "X".into(), url: "https://x.com/a".into() }));
+
+        let mut ev = Vec::new();
+        parse_anthropic_line(
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"s","name":"web_search","input":{}}}"#,
+            &mut ev,
+        );
+        assert_eq!(ev, vec![StreamEvent::SearchUsed]);
+        let mut ev = Vec::new();
+        parse_anthropic_line(
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","content":[{"type":"web_search_result","url":"https://y.com","title":"Y"}]}}"#,
+            &mut ev,
+        );
+        assert_eq!(ev, vec![StreamEvent::Source { title: "Y".into(), url: "https://y.com".into() }]);
+        let mut ev = Vec::new();
+        parse_anthropic_line(
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","content":{"type":"web_search_tool_result_error","error_code":"too_many_requests"}}}"#,
+            &mut ev,
+        );
+        assert_eq!(ev, vec![StreamEvent::SearchError]);
+
+        let mut ev = Vec::new();
+        parse_openai_line(
+            r#"data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","url_citation":{"url":"https://z.com","title":"Z"}}]}}]}"#,
+            &mut ev,
+        );
+        assert!(ev.contains(&StreamEvent::SearchUsed));
+        assert!(ev.contains(&StreamEvent::Source { title: "Z".into(), url: "https://z.com".into() }));
+    }
+
+    fn src(t: &str, u: &str) -> (String, String) {
+        (t.to_string(), u.to_string())
+    }
+
+    #[test]
+    fn footer_rules() {
+        assert_eq!(search_footer(false, true, true, &[src("A", "https://a.com")], &[]), None);
+        assert_eq!(
+            search_footer(true, true, false, &[src("A", "https://a.com")], &[]),
+            Some("\n\n출처: [A](https://a.com)".to_string())
+        );
+        let many: Vec<_> = (1..=6).map(|i| src(&format!("T{i}"), &format!("https://s{i}.com"))).collect();
+        let f = search_footer(true, true, false, &many, &[]).unwrap();
+        assert!(f.contains("T5") && !f.contains("T6"));
+        let dup = vec![src("A", "https://a.com"), src("B", "https://a.com"), src("C", "https://c.com")];
+        assert_eq!(
+            search_footer(true, true, false, &dup, &[]),
+            Some("\n\n출처: [A](https://a.com), [C](https://c.com)".to_string())
+        );
+        assert_eq!(
+            search_footer(true, false, false, &[], &[]),
+            Some(format!("\n\n{NO_SEARCH_LINE}"))
+        );
+        assert_eq!(NO_SEARCH_LINE, "(이번 답은 웹 검색 없이 작성되었습니다)");
+        assert_eq!(
+            search_footer(true, false, true, &[], &[]),
+            Some(format!("\n\n> {SEARCH_DENIED_MSG}"))
+        );
+        assert_eq!(
+            search_footer(true, true, false, &[src("A", "https://a.com")], &["a".to_string(), "b".to_string()]),
+            Some("\n\n출처: [A](https://a.com)  \n검색어: a, b".to_string())
+        );
+        // no link survived but queries exist: just the query line
+        assert_eq!(
+            search_footer(true, true, false, &[], &["a".to_string()]),
+            Some("\n\n검색어: a".to_string())
+        );
+        assert_eq!(search_footer(true, true, false, &[], &[]), None);
+        // duplicate queries are shown once
+        assert_eq!(
+            search_footer(true, true, false, &[], &["a".to_string(), " a ".to_string(), "A".to_string(), "a".to_string()]),
+            Some("\n\n검색어: a, A".to_string())
+        );
+    }
+
+    #[test]
+    fn footer_sanitizes_queries_and_long_titles() {
+        let f = search_footer(
+            true,
+            true,
+            false,
+            &[src("a\\b <b>x</b>", "https://a.com")],
+            &["x]\n[y".to_string(), "  ".to_string(), "ok".to_string()],
+        )
+        .unwrap();
+        assert_eq!(f, "\n\n출처: [ab bx/b](https://a.com)  \n검색어: x y, ok");
+        let long = "가".repeat(100);
+        let f = search_footer(true, true, false, &[src(&long, "https://a.com")], &[]).unwrap();
+        let expect = format!("\n\n출처: [{}…](https://a.com)", "가".repeat(80));
+        assert_eq!(f, expect);
+    }
+
+    #[test]
+    fn end_of_stream_decisions() {
+        let mut st = SearchState::default();
+        st.error = true;
+        assert_eq!(end_of_stream(false, false, true, &st), Err(SEARCH_DENIED_MSG.to_string()));
+        let empty = SearchState::default();
+        assert!(end_of_stream(false, false, true, &empty).unwrap_err().contains("빈 답변"));
+        assert!(end_of_stream(false, false, false, &st).unwrap_err().contains("빈 답변"));
+        assert_eq!(
+            end_of_stream(true, false, true, &empty).unwrap(),
+            Some(format!("\n\n{NO_SEARCH_LINE}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn error_event_yields_no_footer() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut events = vec![
+            StreamEvent::Delta("hi".into()),
+            StreamEvent::SearchUsed,
+            StreamEvent::Source { title: "A".into(), url: "https://a.com".into() },
+            StreamEvent::Error("boom".into()),
+        ];
+        let (mut got, mut notice, mut st) = (false, false, SearchState::default());
+        let r = emit_events(&mut events, &tx, &mut got, &mut notice, &mut st).await;
+        assert_eq!(r, Err("boom".to_string()));
+        drop(tx);
+        let mut n = 0;
+        while rx.recv().await.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 1, "only the answer delta is sent; the footer is built only on a normal end");
+    }
+
+    #[test]
+    fn footer_escapes_titles_and_urls() {
+        let f = search_footer(true, true, false, &[src("a]b\n[c", "https://x.com/p (1)")], &[]).unwrap();
+        assert_eq!(f, "\n\n출처: [ab c](https://x.com/p%20%281%29)");
+        assert_eq!(search_footer(true, true, false, &[src("J", "javascript:alert(1)")], &[]), None);
+        let h = search_footer(true, true, false, &[src("", "HTTPS://Example.com/x")], &[]).unwrap();
+        assert!(h.contains("[example.com](HTTPS://Example.com/x)"), "{h}");
     }
 }

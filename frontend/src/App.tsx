@@ -876,6 +876,9 @@ export default function App() {
         >
           <ChatPanel
             activeModel={activeModel}
+            settings={settings ?? FALLBACK_SETTINGS}
+            settingsLoaded={settings !== null}
+            onToast={showToast}
             notePath={activeNotePath}
             noteSessionKey={noteSessionKey}
             noteTitle={activeNoteName}
@@ -928,6 +931,9 @@ export default function App() {
             surroundingContext={findSurroundingContext(content, followUpSelection)}
             noteTitle={activeNoteName}
             activeModel={activeModel}
+            settings={settings ?? FALLBACK_SETTINGS}
+            settingsLoaded={settings !== null}
+            onToast={showToast}
             onClose={() => setFollowUpSelection(null)}
             onApply={handleApplyFollowUp}
           />

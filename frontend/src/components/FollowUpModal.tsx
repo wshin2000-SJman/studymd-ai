@@ -11,13 +11,17 @@ import {
 } from 'lucide-react';
 import { RichMarkdown } from './RichMarkdown';
 import { streamFollowUp } from '../api/client';
-import type { InsertMode } from '../types';
+import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
+import type { AppSettings, InsertMode } from '../types';
 
 interface FollowUpModalProps {
   selectedText: string;
   surroundingContext: string;
   noteTitle: string;
   activeModel: string;
+  settings: AppSettings;
+  settingsLoaded: boolean;
+  onToast: (msg: string) => void;
   onClose: () => void;
   onApply: (question: string, answer: string, mode: InsertMode) => void;
 }
@@ -34,6 +38,9 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   surroundingContext,
   noteTitle,
   activeModel,
+  settings,
+  settingsLoaded,
+  onToast,
   onClose,
   onApply,
 }) => {
@@ -42,6 +49,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   const [answer, setAnswer] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusLine, setStatusLine] = useState<string | null>(null);
+  const webSearch = useWebSearchSwitch(settings, activeModel, onToast, settingsLoaded);
   const abortRef = useRef<AbortController | null>(null);
   const pendingDeltaRef = useRef('');
   const rafRef = useRef<number | null>(null);
@@ -60,6 +69,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
     setQuestion(q);
     setAnswer('');
     setError(null);
+    setStatusLine(null);
     setIsStreaming(true);
     pendingDeltaRef.current = '';
 
@@ -73,15 +83,22 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
         question: q,
         note_title: noteTitle,
         insert_mode: insertMode === 'footnote' ? 'footnote' : 'below',
+        web_search: webSearch.on,
       },
       {
+        onStatus: (message) => {
+          if (abortRef.current !== controller || controller.signal.aborted) return;
+          setStatusLine(message);
+        },
         onDelta: (chunk) => {
+          setStatusLine(null);
           pendingDeltaRef.current += chunk;
           if (rafRef.current === null) {
             rafRef.current = requestAnimationFrame(flushDelta);
           }
         },
         onDone: () => {
+          setStatusLine(null);
           if (rafRef.current !== null) {
             cancelAnimationFrame(rafRef.current);
             rafRef.current = null;
@@ -90,6 +107,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           setIsStreaming(false);
         },
         onError: (err) => {
+          setStatusLine(null);
           if (rafRef.current !== null) {
             cancelAnimationFrame(rafRef.current);
             rafRef.current = null;
@@ -224,6 +242,31 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             </div>
           </div>
 
+          {/* Web search switch */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={webSearch.on}
+            onClick={webSearch.toggle}
+            title={webSearch.blockReason ?? '답변을 쓰기 전에 웹에서 검색합니다'}
+            className={`flex items-center gap-2 text-[11px] ${
+              webSearch.unsupported ? 'text-slate-600' : 'text-slate-400'
+            }`}
+          >
+            <span
+              className={`relative h-3.5 w-6 rounded-full transition ${
+                webSearch.on ? 'bg-indigo-500' : 'bg-slate-700'
+              } ${webSearch.unsupported ? 'opacity-50' : ''}`}
+            >
+              <span
+                className={`absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white transition-all ${
+                  webSearch.on ? 'left-3' : 'left-0.5'
+                }`}
+              />
+            </span>
+            <span>🌐 웹 검색</span>
+          </button>
+
           {/* Quick prompts */}
           <div className="flex flex-wrap gap-1.5">
             {QUICK_PROMPTS.map((qp) => (
@@ -268,6 +311,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               질문
             </button>
           </div>
+
+          {statusLine && <p className="text-[10px] text-slate-500">{statusLine}</p>}
 
           {error && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-300">

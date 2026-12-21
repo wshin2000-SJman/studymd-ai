@@ -27,6 +27,12 @@ export interface AppSettings {
   provider_bases?: Partial<Record<'ollama' | 'custom', string>>;
   /** Absolute path of settings.json (newer servers). */
   settings_file?: string;
+  /** Providers whose key is marked free (newer servers). */
+  free_keys?: Record<string, boolean>;
+  /** Providers that support web search (newer servers). */
+  web_search_providers?: string[];
+  /** Full model ids (provider/model) that need a paid key (newer servers). */
+  paid_only_models?: string[];
 }
 
 export interface ChatMessage {

@@ -29,13 +29,13 @@ KNOWN_PROVIDERS = ("gemini", "openai", "anthropic", "openrouter", "ollama", "cus
 MODEL_PRESETS: Dict[str, List[str]] = {
     "gemini": [
         "gemini/gemini-3.8-flash",
-        "gemini/gemini-3.1-pro-preview",
-        "gemini/gemini-4-neon",
-        "gemini/gemini-4-carbon",
         "gemini/gemini-4-hydrogen",
         "gemini/gemini-4-argon",
         "gemini/gemini-3.1-flash-lite",
         "gemini/gemini-2.5-flash",
+        "gemini/gemini-3.1-pro-preview",
+        "gemini/gemini-4-neon",
+        "gemini/gemini-4-carbon",
     ],
     "openai": [
         "openai/gpt-6.2-sol",
@@ -60,8 +60,11 @@ MODEL_PRESETS: Dict[str, List[str]] = {
         "openrouter/anthropic/claude-sonnet-5-5",
     ],
     "ollama": [
-        "ollama/gemma3",
-        "ollama/qwen2.5:7b",
+        "ollama/gemma4:12b",
+        "ollama/gemma4:e4b",
+        "ollama/qwen3.5:9b",
+        "ollama/qwen3.8:27b",
+        "ollama/gpt-oss:20b",
         "ollama/llama3.2",
     ],
     "custom": [],
