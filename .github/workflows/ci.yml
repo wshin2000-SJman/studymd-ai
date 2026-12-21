@@ -1,0 +1,91 @@
+name: PR checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same PR cancels the older run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # Same pins as release.yml. Keep RUST_TOOLCHAIN in step with rust-version in rust-server/Cargo.toml.
+  RUST_TOOLCHAIN: '1.100.1'
+  NODE_VERSION: '22.24.0'
+  # Zero warnings in our own code (dependencies are capped by cargo and not affected).
+  RUSTFLAGS: '-D warnings'
+
+jobs:
+  linux:
+    name: Linux - frontend tests & build, Rust tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      # rust-server/build.rs needs frontend/dist/index.html, so build the frontend first.
+      - name: Test & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Test Rust server
+        working-directory: rust-server
+        run: cargo test --locked
+
+  # The only place the #[cfg(windows)] code is compiled and the Windows (case-insensitive file name) tests run.
+  windows:
+    name: Windows - Rust tests
+    runs-on: windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      # rust-server/build.rs needs frontend/dist/index.html, so build the frontend first.
+      - name: Build frontend
+        working-directory: frontend
+        # bash (-e) stops at the first failing command; pwsh would only check the last one.
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Test Rust server
+        working-directory: rust-server
+        run: cargo test --locked
+
+      # Release profile: also compiles the release-only Windows bits (no console window, icon).
+      - name: Check release build
+        working-directory: rust-server
+        run: cargo check --release --locked
