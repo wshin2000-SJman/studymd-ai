@@ -1,0 +1,41 @@
+// Last note text kept outside React so the crash screen can still show it.
+const KEY = 'studymd.lastNote';
+const MAX_MIRROR = 2 * 1024 * 1024;
+
+let memText: string | null = null;
+let memPath: string | null = null;
+let timer: ReturnType<typeof setTimeout> | null = null;
+
+function mirror(): void {
+  timer = null;
+  try {
+    if (memText === null || memText.length > MAX_MIRROR) {
+      sessionStorage.removeItem(KEY);
+      return;
+    }
+    sessionStorage.setItem(KEY, JSON.stringify({ path: memPath, text: memText }));
+  } catch {
+    /* storage full or unavailable */
+  }
+}
+
+/** Cheap: stores a reference; the sessionStorage copy is written at most once a second. */
+export function setLastNote(path: string | null, text: string): void {
+  memPath = path;
+  memText = text;
+  if (timer === null) timer = setTimeout(mirror, 1000);
+}
+
+export function getLastNote(): { path: string | null; text: string } | null {
+  if (memText !== null) return { path: memPath, text: memText };
+  try {
+    const raw = sessionStorage.getItem(KEY);
+    if (raw) {
+      const v = JSON.parse(raw);
+      if (typeof v?.text === 'string') return { path: v.path ?? null, text: v.text };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}

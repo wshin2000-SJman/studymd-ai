@@ -1,6 +1,5 @@
 import {
   Suspense,
-  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -40,7 +39,7 @@ import {
 } from './components/ChatPanel';
 import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { AboutModal } from './components/AboutModal';
-import { ErrorBoundary } from './components/ErrorBoundary';
+import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
   extractToc,
@@ -48,6 +47,8 @@ import {
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
+import { lazyWithRetry } from './utils/lazyWithRetry';
+import { setLastNote } from './utils/lastNote';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
@@ -60,10 +61,10 @@ import type {
   TocItem,
 } from './types';
 
-const FollowUpModal = lazy(() =>
+const FollowUpModal = lazyWithRetry(() =>
   import('./components/FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
 );
-const SettingsModal = lazy(() =>
+const SettingsModal = lazyWithRetry(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 );
 
@@ -145,6 +146,7 @@ export default function App() {
 
   activeNotePathRef.current = activeNotePath;
   contentRef.current = content;
+  setLastNote(activeNotePath, content);
   isDirtyRef.current = isDirty;
   saveErrorCountRef.current = saveErrorCount;
 
@@ -932,6 +934,7 @@ export default function App() {
             mobileTab === 'sidebar' ? 'flex w-full' : 'hidden'
           } ${showLeftPane ? 'md:flex md:w-64 lg:w-72' : 'md:hidden'} shrink-0`}
         >
+          <ErrorBoundary fallback={panelFallback}>
           <Sidebar
             notes={notes}
             folders={folders}
@@ -950,6 +953,7 @@ export default function App() {
             onJumpToHeading={handleJumpToHeading}
             onJumpToSearchMatch={handleJumpToSearchMatch}
           />
+          </ErrorBoundary>
         </div>
 
         {/* Center Markdown Workspace */}
@@ -993,6 +997,7 @@ export default function App() {
             mobileTab === 'chat' ? 'flex w-full' : 'hidden'
           } ${showRightPane ? 'md:flex md:w-[360px] lg:w-[420px]' : 'md:hidden'} shrink-0`}
         >
+          <ErrorBoundary fallback={panelFallback}>
           <ChatPanel
             activeModel={activeModel}
             settings={settings ?? FALLBACK_SETTINGS}
@@ -1005,6 +1010,7 @@ export default function App() {
             onAppendToNote={handleAppendToNote}
             onOpenSettings={handleOpenSettings}
           />
+          </ErrorBoundary>
         </div>
       </main>
 
@@ -1044,6 +1050,10 @@ export default function App() {
 
       {/* Follow-up Modal (Lazy-loaded) */}
       {followUpSelection && (
+        <ErrorBoundary
+          fallback={() => null}
+          onError={() => { setFollowUpSelection(null); showToast('이 부분을 표시하지 못했습니다.'); }}
+        >
         <Suspense fallback={null}>
           <FollowUpModal
             selectedText={followUpSelection.text}
@@ -1057,6 +1067,7 @@ export default function App() {
             onApply={handleApplyFollowUp}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* About Modal */}
@@ -1064,6 +1075,10 @@ export default function App() {
 
       {/* Settings Modal (Lazy-loaded) */}
       {showSettings && (
+        <ErrorBoundary
+          fallback={() => null}
+          onError={() => { setShowSettings(false); showToast('이 부분을 표시하지 못했습니다.'); }}
+        >
         <Suspense fallback={null}>
           <SettingsModal
             settings={settings ?? FALLBACK_SETTINGS}
@@ -1089,6 +1104,7 @@ export default function App() {
             }}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Save conflict dialog */}
