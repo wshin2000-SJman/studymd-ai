@@ -70,7 +70,13 @@ function ensureKatexCss() {
   void import('katex/dist/katex.min.css');
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkMath, remarkHighlight];
+// Disable single-tilde strikethrough so Korean number ranges like "5~10분 ... 20~30분" never turn into <del>.
+const REMARK_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
+  [remarkGfm, { singleTilde: false }],
+  remarkBreaks,
+  remarkMath,
+  remarkHighlight,
+];
 // IMPORTANT: rehypeSanitize runs right after rehypeRaw (before rehypeKatex & rehypeHighlight)
 // so untrusted raw HTML is stripped while KaTeX math and syntax highlighting render cleanly.
 const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
