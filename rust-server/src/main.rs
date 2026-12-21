@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::config::{atomic_write_bytes, ConfigManager};
+#[cfg(windows)]
+use crate::config::no_console_window;
+use crate::config::{atomic_write_bytes, cleanup_stale_temp_files, ConfigManager};
 use crate::notes::StatsCache;
 
 const CSP_HEADER: &str = "default-src 'self'; \
@@ -80,6 +82,8 @@ pub struct AppState {
     /// Seconds since `started` when the app window last checked in.
     pub last_seen_secs: AtomicU64,
     pub had_client: AtomicBool,
+    /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
+    pub settings_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -523,17 +527,50 @@ async fn instance_alive(port: u16) -> bool {
 }
 
 /// Prefers the last used port so the page origin (and its saved browser data) stays the same.
-async fn bind_listener(preferred: Option<u16>) -> TcpListener {
+async fn bind_listener(preferred: Option<u16>) -> std::io::Result<TcpListener> {
     let mut candidates: Vec<u16> = preferred.filter(|p| *p != 0).into_iter().collect();
     candidates.extend(8000..=8015);
     for port in candidates {
         if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
-            return l;
+            return Ok(l);
         }
     }
-    TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("failed to bind local port")
+    TcpListener::bind(("127.0.0.1", 0)).await
+}
+
+const STARTUP_ERROR_LOG: &str = "startup-error.log";
+
+/// Writes the startup error into the first folder that accepts it (folders are never created).
+fn write_startup_error_log(dirs: &[std::path::PathBuf], msg: &str) -> Option<std::path::PathBuf> {
+    let text = format!(
+        "{}\n{msg}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    dirs.iter()
+        .map(|d| d.join(STARTUP_ERROR_LOG))
+        .find(|p| std::fs::write(p, &text).is_ok())
+}
+
+/// The Windows app has no console, so a startup failure would otherwise vanish without a trace:
+/// report it on stderr and in `startup-error.log` (data folder, else next to the app, the current
+/// folder or the temp folder), then exit 1.
+fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
+    let msg = format!("My Tiny Library를 시작하지 못했습니다: {detail}");
+    eprintln!("{msg}");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let dirs: Vec<std::path::PathBuf> = data_dir
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(exe_dir)
+        .chain(std::env::current_dir().ok())
+        .chain(std::iter::once(std::env::temp_dir()))
+        .collect();
+    if let Some(p) = write_startup_error_log(&dirs, &msg) {
+        eprintln!("오류 내용을 저장했습니다: {}", p.display());
+    }
+    std::process::exit(1);
 }
 
 fn launch_app_window(url: &str) {
@@ -548,12 +585,18 @@ fn launch_app_window(url: &str) {
         ];
         for browser in candidates {
             if std::path::Path::new(browser).exists() {
-                if Command::new(browser).arg(&app_arg).spawn().is_ok() {
+                if no_console_window(&mut Command::new(browser))
+                    .arg(&app_arg)
+                    .spawn()
+                    .is_ok()
+                {
                     return;
                 }
             }
         }
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = no_console_window(&mut Command::new("cmd"))
+            .args(["/C", "start", "", url])
+            .spawn();
     }
 
     #[cfg(target_os = "macos")]
@@ -580,81 +623,9 @@ fn launch_app_window(url: &str) {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    let no_browser = std::env::args().any(|a| a == "--no-browser");
-    let dev_mode = std::env::var("MTL_DEV").map(|v| v.trim() == "1").unwrap_or(false);
-    let config = ConfigManager::new();
-    let _ = config.load();
-
-    // Single instance: if an earlier copy is still running, just open its window.
-    let instance_path = config.data_dir.join("instance.json");
-    let previous = read_instance(&instance_path);
-    if let Some(prev) = &previous {
-        if !prev.launch_secret.is_empty() && instance_alive(prev.port).await {
-            println!(
-                "My Tiny Library가 이미 실행 중입니다 (http://127.0.0.1:{}). 기존 창을 엽니다.",
-                prev.port
-            );
-            if !no_browser {
-                launch_app_window(&format!(
-                    "http://127.0.0.1:{}/?launch={}",
-                    prev.port, prev.launch_secret
-                ));
-            }
-            return;
-        }
-    }
-
-    let listener = bind_listener(previous.as_ref().map(|p| p.port)).await;
-    let port = match listener.local_addr() {
-        Ok(addr) => addr.port(),
-        Err(e) => {
-            eprintln!("로컬 포트를 확인하지 못했습니다: {e}");
-            return;
-        }
-    };
-
-    let launch_secret = generate_token();
-    let info = InstanceInfo {
-        port,
-        launch_secret: launch_secret.clone(),
-    };
-    match serde_json::to_vec_pretty(&info) {
-        Ok(bytes) => {
-            if let Err(e) = atomic_write_bytes(&instance_path, &bytes, true) {
-                eprintln!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}");
-            }
-        }
-        Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
-    }
-
-    let http_client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .expect("failed to build HTTP client");
-
-    let state = Arc::new(AppState {
-        config,
-        stats_cache: Arc::new(RwLock::new(HashMap::new())),
-        http_client,
-        session_token: generate_token(),
-        launch_secret: launch_secret.clone(),
-        dev_mode,
-        port,
-        sse_semaphore: Arc::new(Semaphore::new(4)),
-        started: Instant::now(),
-        last_seen_secs: AtomicU64::new(0),
-        had_client: AtomicBool::new(false),
-    });
-    // Without a console window there is nothing to close, so stop when the app window is gone.
-    // Not with --no-browser or the dev server, where the user stops it by hand.
-    if !no_browser && !dev_mode {
-        spawn_idle_watchdog(Arc::clone(&state));
-    }
-
-    let app = Router::new()
+/// All routes behind the security middleware (Host, cross-site and token checks, CSP).
+fn build_app(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/api/health", get(health))
         .route("/api/session", get(get_session))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
@@ -681,7 +652,132 @@ async fn main() {
             Arc::clone(&state),
             security_middleware,
         ))
-        .with_state(state);
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() {
+    let no_browser = std::env::args().any(|a| a == "--no-browser");
+    let dev_mode = std::env::var("MTL_DEV").map(|v| v.trim() == "1").unwrap_or(false);
+    // Blocking file work (and on Windows icacls) stays off the async runtime.
+    let config = tokio::task::spawn_blocking(|| {
+        let config = ConfigManager::new();
+        // settings.json may be briefly locked (antivirus, cloud sync): try a few times
+        // before running on defaults.
+        for attempt in 0..5 {
+            if config.try_load().is_ok() {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        config
+    })
+    .await
+    .unwrap_or_else(|e| startup_fail(None, &format!("설정을 준비하지 못했습니다: {e}")));
+    if !config.data_dir.is_dir() {
+        startup_fail(
+            None,
+            &format!("데이터 폴더를 만들지 못했습니다: {}", config.data_dir.display()),
+        );
+    }
+    let data_dir = config.data_dir.clone();
+
+    // Single instance: if an earlier copy is still running, just open its window.
+    let instance_path = config.data_dir.join("instance.json");
+    let previous = read_instance(&instance_path);
+    if let Some(prev) = &previous {
+        if !prev.launch_secret.is_empty() && instance_alive(prev.port).await {
+            println!(
+                "My Tiny Library가 이미 실행 중입니다 (http://127.0.0.1:{}). 기존 창을 엽니다.",
+                prev.port
+            );
+            if !no_browser {
+                launch_app_window(&format!(
+                    "http://127.0.0.1:{}/?launch={}",
+                    prev.port, prev.launch_secret
+                ));
+            }
+            return;
+        }
+    }
+
+    let listener = bind_listener(previous.as_ref().map(|p| p.port))
+        .await
+        .unwrap_or_else(|e| {
+            startup_fail(
+                Some(&data_dir),
+                &format!("로컬 포트를 열지 못했습니다(보안 프로그램이 막고 있을 수 있습니다): {e}"),
+            )
+        });
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or_else(|e| {
+        startup_fail(Some(&data_dir), &format!("로컬 포트를 확인하지 못했습니다: {e}"))
+    });
+
+    let launch_secret = generate_token();
+    let info = InstanceInfo {
+        port,
+        launch_secret: launch_secret.clone(),
+    };
+    match serde_json::to_vec_pretty(&info) {
+        Ok(bytes) => {
+            let path = instance_path.clone();
+            let written =
+                tokio::task::spawn_blocking(move || atomic_write_bytes(&path, &bytes, true)).await;
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}"),
+                Err(e) => eprintln!("[경고] 실행 정보 파일(instance.json) 저장 작업이 멈췄습니다: {e}"),
+            }
+        }
+        Err(e) => eprintln!("[경고] 실행 정보를 만들지 못했습니다: {e}"),
+    }
+
+    let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|e| {
+            startup_fail(Some(&data_dir), &format!("인터넷 연결 준비(HTTP 클라이언트)에 실패했습니다: {e}"))
+        });
+
+    let state = Arc::new(AppState {
+        config,
+        stats_cache: Arc::new(RwLock::new(HashMap::new())),
+        http_client,
+        session_token: generate_token(),
+        launch_secret: launch_secret.clone(),
+        dev_mode,
+        port,
+        sse_semaphore: Arc::new(Semaphore::new(4)),
+        started: Instant::now(),
+        last_seen_secs: AtomicU64::new(0),
+        had_client: AtomicBool::new(false),
+        settings_lock: tokio::sync::Mutex::new(()),
+    });
+    // Without a console window there is nothing to close, so stop when the app window is gone.
+    // Not with --no-browser or the dev server, where the user stops it by hand.
+    if !no_browser && !dev_mode {
+        spawn_idle_watchdog(Arc::clone(&state));
+    }
+
+    // Leftover temp files from a crash or kill during a save (only the app's own
+    // `.<name>.<u32>.tmp`). In the background, so a large or slow folder never delays startup.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let day = Duration::from_secs(24 * 60 * 60);
+                let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
+                cleanup_stale_temp_files(&notes_root, day)
+                    + cleanup_stale_temp_files(&state.config.data_dir, day)
+            })
+            .await;
+        });
+    }
+
+    let app = build_app(state);
 
     let url = format!("http://127.0.0.1:{port}");
     let launch_url = format!("{url}/?launch={launch_secret}");
@@ -794,5 +890,236 @@ mod tests {
         assert_eq!(query_param(Some("launch=xyz&a=1"), "launch").as_deref(), Some("xyz"));
         assert_eq!(query_param(Some("a=1"), "launch"), None);
         assert_eq!(query_param(None, "launch"), None);
+    }
+
+    // ---- Router end-to-end (the same `build_app` main uses) ----
+
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "test-session-token";
+    const SECRET: &str = "test-launch-secret";
+
+    struct TmpDir(std::path::PathBuf);
+    impl TmpDir {
+        fn new() -> Self {
+            // Under target/ (not the OS temp dir): on macOS /var is rejected by the notes-dir policy.
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!("main-{}", rand::random::<u64>()));
+            std::fs::create_dir_all(&p).unwrap();
+            TmpDir(p)
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    self.0.join("data/settings.json"),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_state(t: &TmpDir) -> Arc<AppState> {
+        Arc::new(AppState {
+            config: ConfigManager::for_test(&t.0),
+            stats_cache: Arc::new(RwLock::new(HashMap::new())),
+            http_client: reqwest::Client::new(),
+            session_token: TOKEN.into(),
+            launch_secret: SECRET.into(),
+            dev_mode: false,
+            port: 8000,
+            sse_semaphore: Arc::new(Semaphore::new(4)),
+            started: Instant::now(),
+            last_seen_secs: AtomicU64::new(0),
+            had_client: AtomicBool::new(false),
+            settings_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn get(uri: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000")
+    }
+
+    async fn send(t: &TmpDir, req: axum::http::Request<Body>) -> Response {
+        build_app(test_state(t)).oneshot(req).await.unwrap()
+    }
+
+    async fn body_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bad_host_is_rejected() {
+        let t = TmpDir::new();
+        let req = axum::http::Request::builder()
+            .uri("/api/health")
+            .header(header::HOST, "evil.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&t, req).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cross_site_api_call_is_forbidden_even_with_token() {
+        let t = TmpDir::new();
+        let req = get("/api/settings")
+            .header("sec-fetch-site", "cross-site")
+            .header("x-studymd-token", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&t, req).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn api_without_token_is_unauthorized_and_with_token_ok() {
+        let t = TmpDir::new();
+        let req = get("/api/settings").body(Body::empty()).unwrap();
+        assert_eq!(send(&t, req).await.status(), StatusCode::UNAUTHORIZED);
+        // The session cookie only counts from this app's own pages.
+        let req = get("/api/settings")
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={TOKEN}"))
+            .header("sec-fetch-site", "same-site")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&t, req).await.status(), StatusCode::UNAUTHORIZED);
+        let req = get("/api/settings")
+            .header("x-studymd-token", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&t, req).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_is_public() {
+        let t = TmpDir::new();
+        let resp = send(&t, get("/api/health").body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-frame-options"], "DENY");
+        assert_eq!(body_json(resp).await["engine"], ENGINE_NAME);
+    }
+
+    #[tokio::test]
+    async fn launch_secret_sets_session_cookie() {
+        let t = TmpDir::new();
+        let resp = send(&t, get(&format!("/?launch={SECRET}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/");
+        let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with(&format!("{SESSION_COOKIE}={TOKEN};")), "{cookie}");
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
+
+        let resp = send(&t, get("/?launch=wrong").body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_update_refused_when_file_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let file = t.0.join("data/settings.json");
+        let original = b"{\"provider\":\"gemini\",\"model\":\"gemini/keep-me\"}";
+        std::fs::write(&file, original).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            eprintln!("skipped: running as root, the file stays readable");
+            return;
+        }
+        let req = axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri("/api/settings")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"model":"gemini/other"}"#))
+            .unwrap();
+        let resp = send(&t, req).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body_json(resp).await["detail"],
+            "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요."
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_note_refused_when_settings_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let file = t.0.join("data/settings.json");
+        let my_notes = t.0.join("my-notes");
+        let original = format!(r#"{{"provider":"gemini","notes_dir":{}}}"#, serde_json::json!(my_notes.to_string_lossy()));
+        std::fs::write(&file, &original).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            eprintln!("skipped: running as root, the file stays readable");
+            return;
+        }
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/notes")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"name":"new-note","content":"hello"}"#))
+            .unwrap();
+        let resp = send(&t, req).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["detail"], crate::config::SETTINGS_BUSY_MSG);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert!(!t.0.join("notes/new-note.md").exists(), "nothing written to the default folder");
+        assert!(!my_notes.join("new-note.md").exists());
+    }
+
+    #[tokio::test]
+    async fn settings_reset_is_reported_once() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        std::fs::write(t.0.join("data/settings.json"), "{ not json").unwrap();
+        let app = build_app(test_state(&t));
+        let req = || get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap();
+        let first = body_json(app.clone().oneshot(req()).await.unwrap()).await;
+        let name = first["settings_reset_backup"].as_str().expect("backup name").to_string();
+        assert!(name.starts_with("settings.json.bak-"), "{name}");
+        assert!(t.0.join("data").join(&name).is_file());
+        let second = body_json(app.oneshot(req()).await.unwrap()).await;
+        assert!(second.get("settings_reset_backup").is_none(), "{second}");
+    }
+
+    // ---- Startup error log ----
+
+    #[test]
+    fn startup_error_log_falls_back_to_next_folder() {
+        let t = TmpDir::new();
+        let missing = t.0.join("no-such-dir");
+        let ok = t.0.join("fallback");
+        std::fs::create_dir_all(&ok).unwrap();
+        let written = write_startup_error_log(&[missing.clone(), ok.clone()], "포트를 열지 못했습니다").unwrap();
+        assert_eq!(written, ok.join(STARTUP_ERROR_LOG));
+        let text = std::fs::read_to_string(&written).unwrap();
+        assert!(text.contains("포트를 열지 못했습니다"), "{text}");
+        assert!(!missing.exists(), "a missing folder is not created");
+
+        let first = t.0.join("data");
+        std::fs::create_dir_all(&first).unwrap();
+        assert_eq!(write_startup_error_log(&[first.clone(), ok], "x"), Some(first.join(STARTUP_ERROR_LOG)));
+        assert_eq!(write_startup_error_log(&[missing], "x"), None);
     }
 }

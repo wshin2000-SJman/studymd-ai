@@ -186,6 +186,10 @@ pub struct PublicSettings {
     pub free_keys: HashMap<String, bool>,
     pub web_search_providers: Vec<String>,
     pub paid_only_models: Vec<String>,
+    /// Set once (GET /api/settings) after a broken settings.json was backed up and reset:
+    /// the backup's file name, e.g. `settings.json.bak-20261221-101500`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_reset_backup: Option<String>,
 }
 
 /// Providers that support the web search switch.
@@ -308,6 +312,25 @@ pub fn looks_masked(submitted: &str, saved: &str) -> bool {
     s.contains('•') || s.contains("**") || (!saved.trim().is_empty() && s == mask_key(saved))
 }
 
+/// A file error that usually goes away on its own: on Windows another program (antivirus,
+/// backup, cloud sync) has the file open — access denied (also "delete pending"),
+/// ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33). Elsewhere a permission error
+/// is a real permission problem, so nothing is retried.
+pub(crate) fn is_transient_lock(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Runs `f` up to 5 times while it fails with a transient lock error
+/// (waits 100, 200, 300, 400 ms in between: about 1 s in total).
 pub fn retry_win_io<T, F>(mut f: F) -> std::io::Result<T>
 where
     F: FnMut() -> std::io::Result<T>,
@@ -316,9 +339,9 @@ where
     loop {
         match f() {
             Ok(v) => return Ok(v),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
+            Err(e) if is_transient_lock(&e) && attempt < 4 => {
                 attempt += 1;
-                thread::sleep(Duration::from_millis(60 * attempt));
+                thread::sleep(Duration::from_millis(100 * attempt));
             }
             Err(e) => return Err(e),
         }
@@ -328,6 +351,16 @@ where
 /// Writes `data` to a temp file next to `path`, then renames it over `path`.
 /// With `restrict_acl`, the temp file is created owner-only *before* any data is written.
 pub fn atomic_write_bytes(path: &Path, data: &[u8], restrict_acl: bool) -> std::io::Result<()> {
+    atomic_write_with(path, data, restrict_acl, &mut |a, b| fs::rename(a, b))
+}
+
+/// `atomic_write_bytes` with the final rename injected (tests simulate a failing rename).
+fn atomic_write_with(
+    path: &Path,
+    data: &[u8],
+    restrict_acl: bool,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -374,13 +407,81 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], restrict_acl: bool) -> std::
         }
     }
 
-    if let Err(e) = retry_win_io(|| fs::rename(&tmp_path, path)) {
+    if let Err(e) = retry_win_io(|| rename(&tmp_path, path)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
+    }
+    // Make the rename itself durable (a power cut could otherwise bring back the old file).
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+        }
     }
     Ok(())
 }
 
+/// Exactly the name `atomic_write_with` creates: `.<file name>.<u32>.tmp`.
+/// Anything else (another app's `.x.tmp`, the old `.rename-<n>.tmp` that may hold a note) is kept.
+fn is_own_temp_name(name: &str) -> bool {
+    let Some(inner) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    match inner.rsplit_once('.') {
+        Some((file, num)) => {
+            !file.is_empty()
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && num.parse::<u32>().is_ok()
+        }
+        None => false,
+    }
+}
+
+/// Removes the app's own leftover atomic-write temp files (`.<name>.<u32>.tmp`) older than `max_age`
+/// directly inside `dir` (not in subfolders). Returns how many were removed.
+pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_own_temp_name(&name) {
+            continue;
+        }
+        // symlink_metadata: never follow a link; only plain files are removed.
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if old && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Windows: start a child process without a console window. The app itself has none
+/// (`windows_subsystem`), so Windows would otherwise open a new one that flashes on screen.
+#[cfg(windows)]
+pub(crate) fn no_console_window(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+/// Runs `icacls` and waits for it: call from blocking code (`spawn_blocking`), not an async task.
 #[cfg(windows)]
 fn apply_owner_only_acl(path: &Path) {
     let user = std::env::var("USERNAME").unwrap_or_default();
@@ -394,7 +495,7 @@ fn apply_owner_only_acl(path: &Path) {
         _ => user.to_string(),
     };
     let grant = format!("{principal}:F");
-    let result = Command::new("icacls")
+    let result = no_console_window(&mut Command::new("icacls"))
         .arg(path)
         .args(["/inheritance:r", "/grant:r", grant.as_str()])
         .stdout(Stdio::null())
@@ -618,9 +719,25 @@ pub struct ConfigManager {
     pub settings_file: PathBuf,
     pub default_notes_dir: PathBuf,
     cache: RwLock<Option<(Option<SystemTime>, AppSettings)>>,
+    /// Backup file name from the last reset of a broken settings.json, until the UI has been told.
+    reset_backup: std::sync::Mutex<Option<String>>,
 }
 
 impl ConfigManager {
+    /// A manager whose data lives in `root/data` and notes in `root/notes` (tests in other modules).
+    #[cfg(test)]
+    pub(crate) fn for_test(root: &Path) -> Self {
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        Self {
+            settings_file: data.join("settings.json"),
+            data_dir: data,
+            default_notes_dir: root.join("notes"),
+            cache: RwLock::new(None),
+            reset_backup: std::sync::Mutex::new(None),
+        }
+    }
+
     pub fn new() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -662,6 +779,7 @@ impl ConfigManager {
             settings_file,
             default_notes_dir,
             cache: RwLock::new(None),
+            reset_backup: std::sync::Mutex::new(None),
         }
     }
 
@@ -708,7 +826,50 @@ impl ConfigManager {
         Ok(expanded)
     }
 
+    /// Settings for reading. While the file cannot be read, the last settings that were read
+    /// successfully are used (so notes stay in the user's folder); defaults only if there are none.
     pub fn load(&self) -> AppSettings {
+        self.try_load().unwrap_or_else(|_| {
+            self.cached()
+                .unwrap_or_else(|| AppSettings::default_with_notes_dir(&self.default_notes_dir))
+        })
+    }
+
+    /// Like `load`, but reports a settings file that exists and could not be read (Err),
+    /// so callers that would save or create files can refuse instead of using stale or
+    /// default settings.
+    pub fn try_load(&self) -> Result<AppSettings, std::io::Error> {
+        self.load_with(&backup_settings_file)
+    }
+
+    fn cached(&self) -> Option<AppSettings> {
+        self.cache
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
+    }
+
+    fn load_with(
+        &self,
+        backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+    ) -> Result<AppSettings, std::io::Error> {
+        // `None` = the file changed while defaults were about to be written: read it again.
+        for _ in 0..3 {
+            if let Some(s) = self.load_once(backup)? {
+                return Ok(s);
+            }
+        }
+        // Still changing under us: nothing written; writers refuse, `load` uses cache/defaults.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "settings.json이 계속 바뀌고 있습니다.",
+        ))
+    }
+
+    fn load_once(
+        &self,
+        backup: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+    ) -> Result<Option<AppSettings>, std::io::Error> {
         let mtime = fs::metadata(&self.settings_file)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -716,26 +877,60 @@ impl ConfigManager {
         if let Ok(guard) = self.cache.read() {
             if let Some((cached_mtime, cached)) = guard.as_ref() {
                 if *cached_mtime == mtime && mtime.is_some() {
-                    return cached.clone();
+                    return Ok(Some(cached.clone()));
                 }
             }
         }
 
-        if !self.settings_file.exists() {
-            let defaults = AppSettings::default_with_notes_dir(&self.default_notes_dir);
-            let _ = self.save(&defaults);
-            return defaults;
-        }
-
-        let content = fs::read_to_string(&self.settings_file).unwrap_or_default();
-        let trimmed = content.trim_start_matches('\u{feff}');
-        let mut settings: AppSettings = match serde_json::from_str(trimmed) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = fs::copy(&self.settings_file, self.settings_file.with_extension("json.bak"));
-                let defaults = AppSettings::default_with_notes_dir(&self.default_notes_dir);
-                let _ = self.save(&defaults);
-                return defaults;
+        let defaults = || AppSettings::default_with_notes_dir(&self.default_notes_dir);
+        let bytes = match fs::read(&self.settings_file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // First run: create the defaults file, unless a save created it meanwhile
+                // (this runs outside `settings_lock`, so never overwrite a just-saved file).
+                if fs::symlink_metadata(&self.settings_file).is_ok() {
+                    return Ok(None);
+                }
+                let d = defaults();
+                let _ = self.save_defaults(&d);
+                return Ok(Some(d));
+            }
+            Err(e) => {
+                // Could not read it (sharing violation, I/O error, ...): never write over it,
+                // never cache. `load` falls back to the last good settings.
+                if !UNREADABLE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("{SETTINGS_UNREADABLE_LOG}");
+                }
+                return Err(e);
+            }
+        };
+        // Invalid UTF-8 is unusable content like a parse error: back up, then reset.
+        let parsed = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| serde_json::from_str::<AppSettings>(s.trim_start_matches('\u{feff}')).ok());
+        let mut settings = match parsed {
+            Some(s) => s,
+            None => {
+                let d = defaults();
+                // Only replace the file when the unparsable original is safely backed up.
+                // If the backup fails, keep the file and report an error (writers refuse;
+                // `load` falls back to cache/defaults for this call).
+                let backup_path = backup(&self.settings_file)?;
+                prune_settings_backups(&self.settings_file, 3);
+                // Still the same broken bytes? A save may have replaced them meanwhile.
+                if fs::read(&self.settings_file).ok().as_deref() != Some(&bytes[..]) {
+                    return Ok(None);
+                }
+                if self.save_defaults(&d).is_ok() {
+                    let name = backup_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if let Ok(mut g) = self.reset_backup.lock() {
+                        *g = Some(name);
+                    }
+                }
+                return Ok(Some(d));
             }
         };
         settings.migrate_legacy_base();
@@ -750,10 +945,22 @@ impl ConfigManager {
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, settings.clone()));
         }
-        settings
+        Ok(Some(settings))
     }
 
+    /// Explicit save (update_settings, run in `spawn_blocking`): owner-only file on every platform.
     pub fn save(&self, settings: &AppSettings) -> Result<AppSettings, String> {
+        self.save_with(settings, true)
+    }
+
+    /// Defaults written by `load()` (first run, or after a corrupt file was backed up). `load()` runs
+    /// inside async handlers, so on Windows the icacls step is skipped: the defaults hold no API keys,
+    /// and the next explicit `save` restricts the file. Unix still creates it as 0600 (no process).
+    fn save_defaults(&self, settings: &AppSettings) -> Result<AppSettings, String> {
+        self.save_with(settings, cfg!(not(windows)))
+    }
+
+    fn save_with(&self, settings: &AppSettings, restrict_acl: bool) -> Result<AppSettings, String> {
         let valid_dir = self.validate_notes_dir(&settings.notes_dir)?;
         fs::create_dir_all(&valid_dir).map_err(|e| format!("노트 폴더 생성 실패: {e}"))?;
 
@@ -761,7 +968,7 @@ impl ConfigManager {
         to_save.notes_dir = valid_dir.to_string_lossy().to_string();
         to_save.migrate_legacy_base();
         let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&self.settings_file, json.as_bytes(), true)
+        atomic_write_bytes(&self.settings_file, json.as_bytes(), restrict_acl)
             .map_err(|e| format!("설정 저장 실패: {e}"))?;
 
         let mtime = fs::metadata(&self.settings_file)
@@ -771,6 +978,11 @@ impl ConfigManager {
             *guard = Some((mtime, to_save.clone()));
         }
         Ok(to_save)
+    }
+
+    /// The reset backup name, returned only once (then forgotten).
+    pub fn take_reset_backup(&self) -> Option<String> {
+        self.reset_backup.lock().ok().and_then(|mut g| g.take())
     }
 
     pub fn to_public(&self, settings: &AppSettings) -> PublicSettings {
@@ -793,13 +1005,302 @@ impl ConfigManager {
             free_keys: settings.free_keys.clone(),
             web_search_providers: WEB_SEARCH_PROVIDERS.iter().map(|s| s.to_string()).collect(),
             paid_only_models: paid_only_models(),
+            settings_reset_backup: None,
         }
+    }
+}
+
+static UNREADABLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const SETTINGS_UNREADABLE_LOG: &str =
+    "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다)";
+
+/// 503 text when a save or a new file is refused because settings.json cannot be read right now.
+pub const SETTINGS_BUSY_MSG: &str =
+    "설정 파일을 지금 읽을 수 없어 저장하지 않았습니다. 잠시 뒤 다시 시도해 주세요.";
+
+/// Copy the settings file to `settings.json.bak-YYYYMMDD-HHMMSS` (`-1`, `-2`, ... if that
+/// name exists). Returns the backup path; never overwrites an existing backup.
+fn backup_settings_file(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let base = format!("{name}.bak-{stamp}");
+    // Next free suffix = highest existing one for this second + 1, so a pruned lower
+    // suffix is never reused (it would sort as the oldest and be pruned immediately).
+    let prefix = format!("{name}.bak-");
+    let mut next: Option<u32> = None;
+    if let Ok(rd) = fs::read_dir(path.parent().unwrap_or(Path::new("."))) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&base) {
+                let (_, k) = backup_sort_key(&n, &prefix);
+                next = Some(next.map_or(k + 1, |m| m.max(k + 1)));
+            }
+        }
+    }
+    for i in next.unwrap_or(0)..next.unwrap_or(0) + 1000 {
+        let cand = if i == 0 { base.clone() } else { format!("{base}-{i}") };
+        let dest = path.with_file_name(cand);
+        if dest.exists() {
+            continue;
+        }
+        fs::copy(path, &dest)?;
+        return Ok(dest);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many backups"))
+}
+
+/// Sort key from a backup name `<name>.bak-YYYYMMDD-HHMMSS[-N]`: (timestamp, N).
+/// File mtimes are not used because `fs::copy` keeps the source's mtime on some platforms.
+fn backup_sort_key(name: &str, prefix: &str) -> (String, u32) {
+    let rest = name.strip_prefix(prefix).unwrap_or(name);
+    let mut parts = rest.splitn(3, '-');
+    let date = parts.next().unwrap_or("");
+    let time = parts.next().unwrap_or("");
+    let n = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    (format!("{date}-{time}"), n)
+}
+
+/// Keep only the newest `keep` `settings.json.bak-*` files (by the timestamp in the name).
+fn prune_settings_backups(path: &Path, keep: usize) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let prefix = format!("{}.bak-", name.to_string_lossy());
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut found: Vec<((String, u32), PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with(&prefix).then(|| (backup_sort_key(&n, &prefix), e.path()))
+        })
+        .collect();
+    found.sort();
+    let excess = found.len().saturating_sub(keep);
+    for (_, p) in found.into_iter().take(excess) {
+        let _ = fs::remove_file(p);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TmpDir(PathBuf);
+    impl TmpDir {
+        fn new() -> Self {
+            // Under target/ (not the OS temp dir): on macOS /var is rejected by the notes-dir policy.
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!("cfg-{}", rand::random::<u64>()));
+            fs::create_dir_all(&p).unwrap();
+            TmpDir(p)
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(self.0.join("data/settings.json"), fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cm_in(t: &TmpDir) -> ConfigManager {
+        ConfigManager::for_test(&t.0)
+    }
+
+    fn backups(cm: &ConfigManager) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&cm.data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("settings.json.bak-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn garbage_settings_are_backed_up_then_reset_and_backups_pruned() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        let s = cm.load();
+        assert_eq!(s.provider, AppSettings::default_with_notes_dir(&cm.default_notes_dir).provider);
+        let b = backups(&cm);
+        assert_eq!(b.len(), 1);
+        assert_eq!(fs::read_to_string(cm.data_dir.join(&b[0])).unwrap(), "{ not json");
+        // defaults were saved
+        assert!(serde_json::from_str::<AppSettings>(&fs::read_to_string(&cm.settings_file).unwrap()).is_ok());
+
+        // second garbage event in the same second keeps the first backup
+        fs::write(&cm.settings_file, "garbage two").unwrap();
+        *cm.cache.write().unwrap() = None;
+        cm.load();
+        let b = backups(&cm);
+        assert_eq!(b.len(), 2);
+        let contents: Vec<String> = b.iter().map(|n| fs::read_to_string(cm.data_dir.join(n)).unwrap()).collect();
+        assert!(contents.contains(&"{ not json".to_string()));
+        assert!(contents.contains(&"garbage two".to_string()));
+
+        // more than 3 -> oldest removed
+        for i in 0..4 {
+            fs::write(&cm.settings_file, format!("bad {i}")).unwrap();
+            *cm.cache.write().unwrap() = None;
+            cm.load();
+        }
+        let b = backups(&cm);
+        assert_eq!(b.len(), 3);
+        let contents: Vec<String> = b.iter().map(|n| fs::read_to_string(cm.data_dir.join(n)).unwrap()).collect();
+        assert!(!contents.contains(&"{ not json".to_string()));
+        assert!(contents.contains(&"bad 3".to_string()));
+    }
+
+    #[test]
+    fn reset_backup_name_is_reported_once() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        assert_eq!(cm.take_reset_backup(), None);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        cm.load();
+        let name = cm.take_reset_backup().expect("backup name");
+        assert_eq!(backups(&cm), vec![name.clone()]);
+        assert!(!name.contains('/') && !name.contains('\\'), "file name only: {name}");
+        assert_eq!(cm.take_reset_backup(), None);
+    }
+
+    #[test]
+    fn failed_backup_means_nothing_is_written() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        let fail = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "no space"))
+        };
+        assert!(cm.load_with(&fail).is_err(), "writers must refuse");
+        assert!(cm.cache.read().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ not json");
+        assert!(backups(&cm).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_are_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let original = r#"{"provider":"gemini","api_keys":{"gemini":"k"}}"#;
+        fs::write(&cm.settings_file, original).unwrap();
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&cm.settings_file).is_ok() {
+            // running as root: permissions do not apply
+            return;
+        }
+        let s = cm.load();
+        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        assert!(cm.cache.read().unwrap().is_none());
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
+        assert!(backups(&cm).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_keep_last_good_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let my_notes = t.0.join("my-notes");
+        let good = format!(r#"{{"provider":"gemini","notes_dir":{}}}"#, serde_json::json!(my_notes.to_string_lossy()));
+        fs::write(&cm.settings_file, &good).unwrap();
+        assert_eq!(cm.load().notes_dir, my_notes.to_string_lossy());
+
+        // Changed on disk (new mtime, so the cache is not used), then unreadable.
+        let changed = good.replace("gemini", "openai");
+        fs::write(&cm.settings_file, &changed).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&cm.settings_file).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        drop(f);
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&cm.settings_file).is_ok() {
+            // running as root: permissions do not apply
+            return;
+        }
+        let s = cm.load();
+        assert_eq!(s.notes_dir, my_notes.to_string_lossy(), "last good notes folder is kept");
+        assert_eq!(s.provider, "gemini");
+        assert!(cm.try_load().is_err(), "writers still see the error");
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), changed);
+        assert!(backups(&cm).is_empty());
+    }
+
+    #[test]
+    fn defaults_never_overwrite_a_file_saved_meanwhile() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        let saved = r#"{"provider":"openai"}"#;
+        // A PUT lands between reading the broken file and writing the defaults.
+        let backup_then_save = |p: &Path| -> std::io::Result<PathBuf> {
+            let b = backup_settings_file(p)?;
+            fs::write(p, saved)?;
+            Ok(b)
+        };
+        let s = cm.load_with(&backup_then_save).unwrap();
+        assert_eq!(s.provider, "openai");
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), saved);
+    }
+
+    #[test]
+    fn settings_that_keep_changing_are_an_error_and_never_overwritten() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, "{ bad 0").unwrap();
+        let n = std::cell::Cell::new(0);
+        // Every round, something else writes new broken content right after the backup.
+        let backup_then_change = |p: &Path| -> std::io::Result<PathBuf> {
+            let b = backup_settings_file(p)?;
+            n.set(n.get() + 1);
+            fs::write(p, format!("{{ bad {}", n.get()))?;
+            Ok(b)
+        };
+        assert!(cm.load_with(&backup_then_change).is_err(), "writers must refuse");
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ bad 3");
+        assert_eq!(cm.take_reset_backup(), None);
+    }
+
+    #[test]
+    fn transient_lock_errors() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(is_transient_lock(&Error::from(ErrorKind::PermissionDenied)), cfg!(windows));
+        assert!(!is_transient_lock(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_transient_lock(&Error::new(ErrorKind::Other, "boom")));
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION on Windows (other codes elsewhere).
+        assert_eq!(is_transient_lock(&Error::from_raw_os_error(32)), cfg!(windows));
+        assert_eq!(is_transient_lock(&Error::from_raw_os_error(33)), cfg!(windows));
+
+        let mut calls = 0;
+        let r: std::io::Result<()> = retry_win_io(|| {
+            calls += 1;
+            Err(Error::new(ErrorKind::Other, "boom"))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1, "other errors are not retried");
+        let mut calls = 0;
+        let r = retry_win_io(|| {
+            calls += 1;
+            if calls < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(calls) }
+        });
+        if cfg!(windows) {
+            assert_eq!(r.unwrap(), 3, "retried until it worked");
+        } else {
+            assert!(r.is_err());
+            assert_eq!(calls, 1, "a real permission error is not retried");
+        }
+    }
 
     #[test]
     fn old_settings_without_free_keys_load() {
@@ -854,6 +1355,7 @@ mod tests {
             settings_file: PathBuf::from("/tmp/n/data/settings.json"),
             default_notes_dir: PathBuf::from("/tmp/n"),
             cache: RwLock::new(None),
+            reset_backup: std::sync::Mutex::new(None),
         };
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         let v = serde_json::to_value(cm.to_public(&s)).unwrap();
@@ -938,5 +1440,163 @@ mod tests {
         assert!(is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/b")));
         assert!(!is_same_or_ancestor(Path::new("/a/b"), Path::new("/a/bc")));
         assert!(!is_same_or_ancestor(Path::new("/a/b/c"), Path::new("/a/b")));
+    }
+
+    #[test]
+    fn prune_orders_by_name_not_mtime() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        // Names say 2 < 10 < 11 < newer-second; mtimes are all "now" in creation order reversed.
+        for n in ["20260101-000000-10", "20260101-000000", "20260101-000000-2", "20260102-000000", "20250101-000000"] {
+            fs::write(cm.data_dir.join(format!("settings.json.bak-{n}")), n).unwrap();
+        }
+        prune_settings_backups(&cm.settings_file, 3);
+        assert_eq!(
+            backups(&cm),
+            vec![
+                "settings.json.bak-20260101-000000-10".to_string(),
+                "settings.json.bak-20260101-000000-2".to_string(),
+                "settings.json.bak-20260102-000000".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_backed_up_then_reset() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, [0xff, 0xfe, 0xfa, b'{']).unwrap();
+        assert!(cm.try_load().is_ok());
+        let b = backups(&cm);
+        assert_eq!(b.len(), 1);
+        assert_eq!(fs::read(cm.data_dir.join(&b[0])).unwrap(), vec![0xff, 0xfe, 0xfa, b'{']);
+        assert!(serde_json::from_str::<AppSettings>(&fs::read_to_string(&cm.settings_file).unwrap()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_file_is_owner_only_on_every_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        // Defaults written by load() on first run (Windows skips only the icacls step there).
+        let d = cm.load();
+        assert_eq!(mode(&cm.settings_file), 0o600);
+        // Explicit save (update_settings).
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o644)).unwrap();
+        cm.save(&d).unwrap();
+        assert_eq!(mode(&cm.settings_file), 0o600);
+        // Defaults written by load() after a corrupt file was backed up.
+        fs::write(&cm.settings_file, "{ not json").unwrap();
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o644)).unwrap();
+        *cm.cache.write().unwrap() = None;
+        cm.load();
+        assert_eq!(mode(&cm.settings_file), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_load_reports_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let original = r#"{"provider":"gemini"}"#;
+        fs::write(&cm.settings_file, original).unwrap();
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&cm.settings_file).is_ok() {
+            return;
+        }
+        assert!(cm.try_load().is_err());
+        fs::set_permissions(&cm.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_original_and_removes_temp() {
+        let t = TmpDir::new();
+        let target = t.0.join("note.md");
+        fs::write(&target, "original").unwrap();
+        let err = atomic_write_with(&target, b"new", false, &mut |_, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "boom"))
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(names_in(&t.0), vec!["note.md"]);
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_keeps_permissions() {
+        let t = TmpDir::new();
+        let target = t.0.join("note.md");
+        fs::write(&target, "original").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        atomic_write_bytes(&target, b"new", false).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(names_in(&t.0), vec!["note.md"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+    }
+
+    fn write_aged(path: &Path, age: Duration) {
+        fs::write(path, "x").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn temp_cleanup_removes_only_old_own_temp_files() {
+        let t = TmpDir::new();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let old = day + Duration::from_secs(3600);
+        write_aged(&t.0.join(".note.md.123.tmp"), old); // removed
+        write_aged(&t.0.join(".settings.json.9.tmp"), old); // removed
+        write_aged(&t.0.join(".fresh.md.1.tmp"), Duration::from_secs(60)); // too new
+        write_aged(&t.0.join("visible.tmp"), old); // not dot-prefixed
+        write_aged(&t.0.join(".hidden.txt"), old); // not .tmp
+        write_aged(&t.0.join(".rename-5.tmp"), old); // old rename temp: may hold a user note
+        write_aged(&t.0.join(".foo.tmp"), old); // another app's temp
+        write_aged(&t.0.join(".note.md.99999999999.tmp"), old); // number is not a u32
+        write_aged(&t.0.join("note~rename-5.md"), old); // a user note
+        write_aged(&t.0.join("note.md"), old);
+        fs::create_dir_all(t.0.join(".dir.tmp")).unwrap(); // folder, never touched
+        fs::create_dir_all(t.0.join("sub")).unwrap();
+        write_aged(&t.0.join("sub/.deep.md.7.tmp"), old); // shallow only
+        let removed = cleanup_stale_temp_files(&t.0, day);
+        assert_eq!(removed, 2);
+        assert_eq!(
+            names_in(&t.0),
+            vec![
+                ".dir.tmp",
+                ".foo.tmp",
+                ".fresh.md.1.tmp",
+                ".hidden.txt",
+                ".note.md.99999999999.tmp",
+                ".rename-5.tmp",
+                "note.md",
+                "note~rename-5.md",
+                "sub",
+                "visible.tmp"
+            ]
+        );
+        assert!(t.0.join("sub/.deep.md.7.tmp").exists());
+        assert_eq!(cleanup_stale_temp_files(&t.0.join("missing"), day), 0);
     }
 }
