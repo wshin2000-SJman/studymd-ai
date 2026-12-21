@@ -528,15 +528,16 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     [onChangeContent, onNotify]
   );
 
-  const handleFootnoteClick = useCallback(
-    (fnKey: string) => {
-      const found = findFootnote(footnotesMap, fnKey);
-      if (!found) return false;
-      setActiveFootnote(found);
-      return true;
-    },
-    [footnotesMap]
-  );
+  // Read the footnotes through a ref: a new callback on every keystroke would make
+  // the preview (memoised on this prop) parse the whole note again while typing.
+  const footnotesMapRef = useRef(footnotesMap);
+  footnotesMapRef.current = footnotesMap;
+  const handleFootnoteClick = useCallback((fnKey: string) => {
+    const found = findFootnote(footnotesMapRef.current, fnKey);
+    if (!found) return false;
+    setActiveFootnote(found);
+    return true;
+  }, []);
 
   return (
     <section className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-950">
