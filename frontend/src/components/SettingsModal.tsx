@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { X, KeyRound, Save, CheckCircle2, FolderOpen, Server, RefreshCw, Palette } from 'lucide-react';
+import { X, KeyRound, Save, CheckCircle2, FolderOpen, RefreshCw, Palette } from 'lucide-react';
 import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
@@ -30,12 +30,7 @@ function isBaseUrlProvider(p: string): p is BaseUrlProvider {
 
 function initialBases(settings: AppSettings): Record<BaseUrlProvider, string> {
   const result: Record<BaseUrlProvider, string> = { ollama: '', custom: '' };
-  if (settings.provider_bases) {
-    for (const p of BASE_URL_PROVIDERS) result[p] = settings.provider_bases[p] || '';
-  } else if (isBaseUrlProvider(settings.provider) && settings.api_base) {
-    // Older server: a single address belonging to the current provider
-    result[settings.provider] = settings.api_base;
-  }
+  for (const p of BASE_URL_PROVIDERS) result[p] = settings.provider_bases[p] || '';
   return result;
 }
 
@@ -182,11 +177,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ...(Object.keys(changedFreeKeys).length > 0 ? { free_keys: changedFreeKeys } : {}),
         model,
         api_keys: Object.keys(keysToSend).length > 0 ? keysToSend : undefined,
-        ...(settings.provider_bases
-          ? Object.keys(changedBases).length > 0
-            ? { provider_bases: changedBases }
-            : {}
-          : { api_base: currentBase.trim() }),
+        ...(Object.keys(changedBases).length > 0 ? { provider_bases: changedBases } : {}),
         notes_dir: notesDir,
         system_prompt: systemPrompt,
       });

@@ -1,4 +1,4 @@
-import React, {
+import {
   Suspense,
   lazy,
   useCallback,
@@ -46,13 +46,13 @@ import {
   extractToc,
   findSurroundingContext,
 } from './utils/markdown';
-import type { NoteContent } from './types';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
   FollowUpSelection,
   InsertMode,
   LibraryStats,
+  NoteContent,
   NoteSummary,
   SearchMatch,
   TocItem,
@@ -71,10 +71,10 @@ const FALLBACK_SETTINGS: AppSettings = {
   model: '',
   api_keys_masked: {},
   has_api_keys: {},
-  api_base: '',
   notes_dir: '',
   system_prompt: '',
   presets: {},
+  provider_bases: {},
 };
 
 type ConflictChoice = 'overwrite' | 'reload' | 'cancel';
@@ -391,7 +391,6 @@ export default function App() {
     return clearAutoSaveTimer;
   }, [activeNotePath, isDirty, content, saveErrorCount, autosaveNudge, conflictOpen, handleSaveNote, clearAutoSaveTimer]);
 
-  // Warn before closing tab with unsaved changes
   // Check in with the server so it knows the window is open; it stops by itself a few
   // minutes after the window is closed (there is no console window to close on Windows).
   useEffect(() => {
@@ -420,6 +419,7 @@ export default function App() {
     };
   }, []);
 
+  // Warn before closing tab with unsaved changes
   useEffect(() => {
     if (!isDirty) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {

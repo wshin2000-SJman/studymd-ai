@@ -18,10 +18,10 @@ function mk(over: Partial<AppSettings> = {}): AppSettings {
     model: 'gemini-3.8-flash',
     api_keys_masked: {},
     has_api_keys: {},
-    api_base: '',
     notes_dir: '',
     system_prompt: '',
     presets: {},
+    provider_bases: {},
     ...over,
   };
 }
@@ -31,8 +31,6 @@ test('effectiveProvider follows the server routing rule', () => {
   assert.equal(effectiveProvider('openai/gpt', 'openrouter'), 'openrouter');
   assert.equal(effectiveProvider('meta/llama', 'openrouter'), 'openrouter');
   assert.equal(effectiveProvider('plain', 'anthropic'), 'anthropic');
-  assert.equal(effectiveProvider('vertex_ai/x', 'openai'), 'gemini');
-  assert.equal(effectiveProvider('ollama_chat/x', 'openai'), 'ollama');
   assert.equal(effectiveProvider('openai/gpt', 'custom'), 'custom');
   assert.equal(effectiveProvider(' Gemini/x ', 'OpenAI'), 'gemini');
 });

@@ -3,18 +3,12 @@
 @tailwind utilities;
 
 /* D2Coding (NAVER, SIL OFL 1.1 — see assets/fonts/D2Coding-OFL.txt).
-   Bundled so every OS shows the same letters, English and Korean alike. */
+   Bundled so every OS shows the same letters, English and Korean alike.
+   Only Regular is bundled; bold is synthesized by the browser. */
 @font-face {
   font-family: 'D2Coding';
   src: url('./assets/fonts/D2Coding-Regular.ttf') format('truetype');
   font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: 'D2Coding';
-  src: url('./assets/fonts/D2Coding-Bold.ttf') format('truetype');
-  font-weight: 700;
   font-style: normal;
   font-display: swap;
 }

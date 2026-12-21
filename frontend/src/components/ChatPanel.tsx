@@ -5,7 +5,6 @@ import {
   Copy,
   Check,
   Trash2,
-  Loader2,
   StopCircle,
   BookOpen,
   Settings2,
@@ -43,7 +42,7 @@ function loadIncludeNote(): boolean {
 }
 
 /** Messages worth sending back to the AI: no empty answers, no error notices. */
-export function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant'; content: string }[] {
+function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant'; content: string }[] {
   return messages
     .filter((m) => !m.isError && (m.role === 'user' || m.content.trim() !== ''))
     .map((m) => ({ role: m.role, content: m.content }));
@@ -676,11 +675,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                 title="전송"
                 className="rounded-lg bg-indigo-600 p-2 text-white transition hover:bg-indigo-500 disabled:opacity-40"
               >
-                {isStreaming ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Send className="h-4 w-4" />
-                )}
+                <Send className="h-4 w-4" />
               </button>
             )}
           </div>

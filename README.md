@@ -175,7 +175,7 @@ studymd-ai/
 
 ## 글꼴
 
-화면의 영문·한글은 모두 **D2Coding**(NAVER, SIL Open Font License 1.1)으로 표시합니다. 글꼴을 프로그램 안에 넣어 두어 Windows·macOS·Linux 어디서나 같은 모양으로 보입니다. 라이선스 전문: `frontend/src/assets/fonts/D2Coding-OFL.txt`
+화면의 영문·한글은 모두 **D2Coding**(NAVER, SIL Open Font License 1.1)으로 표시합니다. 글꼴을 프로그램 안에 넣어 두어 Windows·macOS·Linux 어디서나 같은 모양으로 보입니다. 글꼴 파일은 보통(Regular) 하나만 들어 있고, 굵은 글씨는 브라우저가 보통 글꼴을 굵게 만들어 보여 줍니다. 라이선스 전문: `frontend/src/assets/fonts/D2Coding-OFL.txt`
 
 ---
 
