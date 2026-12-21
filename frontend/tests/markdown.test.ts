@@ -12,6 +12,7 @@ import {
   insertBlockAt,
   isRemoteUrl,
   locateSelection,
+  markdownExtrasNeeded,
   renumberAnswerFootnotes,
   resolveSelectionInBlocks,
   slugifyHeading,
@@ -279,4 +280,26 @@ test('footnote append fallback never breaks a closing code fence', () => {
   });
   assert.ok(r.updatedMarkdown.includes('```\n\n[^1]\n'), r.updatedMarkdown);
   assert.ok(!r.updatedMarkdown.includes('``` [^1]'));
+});
+
+/* ---------------- lazy extras (math / code highlighting) ---------------- */
+
+test('extras: plain text needs neither math nor code highlighting', () => {
+  assert.deepEqual(markdownExtrasNeeded('# 제목\n\n그냥 글입니다. **굵게**'), { math: false, code: false });
+});
+
+test('extras: dollar signs need math (inline and block)', () => {
+  assert.equal(markdownExtrasNeeded('값은 $x^2$ 입니다').math, true);
+  assert.equal(markdownExtrasNeeded('$$\n\\int f\n$$').math, true);
+});
+
+test('extras: fenced code with a language needs highlighting', () => {
+  assert.equal(markdownExtrasNeeded('```python\nprint(1)\n```').code, true);
+  assert.equal(markdownExtrasNeeded('  ~~~ rust\nfn main() {}\n~~~').code, true);
+});
+
+test('extras: fence without a language, inline code or 4+ space indent needs no highlighting', () => {
+  assert.equal(markdownExtrasNeeded('```\nplain\n```').code, false);
+  assert.equal(markdownExtrasNeeded('`code` 안의 글').code, false);
+  assert.equal(markdownExtrasNeeded('    ```js\n    indented').code, false);
 });

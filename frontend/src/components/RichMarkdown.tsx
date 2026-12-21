@@ -6,8 +6,6 @@ import remarkBreaks from 'remark-breaks';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
-import rehypeKatex from 'rehype-katex';
-import rehypeHighlight from 'rehype-highlight';
 import {
   Copy,
   Check,
@@ -18,7 +16,7 @@ import {
   HelpCircle,
   Bookmark,
 } from 'lucide-react';
-import { extractToc, isRemoteUrl, remoteHost } from '../utils/markdown';
+import { extractToc, isRemoteUrl, markdownExtrasNeeded, remoteHost } from '../utils/markdown';
 import remarkHighlight from '../utils/remarkHighlight';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
@@ -63,22 +61,36 @@ const SANITIZE_SCHEMA = {
   },
 };
 
-let katexCssLoaded = false;
-function ensureKatexCss() {
-  if (katexCssLoaded) return;
-  katexCssLoaded = true;
-  void import('katex/dist/katex.min.css');
-}
+type RehypePlugins = NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
+type RehypePlugin = RehypePlugins[number];
 
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks, remarkMath, remarkHighlight];
 // IMPORTANT: rehypeSanitize runs right after rehypeRaw (before rehypeKatex & rehypeHighlight)
 // so untrusted raw HTML is stripped while KaTeX math and syntax highlighting render cleanly.
-const REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
-  rehypeRaw,
-  [rehypeSanitize, SANITIZE_SCHEMA],
-  [rehypeKatex, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 200, throwOnError: false }],
-  [rehypeHighlight, { detect: false, ignoreMissing: true }],
-];
+const BASE_REHYPE_PLUGINS: RehypePlugins = [rehypeRaw, [rehypeSanitize, SANITIZE_SCHEMA]];
+
+// KaTeX and highlight.js are the heaviest parts of the page, so they load only when a note
+// needs them (see markdownExtrasNeeded). Loaded once per app session, then reused.
+let mathPlugin: RehypePlugin | null = null;
+let codePlugin: RehypePlugin | null = null;
+let mathLoading: Promise<void> | null = null;
+let codeLoading: Promise<void> | null = null;
+
+function loadMath(): Promise<void> {
+  mathLoading ??= Promise.all([import('rehype-katex'), import('katex/dist/katex.min.css')]).then(
+    ([m]) => {
+      mathPlugin = [m.default, { trust: false, strict: 'ignore', maxSize: 20, maxExpand: 200, throwOnError: false }];
+    }
+  );
+  return mathLoading;
+}
+
+function loadCode(): Promise<void> {
+  codeLoading ??= import('rehype-highlight').then((m) => {
+    codePlugin = [m.default, { detect: false, ignoreMissing: true }];
+  });
+  return codeLoading;
+}
 
 function getTextFromChildren(children: React.ReactNode): string {
   if (typeof children === 'string' || typeof children === 'number') {
@@ -249,11 +261,38 @@ function scrollToAnchor(from: HTMLElement, rawId: string): boolean {
 
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
   ({ content, enableHeadingIds = false, sourcePositions = false, onToggleCheckbox, onFootnoteClick }) => {
+    const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
+    // Bumped when an add-on finishes loading, so the note renders again with it.
+    const [extrasLoaded, setExtrasLoaded] = useState(0);
     useEffect(() => {
-      if (content.includes('$')) {
-        ensureKatexCss();
+      let alive = true;
+      const done = () => {
+        if (alive) setExtrasLoaded((n) => n + 1);
+      };
+      // A failed load (e.g. app updated underneath) keeps the plain render; the next note retries.
+      if (needs.math && !mathPlugin) {
+        loadMath().then(done, () => {
+          mathLoading = null;
+        });
       }
-    }, [content]);
+      if (needs.code && !codePlugin) {
+        loadCode().then(done, () => {
+          codeLoading = null;
+        });
+      }
+      return () => {
+        alive = false;
+      };
+    }, [needs.math, needs.code]);
+
+    const rehypePlugins = useMemo<RehypePlugins>(() => {
+      const list = [...BASE_REHYPE_PLUGINS];
+      if (needs.math && mathPlugin) list.push(mathPlugin);
+      if (needs.code && codePlugin) list.push(codePlugin);
+      return list;
+      // extrasLoaded: re-read the module-level plugins after one finishes loading.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [needs.math, needs.code, extrasLoaded]);
 
     // Heading ids come from the same TOC list the sidebar uses (looked up by
     // source line), so clicking a TOC entry always finds its heading.
@@ -499,7 +538,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     }, [enableHeadingIds, sourcePositions, canToggle, canFootnote]);
 
     return (
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins} components={components}>
         {content}
       </ReactMarkdown>
     );
