@@ -102,6 +102,9 @@ pub struct AppSettings {
     pub notes_dir: String,
     #[serde(default = "default_system_prompt")]
     pub system_prompt: String,
+    /// Providers whose API key is a free-tier key (web search is blocked for them).
+    #[serde(default)]
+    pub free_keys: HashMap<String, bool>,
 }
 
 fn default_provider() -> String {
@@ -131,6 +134,7 @@ impl AppSettings {
             api_base: String::new(),
             notes_dir: notes_dir.to_string_lossy().to_string(),
             system_prompt: default_system_prompt(),
+            free_keys: HashMap::new(),
         }
     }
 
@@ -167,6 +171,7 @@ pub struct SettingsUpdate {
     pub provider_bases: Option<HashMap<String, String>>,
     pub notes_dir: Option<String>,
     pub system_prompt: Option<String>,
+    pub free_keys: Option<HashMap<String, bool>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,6 +187,24 @@ pub struct PublicSettings {
     pub settings_file: String,
     pub system_prompt: String,
     pub presets: HashMap<String, Vec<String>>,
+    pub free_keys: HashMap<String, bool>,
+    pub web_search_providers: Vec<String>,
+    pub paid_only_models: Vec<String>,
+}
+
+/// Providers that support the web search switch.
+pub const WEB_SEARCH_PROVIDERS: &[&str] = &["gemini", "anthropic", "openrouter"];
+
+/// True when `provider` (already routed, see `llm::route_model`) is used with a free key/model.
+pub fn is_free(settings: &AppSettings, provider: &str, model_id: &str) -> bool {
+    settings.free_keys.get(provider).copied().unwrap_or(false)
+        || (provider == "openrouter" && model_id.to_lowercase().ends_with(":free"))
+}
+
+/// Full model ids (with provider prefix) that have no free tier.
+pub fn paid_only_models() -> Vec<String> {
+    // 미확인: 2026-12-21 2차 자료 기준
+    vec!["gemini/gemini-4-neon".into(), "gemini/gemini-4-carbon".into()]
 }
 
 pub fn model_presets() -> HashMap<String, Vec<String>> {
@@ -191,12 +214,12 @@ pub fn model_presets() -> HashMap<String, Vec<String>> {
         vec![
             "gemini/gemini-3.8-flash".into(),
             "gemini/gemini-3.1-pro-preview".into(),
-            "gemini/gemini-4-neon".into(),
-            "gemini/gemini-4-carbon".into(),
             "gemini/gemini-4-hydrogen".into(),
             "gemini/gemini-4-argon".into(),
             "gemini/gemini-3.1-flash-lite".into(),
             "gemini/gemini-2.5-flash".into(),
+            "gemini/gemini-4-neon".into(),
+            "gemini/gemini-4-carbon".into(),
         ],
     );
     m.insert(
@@ -749,6 +772,9 @@ impl ConfigManager {
             settings_file: self.settings_file.to_string_lossy().to_string(),
             system_prompt: settings.system_prompt.clone(),
             presets: model_presets(),
+            free_keys: settings.free_keys.clone(),
+            web_search_providers: WEB_SEARCH_PROVIDERS.iter().map(|s| s.to_string()).collect(),
+            paid_only_models: paid_only_models(),
         }
     }
 }
@@ -756,6 +782,51 @@ impl ConfigManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_without_free_keys_load() {
+        let s: AppSettings =
+            serde_json::from_str(r#"{"provider":"gemini","model":"gemini/gemini-3.8-flash"}"#).unwrap();
+        assert!(s.free_keys.is_empty());
+        assert!(!is_free(&s, "gemini", "gemini-3.8-flash"));
+    }
+
+    #[test]
+    fn is_free_rules() {
+        let mut s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        s.free_keys.insert("gemini".into(), true);
+        assert!(is_free(&s, "gemini", "x"));
+        assert!(!is_free(&s, "anthropic", "x"));
+        let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        assert!(is_free(&s, "openrouter", "meta/llama:FREE"));
+        assert!(!is_free(&s, "openrouter", "meta/llama"));
+        assert!(!is_free(&s, "gemini", "foo:free"));
+    }
+
+    #[test]
+    fn is_free_uses_routed_provider() {
+        let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        let (p, m) = crate::llm::route_model("openrouter/x/y:free", "gemini");
+        assert!(is_free(&s, &p, &m));
+    }
+
+    #[test]
+    fn public_settings_expose_new_fields() {
+        let cm = ConfigManager::new();
+        let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
+        let v = serde_json::to_value(cm.to_public(&s)).unwrap();
+        assert!(v.get("free_keys").is_some());
+        assert_eq!(
+            v["web_search_providers"],
+            serde_json::json!(["gemini", "anthropic", "openrouter"])
+        );
+        let all: Vec<String> = model_presets().into_values().flatten().collect();
+        let paid = v["paid_only_models"].as_array().unwrap();
+        assert!(!paid.is_empty());
+        for id in paid {
+            assert!(all.contains(&id.as_str().unwrap().to_string()));
+        }
+    }
 
     #[test]
     fn mask_key_shows_only_last_four() {

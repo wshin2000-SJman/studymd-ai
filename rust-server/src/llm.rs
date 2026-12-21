@@ -362,6 +362,19 @@ pub async fn update_settings(
             settings.api_keys.insert(k, v);
         }
     }
+    if let Some(fk) = req.free_keys {
+        for (k, v) in fk {
+            let k = k.trim().to_lowercase();
+            if !KNOWN_PROVIDERS.contains(&k.as_str()) {
+                continue;
+            }
+            if v {
+                settings.free_keys.insert(k, true);
+            } else {
+                settings.free_keys.remove(&k);
+            }
+        }
+    }
     // Never send an old custom key to a new, different server.
     if custom_base_changed && !new_custom_key {
         settings.api_keys.insert("custom".into(), String::new());
