@@ -9,9 +9,6 @@ use std::sync::RwLock;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const DEFAULT_SYSTEM_PROMPT: &str =
-    "당신은 친절하고 명쾌한 학습 도우미입니다. 답변은 깔끔한 마크다운 형식으로 작성하며, 핵심 개념을 이해하기 쉽게 설명해 주세요. 필요할 때는 예시, 표, 코드 블록을 적절히 활용해 주세요.";
-
 const WELCOME_NOTE: &str = r#"# My Tiny Library 시작하기
 
 환영합니다! **My Tiny Library**는 AI와 대화하며 공부한 내용을 **로컬 `.md` 파일**로 차곡차곡 쌓아 나만의 도서관을 키워가는 마크다운 학습 앱입니다.
@@ -114,7 +111,8 @@ fn default_model() -> String {
     "gemini/gemini-3.8-flash".to_string()
 }
 fn default_system_prompt() -> String {
-    DEFAULT_SYSTEM_PROMPT.to_string()
+    // Empty = use the default for the UI language at request time (see i18n::effective_system_prompt).
+    String::new()
 }
 fn default_api_keys() -> HashMap<String, String> {
     let mut m = HashMap::new();

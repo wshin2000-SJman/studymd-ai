@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
+mod i18n;
 mod llm;
 mod notes;
 
@@ -551,9 +552,11 @@ fn write_startup_error_log(dirs: &[std::path::PathBuf], msg: &str) -> Option<std
         .find(|p| std::fs::write(p, &text).is_ok())
 }
 
+const STARTUP_FAIL_HEAD: &str = "My Tiny Library를 시작하지 못했습니다.\nMy Tiny Library could not start.";
+
 #[cfg(any(windows, test))]
 fn startup_fail_dialog_text(detail: &str, log_path: Option<&Path>) -> String {
-    let head = format!("My Tiny Library를 시작하지 못했습니다.\n\n{detail}");
+    let head = format!("{STARTUP_FAIL_HEAD}\n\n{detail}");
     match log_path {
         Some(p) => format!("{head}\n\n기록 파일: {}", p.display()),
         None => head,
@@ -602,7 +605,7 @@ fn show_startup_error_dialog(text: &str) {
 /// report it on stderr and in `startup-error.log` (data folder, else next to the app, the current
 /// folder or the temp folder), then exit 1.
 fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
-    let msg = format!("My Tiny Library를 시작하지 못했습니다: {detail}");
+    let msg = format!("{STARTUP_FAIL_HEAD}\n\n{detail}");
     eprintln!("{msg}");
     let exe_dir = std::env::current_exe()
         .ok()
@@ -616,7 +619,7 @@ fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
         .collect();
     let log_path = write_startup_error_log(&dirs, &msg);
     if let Some(p) = &log_path {
-        eprintln!("오류 내용을 저장했습니다: {}", p.display());
+        eprintln!("{}", both!("오류 내용을 저장했습니다: {}", "Error details saved to: {}", p.display()));
     }
     #[cfg(windows)]
     show_startup_error_dialog(&startup_fail_dialog_text(detail, log_path.as_deref()));
@@ -703,6 +706,8 @@ fn build_app(state: Arc<AppState>) -> Router {
             security_middleware,
         ))
         .with_state(state)
+        // Outermost: errors from the security middleware are translated too.
+        .layer(middleware::from_fn(i18n::lang_middleware))
 }
 
 #[tokio::main]
@@ -725,11 +730,15 @@ async fn main() {
         config
     })
     .await
-    .unwrap_or_else(|e| startup_fail(None, &format!("설정을 준비하지 못했습니다: {e}")));
+    .unwrap_or_else(|e| startup_fail(None, &both!("설정을 준비하지 못했습니다: {e}", "Could not prepare settings: {e}")));
     if !config.data_dir.is_dir() {
         startup_fail(
             None,
-            &format!("데이터 폴더를 만들지 못했습니다: {}", config.data_dir.display()),
+            &both!(
+                "데이터 폴더를 만들지 못했습니다: {}",
+                "Could not create the data folder: {}",
+                config.data_dir.display()
+            ),
         );
     }
     let data_dir = config.data_dir.clone();
@@ -758,11 +767,14 @@ async fn main() {
         .unwrap_or_else(|e| {
             startup_fail(
                 Some(&data_dir),
-                &format!("로컬 포트를 열지 못했습니다(보안 프로그램이 막고 있을 수 있습니다): {e}"),
+                &both!(
+                    "로컬 포트를 열지 못했습니다(보안 프로그램이 막고 있을 수 있습니다): {e}",
+                    "Could not open a local port (security software may be blocking it): {e}"
+                ),
             )
         });
     let port = listener.local_addr().map(|a| a.port()).unwrap_or_else(|e| {
-        startup_fail(Some(&data_dir), &format!("로컬 포트를 확인하지 못했습니다: {e}"))
+        startup_fail(Some(&data_dir), &both!("로컬 포트를 확인하지 못했습니다: {e}", "Could not read the local port: {e}"))
     });
 
     let launch_secret = generate_token();
@@ -789,7 +801,10 @@ async fn main() {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_else(|e| {
-            startup_fail(Some(&data_dir), &format!("인터넷 연결 준비(HTTP 클라이언트)에 실패했습니다: {e}"))
+            startup_fail(Some(&data_dir), &both!(
+                    "인터넷 연결 준비(HTTP 클라이언트)에 실패했습니다: {e}",
+                    "Could not set up the internet connection (HTTP client): {e}"
+                ))
         });
 
     let state = Arc::new(AppState {
@@ -1207,11 +1222,11 @@ mod tests {
         let log = Path::new(r"C:\tmp\startup-error.log");
         assert_eq!(
             startup_fail_dialog_text("포트 오류", Some(log)),
-            "My Tiny Library를 시작하지 못했습니다.\n\n포트 오류\n\n기록 파일: C:\\tmp\\startup-error.log"
+            "My Tiny Library를 시작하지 못했습니다.\nMy Tiny Library could not start.\n\n포트 오류\n\n기록 파일: C:\\tmp\\startup-error.log"
         );
         assert_eq!(
             startup_fail_dialog_text("포트 오류", None),
-            "My Tiny Library를 시작하지 못했습니다.\n\n포트 오류"
+            "My Tiny Library를 시작하지 못했습니다.\nMy Tiny Library could not start.\n\n포트 오류"
         );
     }
 }

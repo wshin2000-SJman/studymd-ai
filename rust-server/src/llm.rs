@@ -1619,7 +1619,7 @@ pub async fn chat_stream(
     };
 
     let settings = state.config.load();
-    let mut system_content = settings.system_prompt;
+    let mut system_content = crate::i18n::effective_system_prompt(&settings.system_prompt, crate::i18n::current());
     if let Some(ctx) = req.note_context {
         if !ctx.trim().is_empty() {
             let excerpt: String = ctx.chars().take(8000).collect();
