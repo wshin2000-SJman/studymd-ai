@@ -24,6 +24,8 @@ interface FollowUpModalProps {
   onToast: (msg: string) => void;
   onClose: () => void;
   onApply: (question: string, answer: string, mode: InsertMode) => void;
+  /** Called once the dialog is on screen, and again whenever an answer appears or goes. */
+  onShownState?: (state: { hasAnswer: boolean }) => void;
 }
 
 export const FOLLOWUP_DISCARD_CONFIRM = '받은 답을 버리고 닫을까요?';
@@ -62,6 +64,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   onToast,
   onClose,
   onApply,
+  onShownState,
 }) => {
   const [question, setQuestion] = useState('이 개념을 이해하기 쉽게 설명해줘');
   const [insertMode, setInsertMode] = useState<InsertMode>('below_details');
@@ -170,6 +173,12 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  // Lets the app tell "never opened" from "crashed while open" (and whether an answer is lost).
+  const hasAnswerNow = answer.trim() !== '' || isStreaming;
+  useEffect(() => {
+    onShownState?.({ hasAnswer: hasAnswerNow });
+  }, [hasAnswerNow, onShownState]);
 
   // Stop a running answer if the dialog goes away
   useEffect(() => () => abortRef.current?.abort(), []);

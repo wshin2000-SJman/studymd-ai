@@ -12,6 +12,8 @@ const REQUEST_TIMEOUT_MS = 30_000;
 // Live model lists may need a 5 s DNS check plus the provider's 30 s list call.
 const MODEL_LIST_TIMEOUT_MS = 45_000;
 const SSE_IDLE_TIMEOUT_MS = 90_000;
+// Rename/move and folder delete may move many files (and chat assets) on a slow disk.
+const PATH_OP_TIMEOUT_MS = 60_000;
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -196,7 +198,7 @@ export async function deleteFolder(folderPath: string, recursive = false): Promi
   const qs = recursive ? '?recursive=true' : '';
   return apiJson<{ moved_to_trash?: boolean }>(`/api/notes/folders/${encoded}${qs}`, {
     method: 'DELETE',
-  });
+  }, PATH_OP_TIMEOUT_MS);
 }
 
 export async function getNote(notePath: string, signal?: AbortSignal): Promise<NoteContent> {
@@ -244,7 +246,8 @@ export async function renameNote(notePath: string, newName: string): Promise<Not
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ new_name: newName }),
-    }
+    },
+    PATH_OP_TIMEOUT_MS
   );
 }
 

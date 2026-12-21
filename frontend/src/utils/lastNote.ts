@@ -44,3 +44,23 @@ export function getLastNote(): { path: string | null; text: string } | null {
   }
   return null;
 }
+
+/**
+ * Forgets the kept note when it was deleted (`isGone(path)`), so the crash
+ * screen never offers text of a note that is already in the trash.
+ */
+export function forgetLastNote(isGone: (path: string) => boolean): void {
+  if (memPath !== null && isGone(memPath)) {
+    memPath = null;
+    memText = null;
+  }
+  try {
+    const raw = sessionStorage.getItem(KEY);
+    if (raw) {
+      const v = JSON.parse(raw);
+      if (typeof v?.path === 'string' && isGone(v.path)) sessionStorage.removeItem(KEY);
+    }
+  } catch {
+    /* storage unavailable or unreadable */
+  }
+}

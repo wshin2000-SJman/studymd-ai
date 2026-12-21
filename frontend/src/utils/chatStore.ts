@@ -233,3 +233,26 @@ export function removeFolderChatHistory(
     // ignore
   }
 }
+
+/** A chat list together with the note (path + open session) it belongs to. */
+export interface OwnedChat {
+  path: string | null;
+  session: number;
+  messages: ChatMessage[];
+}
+
+/**
+ * What the idle autosave may write: the list only under its own note, and only
+ * while that note is the open one. Right after a note switch the old list is
+ * still on screen for one commit; it must never be written under the new path.
+ */
+export function chatToPersist(
+  chat: OwnedChat,
+  openPath: string | null,
+  openSession: number,
+  streaming: boolean
+): { path: string | null; messages: ChatMessage[] } | null {
+  if (streaming) return null;
+  if (chat.session !== openSession || chat.path !== openPath) return null;
+  return { path: chat.path, messages: chat.messages };
+}

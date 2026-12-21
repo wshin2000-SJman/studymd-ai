@@ -1,6 +1,5 @@
 import React, {
   Suspense,
-  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -40,13 +39,19 @@ import { uploadNoteAsset } from '../api/client';
 import { countTextStats, extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
 import { selectionToSourceRange } from '../utils/selectionSource';
 import { ErrorBoundary } from './ErrorBoundary';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import type { CursorStatus, MarkdownEditorHandle } from './MarkdownEditor';
 import { RichMarkdown } from './RichMarkdown';
 import type { FollowUpSelection, TocItem } from '../types';
 
-const MarkdownEditor = lazy(() =>
+const MarkdownEditor = lazyWithRetry(() =>
   import('./MarkdownEditor').then((m) => ({ default: m.MarkdownEditor }))
 );
+
+/** Lets the next render import the editor again after its code failed to load. */
+export function retryEditorLoad(): void {
+  MarkdownEditor.retryAfterFailure();
+}
 
 interface NoteWorkspaceProps {
   notePath: string | null;

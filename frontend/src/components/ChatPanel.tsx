@@ -10,11 +10,18 @@ import {
   Settings2,
 } from 'lucide-react';
 import { RichMarkdown } from './RichMarkdown';
+import { ErrorBoundary } from './ErrorBoundary';
 import { streamChat } from '../api/client';
 import { selectionToMarkdown } from '../utils/selectionSource';
 import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
 import type { AppSettings, ChatMessage } from '../types';
-import { loadChatHistory, reportChatSave, saveChatHistory } from '../utils/chatStore';
+import {
+  chatToPersist,
+  loadChatHistory,
+  reportChatSave,
+  saveChatHistory,
+  type OwnedChat,
+} from '../utils/chatStore';
 
 interface ChatPanelProps {
   activeModel: string;
@@ -77,10 +84,17 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
             <p className="whitespace-pre-wrap">{message.content}</p>
           ) : (
             <div className="prose prose-invert prose-xs max-w-none prose-p:my-1.5 prose-pre:bg-slate-900 prose-code:text-indigo-300">
-              <RichMarkdown
-                content={message.content || (showThinking ? '생각 중...' : '')}
-                sourcePositions={Boolean(message.content)}
-              />
+              {/* One answer that cannot be drawn shows as plain text instead of
+                  taking the whole chat panel down. */}
+              <ErrorBoundary
+                resetKey={message.content}
+                fallback={() => <p className="whitespace-pre-wrap">{message.content}</p>}
+              >
+                <RichMarkdown
+                  content={message.content || (showThinking ? '생각 중...' : '')}
+                  sourcePositions={Boolean(message.content)}
+                />
+              </ErrorBoundary>
             </div>
           )}
         </div>
@@ -143,8 +157,21 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     onAppendToNote,
     onOpenSettings,
   }) => {
-    const [messages, setMessages] = useState<ChatMessage[]>(() =>
-      loadChatHistory(notePath)
+    // The list always travels with the note it belongs to, so a list shown for
+    // one more commit after a note switch is never saved under the new note.
+    const [chat, setChat] = useState<OwnedChat>(() => ({
+      path: notePath,
+      session: noteSessionKey,
+      messages: loadChatHistory(notePath),
+    }));
+    const messages = chat.messages;
+    const setMessages = useCallback(
+      (next: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) =>
+        setChat((c) => ({
+          ...c,
+          messages: typeof next === 'function' ? next(c.messages) : next,
+        })),
+      []
     );
     const [input, setInput] = useState('');
     const [includeNoteContext, setIncludeNoteContext] = useState(loadIncludeNote);
@@ -214,6 +241,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       if (loadedSessionRef.current === noteSessionKey) {
         // Same note, new path (rename/move): history was migrated, keep streaming.
         loadedNotePathRef.current = notePath;
+        setChat((c) => (c.session === noteSessionKey ? { ...c, path: notePath } : c));
         return;
       }
 
@@ -234,17 +262,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
 
       loadedNotePathRef.current = notePath;
       loadedSessionRef.current = noteSessionKey;
-      setMessages(loadChatHistory(notePath));
+      setChat({ path: notePath, session: noteSessionKey, messages: loadChatHistory(notePath) });
     }, [notePath, noteSessionKey, cancelRaf, persist, messagesWithPending]);
 
     // Persist chat history per note when idle. While an answer streams, the question
     // is saved at send time and the partial answer is flushed on pagehide/note switch,
     // so we never write to localStorage on every token.
     useEffect(() => {
-      if (isStreaming) return;
-      if (loadedNotePathRef.current !== notePath) return;
-      persist(notePath, messages);
-    }, [messages, isStreaming, notePath, persist]);
+      const target = chatToPersist(chat, notePath, noteSessionKey, isStreaming);
+      if (target) persist(target.path, target.messages);
+    }, [chat, isStreaming, notePath, noteSessionKey, persist]);
 
     // Closing or reloading the window mid-answer keeps the question and the partial answer.
     useEffect(() => {
@@ -311,7 +338,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
       const nextHistory = [...messages, userMsg];
       setMessages([...nextHistory, assistantMsg]);
       // Save the question now: the answer may never finish (window closed, app restarted).
-      persist(loadedNotePathRef.current, nextHistory);
+      persist(chat.path, nextHistory);
       setInput('');
       setIsStreaming(true);
 

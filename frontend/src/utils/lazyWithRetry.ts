@@ -38,10 +38,13 @@ export type RetryableLazy<P> = ComponentType<P> & { retryAfterFailure: () => voi
  */
 export function lazyWithRetry<C extends ComponentType<any>>(
   loader: () => Promise<{ default: C }>
-): RetryableLazy<React.ComponentProps<C>> {
+): RetryableLazy<React.ComponentPropsWithRef<C>> {
   const r = createRetryingLoader((load) => lazy(load), loader);
-  const Wrapper = function LazyWithRetry(props: React.ComponentProps<C>) {
-    return React.createElement(r.current() as ComponentType<any>, props);
-  };
-  return Object.assign(Wrapper, { retryAfterFailure: r.resetAfterFailure });
+  // forwardRef so components like the editor still get their ref.
+  const Wrapper = React.forwardRef(function LazyWithRetry(props: any, ref) {
+    return React.createElement(r.current() as ComponentType<any>, { ...props, ref });
+  });
+  return Object.assign(Wrapper, { retryAfterFailure: r.resetAfterFailure }) as unknown as RetryableLazy<
+    React.ComponentPropsWithRef<C>
+  >;
 }

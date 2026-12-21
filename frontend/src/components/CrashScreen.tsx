@@ -5,6 +5,8 @@ export const CRASH_TITLE = '화면에 오류가 생겼습니다.';
 export const CRASH_BODY =
   '아래는 마지막으로 입력하던 노트 내용입니다. 복사해 둔 뒤 다시 시도하거나 앱을 다시 열어 주세요.';
 
+export const RETRY_CONFIRM = '복사하지 않은 내용은 사라질 수 있습니다. 다시 시도할까요?';
+
 export function CrashScreen({ reset }: { reset: () => void }) {
   const note = useRef(getLastNote()).current;
   const [copied, setCopied] = useState<'ok' | 'fail' | null>(null);
@@ -54,7 +56,11 @@ export function CrashScreen({ reset }: { reset: () => void }) {
         </button>
         <button
           type="button"
-          onClick={reset}
+          onClick={() => {
+            // Text not copied yet may be gone after the retry: ask first.
+            if (copied !== 'ok' && (note?.text ?? '') !== '' && !window.confirm(RETRY_CONFIRM)) return;
+            reset();
+          }}
           className="rounded-lg border border-slate-700 px-4 py-1.5 text-sm font-medium text-slate-100 transition hover:bg-slate-800"
         >
           다시 시도

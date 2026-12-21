@@ -149,3 +149,19 @@ test('migrate on full storage evicts for the new key, or restores the old one', 
   assert.equal(migrateChatHistory('a.md', 'x'.repeat(2000), t), 'full');
   assert.deepEqual(t.map, before);
 });
+
+test('a note switch never writes the previous chat under the new note', async () => {
+  const { chatToPersist } = await import('../src/utils/chatStore.ts');
+  const old = [{ id: 'u1', role: 'user', content: 'old q', timestamp: '' }] as ChatMessage[];
+  const chat = { path: 'a.md', session: 1, messages: old };
+  // Commit where the open note changed but the list is still note A's.
+  assert.equal(chatToPersist(chat, 'b.md', 2, false), null);
+  // First load: list from the default chat, open note restored from last session.
+  assert.equal(chatToPersist({ path: null, session: 0, messages: old }, 'b.md', 1, false), null);
+  // Rename/move: same session, new path not yet adopted by the list.
+  assert.equal(chatToPersist(chat, 'renamed.md', 1, false), null);
+  // Streaming: never.
+  assert.equal(chatToPersist(chat, 'a.md', 1, true), null);
+  // The list's own open note: written under its own path.
+  assert.deepEqual(chatToPersist(chat, 'a.md', 1, false), { path: 'a.md', messages: old });
+});
