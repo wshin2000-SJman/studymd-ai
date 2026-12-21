@@ -1,0 +1,258 @@
+import { test, mock, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseSseFrames, streamChat, getSettings, getErrorStatus } from '../src/api/client.ts';
+
+const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
+const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
+const HTTP_5XX_MSG = '서버 오류가 발생했습니다.';
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  mock.timers.reset();
+});
+
+/** Replace fetch: the session token call answers a token, everything else goes to `handler`. */
+function mockFetch(handler: (url: string, init: RequestInit) => Promise<Response>): void {
+  globalThis.fetch = ((input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    if (url === '/api/session') {
+      return Promise.resolve(Response.json({ token: 'tok' }));
+    }
+    return handler(url, init);
+  }) as typeof fetch;
+}
+
+function streamOf(chunks: (string | Uint8Array)[]): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  return new ReadableStream({
+    start(ctrl) {
+      for (const c of chunks) ctrl.enqueue(typeof c === 'string' ? enc.encode(c) : c);
+      ctrl.close();
+    },
+  });
+}
+
+type Outcome = { deltas: string[]; statuses: string[]; done: number; errors: string[] };
+
+async function runStream(
+  body: ReadableStream<Uint8Array> | null,
+  init: ResponseInit = { status: 200 },
+  signal?: AbortSignal
+): Promise<Outcome> {
+  mockFetch(() => Promise.resolve(new Response(body, init)));
+  const out: Outcome = { deltas: [], statuses: [], done: 0, errors: [] };
+  await streamChat(
+    { messages: [{ role: 'user', content: 'hi' }] },
+    {
+      onDelta: (c) => out.deltas.push(c),
+      onStatus: (m) => out.statuses.push(m),
+      onDone: () => {
+        out.done += 1;
+      },
+      onError: (e) => out.errors.push(e),
+    },
+    signal
+  );
+  return out;
+}
+
+const frame = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
+
+// ---- pure parser ----
+
+test('parseSseFrames returns complete events and keeps the unfinished rest', () => {
+  const { events, rest } = parseSseFrames(frame({ type: 'delta', content: 'a' }) + 'data: {"type":"del');
+  assert.deepEqual(events, [{ type: 'delta', content: 'a' }]);
+  assert.equal(rest, 'data: {"type":"del');
+});
+
+test('parseSseFrames handles CRLF framing', () => {
+  const { events, rest } = parseSseFrames('data: {"type":"delta","content":"x"}\r\n\r\ndata: {"type":"done"}\r\n\r\n');
+  assert.deepEqual(events, [{ type: 'delta', content: 'x' }, { type: 'done' }]);
+  assert.equal(rest, '');
+});
+
+test('parseSseFrames keeps a trailing CR so a CRLF split across chunks is not a frame break', () => {
+  const first = parseSseFrames('data: {"type":"delta","content":"x"}\r');
+  assert.deepEqual(first.events, []);
+  const second = parseSseFrames(first.rest + '\ndata: more');
+  assert.deepEqual(second.events, []);
+});
+
+test('parseSseFrames skips comments and malformed JSON', () => {
+  const { events } = parseSseFrames(': keepalive\n\ndata: {oops\n\n' + frame({ type: 'done' }));
+  assert.deepEqual(events, [{ type: 'done' }]);
+});
+
+// ---- stream path ----
+
+test('stream: frame split mid-JSON and mid Korean character', async () => {
+  const bytes = new TextEncoder().encode(frame({ type: 'delta', content: '한글' }) + frame({ type: 'done' }));
+  // '한' is 3 bytes starting right after `"content":"`; cut inside it.
+  const cut = new TextEncoder().encode('data: {"type":"delta","content":"').length + 1;
+  const out = await runStream(streamOf([bytes.slice(0, 10), bytes.slice(10, cut), bytes.slice(cut)]));
+  assert.deepEqual(out.deltas, ['한글']);
+  assert.equal(out.done, 1);
+  assert.deepEqual(out.errors, []);
+});
+
+test('stream: CRLF frames, keepalive comment, status and unknown events', async () => {
+  const out = await runStream(
+    streamOf([
+      ': keepalive\r\n\r\n',
+      'data: {"type":"status","message":"재시도 중"}\r\n\r\n',
+      'data: {"type":"mystery","content":"x"}\r\n\r\n',
+      'data: {"type":"delta","content":"ok"}\r\n\r\n',
+      'data: {"type":"done"}\r\n\r\n',
+    ])
+  );
+  assert.deepEqual(out.statuses, ['재시도 중']);
+  assert.deepEqual(out.deltas, ['ok']);
+  assert.equal(out.done, 1);
+  assert.deepEqual(out.errors, []);
+});
+
+test('stream: error event before done reports only the error', async () => {
+  const out = await runStream(
+    streamOf([frame({ type: 'error', message: '키가 틀렸습니다' }), frame({ type: 'done' })])
+  );
+  assert.deepEqual(out.errors, ['키가 틀렸습니다']);
+  assert.equal(out.done, 0);
+});
+
+test('stream: non-string error message falls back to a generic text', async () => {
+  const out = await runStream(streamOf([frame({ type: 'error', message: { a: 1 } })]));
+  assert.equal(out.errors.length, 1);
+  assert.equal(typeof out.errors[0], 'string');
+  assert.notEqual(out.errors[0], '[object Object]');
+});
+
+test('stream: EOF without done is an error', async () => {
+  const out = await runStream(streamOf([frame({ type: 'delta', content: 'part' })]));
+  assert.deepEqual(out.deltas, ['part']);
+  assert.equal(out.done, 0);
+  assert.equal(out.errors.length, 1);
+});
+
+test('stream: EOF with an unterminated done frame still completes', async () => {
+  const out = await runStream(streamOf([frame({ type: 'delta', content: 'all' }), 'data: {"type":"done"}']));
+  assert.deepEqual(out.deltas, ['all']);
+  assert.equal(out.done, 1);
+  assert.deepEqual(out.errors, []);
+});
+
+test('stream: buffer over 2 MB without a frame break is an error', async () => {
+  const big = 'data: "' + 'x'.repeat(2 * 1024 * 1024 + 10);
+  const out = await runStream(streamOf([big]));
+  assert.equal(out.done, 0);
+  assert.equal(out.errors.length, 1);
+});
+
+test('stream: a throwing onDelta is reported, not swallowed', async () => {
+  mockFetch(() => Promise.resolve(new Response(streamOf([frame({ type: 'delta', content: 'a' }), frame({ type: 'done' })]))));
+  const errors: string[] = [];
+  let done = 0;
+  await streamChat(
+    { messages: [] },
+    {
+      onDelta: () => {
+        throw new Error('render bug');
+      },
+      onDone: () => {
+        done += 1;
+      },
+      onError: (e) => errors.push(e),
+    }
+  );
+  assert.equal(done, 0);
+  assert.deepEqual(errors, ['render bug']);
+});
+
+test('stream: the reader is cancelled after done', async () => {
+  let cancelled = false;
+  const enc = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(enc.encode(frame({ type: 'done' })));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const out = await runStream(body);
+  assert.equal(out.done, 1);
+  assert.equal(cancelled, true);
+});
+
+test('stream: a user abort ends with onDone and no error', async () => {
+  const controller = new AbortController();
+  const enc = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(enc.encode(frame({ type: 'delta', content: 'a' })));
+    },
+  });
+  setTimeout(() => controller.abort(), 20);
+  const out = await runStream(body, { status: 200 }, controller.signal);
+  assert.equal(out.done, 1);
+  assert.deepEqual(out.errors, []);
+});
+
+test('stream: 90 s without bytes is a timeout error', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const body = new ReadableStream<Uint8Array>({ start() {} });
+  const pending = runStream(body);
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  mock.timers.tick(89_000);
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  mock.timers.tick(1_500);
+  const out = await pending;
+  assert.equal(out.done, 0);
+  assert.deepEqual(out.errors, [TIMEOUT_MSG]);
+});
+
+test('stream: non-JSON 413 body shows the size message', async () => {
+  const out = await runStream(null, { status: 413 });
+  assert.deepEqual(out.errors, [HTTP_413_MSG]);
+});
+
+test('stream: JSON detail is still shown', async () => {
+  mockFetch(() => Promise.resolve(Response.json({ detail: '설정 파일을 지금 읽을 수 없어' }, { status: 503 })));
+  const errors: string[] = [];
+  await streamChat({ messages: [] }, { onDelta() {}, onDone() {}, onError: (e) => errors.push(e) });
+  assert.deepEqual(errors, ['설정 파일을 지금 읽을 수 없어']);
+});
+
+// ---- non-stream ----
+
+test('non-stream: 5xx with a text body shows the server error message', async () => {
+  mockFetch(() => Promise.resolve(new Response('boom', { status: 502 })));
+  await assert.rejects(getSettings(), (err: Error) => {
+    assert.equal(err.message, HTTP_5XX_MSG);
+    assert.equal(getErrorStatus(err), 502);
+    return true;
+  });
+});
+
+test('non-stream: other non-JSON status shows HTTP code', async () => {
+  mockFetch(() => Promise.resolve(new Response('nope', { status: 405 })));
+  await assert.rejects(getSettings(), { message: 'HTTP 405' });
+});
+
+test('non-stream: 30 s without an answer is a timeout', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  mockFetch(() => new Promise<Response>(() => {}));
+  const pending = getSettings();
+  let settled = false;
+  pending.catch(() => {}).finally(() => {
+    settled = true;
+  });
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  mock.timers.tick(29_000);
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(settled, false);
+  mock.timers.tick(1_500);
+  await assert.rejects(pending, { message: TIMEOUT_MSG });
+});

@@ -7,6 +7,12 @@ import type {
 } from '../types';
 
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 30_000;
+const SSE_IDLE_TIMEOUT_MS = 90_000;
+
+const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
+const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
+const HTTP_5XX_MSG = '서버 오류가 발생했습니다.';
 
 const RELAUNCH_MESSAGE = '연결이 끊겼습니다. 앱 아이콘으로 다시 열어 주세요.';
 
@@ -73,14 +79,15 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
 
 async function errorDetail(res: Response): Promise<string> {
   if (res.status === 401) return RELAUNCH_MESSAGE;
-  let detail = `HTTP ${res.status}`;
   try {
     const data = await res.json();
-    if (typeof data.detail === 'string' && data.detail) detail = data.detail;
+    if (data && typeof data.detail === 'string' && data.detail) return data.detail;
   } catch {
-    // ignore json parse error
+    // not JSON (e.g. a plain-text rejection): fall through to a friendly message
   }
-  return detail;
+  if (res.status === 413) return HTTP_413_MSG;
+  if (res.status >= 500) return HTTP_5XX_MSG;
+  return `HTTP ${res.status}`;
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -90,22 +97,72 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/**
+ * Runs `run` with a signal that aborts on the caller's signal or after `ms`.
+ * The whole call (token, request and body) is raced against the abort, so a
+ * hung server cannot hang the UI. Timeout => ApiError(TIMEOUT_MSG, 0);
+ * a caller abort => the usual AbortError.
+ */
+async function withTimeout<T>(
+  callerSignal: AbortSignal | null | undefined,
+  ms: number,
+  run: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal?.aborted) controller.abort();
+  else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ms);
+  let removeAbortWait = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    const fail = () =>
+      reject(timedOut ? new ApiError(TIMEOUT_MSG, 0) : new DOMException('Aborted', 'AbortError'));
+    if (controller.signal.aborted) fail();
+    else {
+      controller.signal.addEventListener('abort', fail, { once: true });
+      removeAbortWait = () => controller.signal.removeEventListener('abort', fail);
+    }
+  });
+  aborted.catch(() => {});
+  try {
+    return await Promise.race([run(controller.signal), aborted]);
+  } catch (err) {
+    if (timedOut) throw new ApiError(TIMEOUT_MSG, 0);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    removeAbortWait();
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+/** A JSON API call with the 30 s timeout. */
+function apiJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return withTimeout(init.signal, REQUEST_TIMEOUT_MS, async (signal) =>
+    handleJson<T>(await apiFetch(path, { ...init, signal }))
+  );
+}
+
 /** Note list plus whether the server stopped early because there were too many notes. */
 export async function listNotesInfo(): Promise<{ notes: NoteSummary[]; truncated: boolean }> {
-  const res = await apiFetch('/api/notes');
-  const truncated = /^(1|true)$/i.test(res.headers.get('x-notes-truncated') || '');
-  const notes = await handleJson<NoteSummary[]>(res);
-  return { notes, truncated };
+  return withTimeout(undefined, REQUEST_TIMEOUT_MS, async (signal) => {
+    const res = await apiFetch('/api/notes', { signal });
+    const truncated = /^(1|true)$/i.test(res.headers.get('x-notes-truncated') || '');
+    const notes = await handleJson<NoteSummary[]>(res);
+    return { notes, truncated };
+  });
 }
 
 export async function getLibraryStats(): Promise<LibraryStats> {
-  const res = await apiFetch('/api/notes/stats');
-  return handleJson<LibraryStats>(res);
+  return apiJson<LibraryStats>('/api/notes/stats');
 }
 
 export async function searchNotes(query: string): Promise<SearchMatch[]> {
-  const res = await apiFetch(`/api/notes/search?q=${encodeURIComponent(query)}`);
-  return handleJson<SearchMatch[]>(res);
+  return apiJson<SearchMatch[]>(`/api/notes/search?q=${encodeURIComponent(query)}`);
 }
 
 export async function uploadNoteAsset(
@@ -113,51 +170,45 @@ export async function uploadNoteAsset(
 ): Promise<{ filename: string; url: string; markdown: string }> {
   const form = new FormData();
   form.append('file', file);
-  const res = await apiFetch('/api/notes/assets', {
+  return apiJson<{ filename: string; url: string; markdown: string }>('/api/notes/assets', {
     method: 'POST',
     body: form,
   });
-  return handleJson<{ filename: string; url: string; markdown: string }>(res);
 }
 
 export async function listFolders(): Promise<string[]> {
-  const res = await apiFetch('/api/notes/folders');
-  return handleJson<string[]>(res);
+  return apiJson<string[]>('/api/notes/folders');
 }
 
 export async function createFolder(path: string): Promise<{ path: string; created: boolean }> {
-  const res = await apiFetch('/api/notes/folders', {
+  return apiJson<{ path: string; created: boolean }>('/api/notes/folders', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
   });
-  return handleJson<{ path: string; created: boolean }>(res);
 }
 
 export async function deleteFolder(folderPath: string, recursive = false): Promise<{ moved_to_trash?: boolean }> {
   const encoded = encodeURIComponent(folderPath).replace(/%2F/g, '/');
   const qs = recursive ? '?recursive=true' : '';
-  const res = await apiFetch(`/api/notes/folders/${encoded}${qs}`, {
+  return apiJson<{ moved_to_trash?: boolean }>(`/api/notes/folders/${encoded}${qs}`, {
     method: 'DELETE',
   });
-  return handleJson<{ moved_to_trash?: boolean }>(res);
 }
 
 export async function getNote(notePath: string, signal?: AbortSignal): Promise<NoteContent> {
-  const res = await apiFetch(
+  return apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     { signal }
   );
-  return handleJson<NoteContent>(res);
 }
 
 export async function createNote(name: string, content = ''): Promise<NoteContent> {
-  const res = await apiFetch('/api/notes', {
+  return apiJson<NoteContent>('/api/notes', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, content }),
   });
-  return handleJson<NoteContent>(res);
 }
 
 /**
@@ -173,7 +224,7 @@ export async function saveNote(
   const payload: { content: string; base_mtime?: number; force?: boolean } = { content };
   if (typeof options.baseMtime === 'number') payload.base_mtime = options.baseMtime;
   if (options.force) payload.force = true;
-  const res = await apiFetch(
+  return apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     {
       method: 'PUT',
@@ -181,11 +232,10 @@ export async function saveNote(
       body: JSON.stringify(payload),
     }
   );
-  return handleJson<NoteContent>(res);
 }
 
 export async function renameNote(notePath: string, newName: string): Promise<NoteContent> {
-  const res = await apiFetch(
+  return apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}/rename`,
     {
       method: 'PATCH',
@@ -193,20 +243,17 @@ export async function renameNote(notePath: string, newName: string): Promise<Not
       body: JSON.stringify({ new_name: newName }),
     }
   );
-  return handleJson<NoteContent>(res);
 }
 
 export async function deleteNote(notePath: string): Promise<{ moved_to_trash?: boolean }> {
-  const res = await apiFetch(
+  return apiJson<{ moved_to_trash?: boolean }>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     { method: 'DELETE' }
   );
-  return handleJson<{ moved_to_trash?: boolean }>(res);
 }
 
 export async function getSettings(): Promise<AppSettings> {
-  const res = await apiFetch('/api/settings');
-  return handleJson<AppSettings>(res);
+  return apiJson<AppSettings>('/api/settings');
 }
 
 export async function updateSettings(payload: {
@@ -218,12 +265,11 @@ export async function updateSettings(payload: {
   system_prompt?: string;
   free_keys?: Record<string, boolean>;
 }): Promise<AppSettings> {
-  const res = await apiFetch('/api/settings', {
+  return apiJson<AppSettings>('/api/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return handleJson<AppSettings>(res);
 }
 
 export async function fetchLiveModels(payload: {
@@ -231,86 +277,184 @@ export async function fetchLiveModels(payload: {
   api_key?: string;
   api_base?: string;
 }): Promise<{ provider: string; models: string[] }> {
-  const res = await apiFetch('/api/models/fetch', {
+  return apiJson<{ provider: string; models: string[] }>('/api/models/fetch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return handleJson<{ provider: string; models: string[] }>(res);
 }
 
-async function consumeSseStream(
-  res: Response,
-  onDelta: (chunk: string) => void,
-  onDone: () => void,
-  onError: (err: string) => void,
-  onStatus?: (msg: string) => void
+/**
+ * Splits an SSE text buffer into complete frames (blank-line separated,
+ * CRLF/CR normalised) and parses each frame's `data:` lines as JSON.
+ * Comments (`: keepalive`) and malformed JSON are skipped. `rest` is the
+ * unfinished tail to prepend to the next chunk.
+ */
+export function parseSseFrames(buffer: string): { events: unknown[]; rest: string } {
+  // A trailing CR may be the first half of a CRLF split across chunks: keep it raw.
+  const trailingCr = buffer.endsWith('\r');
+  const text = (trailingCr ? buffer.slice(0, -1) : buffer).replace(/\r\n?/g, '\n');
+  const frames = text.split('\n\n');
+  const rest = (frames.pop() ?? '') + (trailingCr ? '\r' : '');
+  const events: unknown[] = [];
+  for (const frame of frames) {
+    const data: string[] = [];
+    for (const line of frame.split('\n')) {
+      if (!line.startsWith('data:')) continue; // comments, event:, id:, blank
+      data.push(line.slice(line.startsWith('data: ') ? 6 : 5));
+    }
+    const json = data.join('\n').trim();
+    if (!json) continue;
+    try {
+      events.push(JSON.parse(json));
+    } catch {
+      // malformed frame: skip
+    }
+  }
+  return { events, rest };
+}
+
+type StreamCallbacks = {
+  onDelta: (chunk: string) => void;
+  onDone: () => void;
+  onError: (err: string) => void;
+  onStatus?: (msg: string) => void;
+};
+
+/**
+ * Posts to an SSE endpoint and feeds the events to the callbacks. Exactly one of
+ * onDone/onError is called: a user abort ends with onDone (not an error);
+ * 90 s without any byte (keep-alives included) ends with onError(TIMEOUT_MSG).
+ */
+async function streamSse(
+  path: string,
+  body: unknown,
+  cb: StreamCallbacks,
+  callerSignal?: AbortSignal
 ): Promise<void> {
-  if (!res.ok) {
-    onError(await errorDetail(res));
-    return;
-  }
+  const controller = new AbortController();
+  let timedOut = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    controller.abort();
+    reader?.cancel().catch(() => {});
+  };
+  const armIdleTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, SSE_IDLE_TIMEOUT_MS);
+  };
+  if (callerSignal?.aborted) controller.abort();
+  else callerSignal?.addEventListener('abort', stop, { once: true });
 
-  const reader = res.body?.getReader();
-  if (!reader) {
-    onError('스트리밍 응답을 읽을 수 없습니다.');
-    return;
-  }
+  let finished = false;
+  const finish = (fn: () => void) => {
+    if (finished) return;
+    finished = true;
+    fn();
+  };
+  const fail = (msg: string) => finish(() => cb.onError(msg));
+  const complete = () => finish(() => cb.onDone());
+  // After the stream stopped early, decide between user abort, timeout and a real error.
+  const endEarly = (msg: string) => {
+    if (timedOut) fail(TIMEOUT_MSG);
+    else if (controller.signal.aborted) complete();
+    else fail(msg);
+  };
 
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
-  let receivedDone = false;
+  /** Handles one event; returns true when the stream is over. */
+  const dispatch = (evt: unknown): boolean => {
+    if (!evt || typeof evt !== 'object') return false;
+    const e = evt as { type?: unknown; content?: unknown; message?: unknown };
+    if (e.type === 'delta' && typeof e.content === 'string') {
+      cb.onDelta(e.content);
+    } else if (e.type === 'status' && typeof e.message === 'string') {
+      cb.onStatus?.(e.message);
+    } else if (e.type === 'error') {
+      fail(typeof e.message === 'string' && e.message ? e.message : 'AI 응답 중 오류가 발생했습니다.');
+      return true;
+    } else if (e.type === 'done') {
+      complete();
+      return true;
+    }
+    return false; // unknown type: ignore
+  };
 
+  armIdleTimer();
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    let res: Response;
+    try {
+      res = await withTimeout(controller.signal, SSE_IDLE_TIMEOUT_MS, (signal) =>
+        apiFetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal,
+        })
+      );
+    } catch (err) {
+      endEarly((err as Error).message || '서버에 연결할 수 없습니다.');
+      return;
+    }
+    if (!res.ok) {
+      fail(await errorDetail(res));
+      return;
+    }
+    reader = res.body?.getReader() ?? null;
+    if (!reader) {
+      fail('스트리밍 응답을 읽을 수 없습니다.');
+      return;
+    }
+    if (controller.signal.aborted) {
+      endEarly('');
+      return;
+    }
+    armIdleTimer();
 
-      if (buffer.length > MAX_SSE_BUFFER_BYTES) {
-        await reader.cancel();
-        onError('스트리밍 응답 버퍼 한도를 초과했습니다.');
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        endEarly((err as Error).message || '스트리밍 연결 오류');
         return;
       }
-
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-
-      for (const part of parts) {
-        const line = part.trim();
-        if (!line.startsWith('data:')) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr) continue;
-        try {
-          const evt = JSON.parse(jsonStr);
-          if (evt.type === 'delta' && typeof evt.content === 'string') {
-            onDelta(evt.content);
-          } else if (evt.type === 'status' && typeof evt.message === 'string') {
-            onStatus?.(evt.message);
-          } else if (evt.type === 'error') {
-            onError(evt.message || 'AI 응답 중 오류가 발생했습니다.');
-            return;
-          } else if (evt.type === 'done') {
-            receivedDone = true;
-            onDone();
-            return;
-          }
-        } catch {
-          // ignore malformed SSE chunk
-        }
+      if (controller.signal.aborted) {
+        endEarly('');
+        return;
+      }
+      armIdleTimer();
+      const eof = chunk.done;
+      buffer += eof ? decoder.decode() : decoder.decode(chunk.value, { stream: true });
+      // At EOF, a final frame without its blank line still counts.
+      const { events, rest } = parseSseFrames(eof ? buffer + '\n\n' : buffer);
+      buffer = rest;
+      // Callbacks run outside any parse try/catch: a throwing callback is reported below.
+      for (const evt of events) {
+        if (dispatch(evt)) return;
+      }
+      if (eof) {
+        fail('응답 스트림이 완료되기 전에 연결이 끊겼습니다.');
+        return;
+      }
+      if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+        fail('스트리밍 응답 버퍼 한도를 초과했습니다.');
+        return;
       }
     }
-    if (!receivedDone) {
-      onError('응답 스트림이 완료되기 전에 연결이 끊겼습니다.');
-      return;
-    }
-    onDone();
   } catch (err) {
-    if ((err as Error).name === 'AbortError') {
-      onDone();
-      return;
-    }
-    onError((err as Error).message || '스트리밍 연결 오류');
+    // A callback threw. Report it once; if a final callback already ran, let it surface.
+    if (finished) throw err;
+    fail((err as Error)?.message || '스트리밍 처리 중 오류가 발생했습니다.');
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', stop);
+    reader?.cancel().catch(() => {});
   }
 }
 
@@ -322,29 +466,10 @@ export async function streamChat(
     model?: string;
     web_search?: boolean;
   },
-  callbacks: {
-    onDelta: (chunk: string) => void;
-    onDone: () => void;
-    onError: (err: string) => void;
-    onStatus?: (msg: string) => void;
-  },
+  callbacks: StreamCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  try {
-    const res = await apiFetch('/api/chat/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-      signal,
-    });
-    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError, callbacks.onStatus);
-  } catch (err) {
-    if ((err as Error).name === 'AbortError') {
-      callbacks.onDone();
-      return;
-    }
-    callbacks.onError((err as Error).message || '서버에 연결할 수 없습니다.');
-  }
+  return streamSse('/api/chat/stream', params, callbacks, signal);
 }
 
 export async function streamFollowUp(
@@ -357,27 +482,8 @@ export async function streamFollowUp(
     model?: string;
     web_search?: boolean;
   },
-  callbacks: {
-    onDelta: (chunk: string) => void;
-    onDone: () => void;
-    onError: (err: string) => void;
-    onStatus?: (msg: string) => void;
-  },
+  callbacks: StreamCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  try {
-    const res = await apiFetch('/api/chat/followup/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-      signal,
-    });
-    await consumeSseStream(res, callbacks.onDelta, callbacks.onDone, callbacks.onError, callbacks.onStatus);
-  } catch (err) {
-    if ((err as Error).name === 'AbortError') {
-      callbacks.onDone();
-      return;
-    }
-    callbacks.onError((err as Error).message || '서버에 연결할 수 없습니다.');
-  }
+  return streamSse('/api/chat/followup/stream', params, callbacks, signal);
 }
