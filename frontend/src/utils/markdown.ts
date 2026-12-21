@@ -46,6 +46,16 @@ function detectEol(markdown: string): string {
 /* ------------------------------------------------------------------ */
 
 const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
+const BACKTICK = 96;
+const TILDE = 126;
+const HASH = 35;
+
+/** Char code after up to 3 leading spaces (a cheap pre-check before the line regexes). */
+function leadChar(line: string): number {
+  let i = 0;
+  while (i < 3 && line.charCodeAt(i) === 32) i++;
+  return line.charCodeAt(i);
+}
 
 /**
  * For every line returns the id of the fenced code block it belongs to
@@ -60,14 +70,18 @@ function computeFenceIds(lines: string[]): number[] {
   let open: { char: string; len: number } | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const lead = leadChar(line);
+    const fenceLike = lead === BACKTICK || lead === TILDE;
     if (open) {
       ids[i] = blockId;
+      if (!fenceLike) continue;
       const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
       if (close && close[1][0] === open.char && close[1].length >= open.len) {
         open = null;
       }
       continue;
     }
+    if (!fenceLike) continue;
     const m = line.match(FENCE_OPEN_RE);
     if (m) {
       const char = m[2][0];
@@ -114,6 +128,22 @@ export function slugifyHeading(text: string): string {
 
 const ATX_HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
 
+// The TOC is worked out again after every pause in typing; most headings are
+// unchanged, so their text and slug are remembered (bounded, cleared when full).
+const headingCache = new Map<string, { text: string; slug: string }>();
+const HEADING_CACHE_MAX = 5000;
+
+function headingTextAndSlug(raw: string): { text: string; slug: string } {
+  let hit = headingCache.get(raw);
+  if (!hit) {
+    const text = headingPlainText(raw);
+    hit = { text, slug: slugifyHeading(text) };
+    if (headingCache.size >= HEADING_CACHE_MAX) headingCache.clear();
+    headingCache.set(raw, hit);
+  }
+  return hit;
+}
+
 /**
  * Top-level ATX headings only (headings inside lists/blockquotes are skipped).
  * The preview looks up heading ids by source line from this same list, so the
@@ -126,18 +156,65 @@ export function extractToc(markdown: string): TocItem[] {
   const slugCount: Record<string, number> = {};
 
   for (let i = 0; i < lines.length; i++) {
-    if (fenceIds[i] !== -1) continue;
+    if (fenceIds[i] !== -1 || leadChar(lines[i]) !== HASH) continue;
     const match = lines[i].match(ATX_HEADING_RE);
     if (!match) continue;
     const level = match[1].length;
-    const text = headingPlainText(match[2] || '');
-    const baseSlug = slugifyHeading(text) || `heading-${i + 1}`;
+    const { text, slug } = headingTextAndSlug(match[2] || '');
+    const baseSlug = slug || `heading-${i + 1}`;
     const count = slugCount[baseSlug] || 0;
     slugCount[baseSlug] = count + 1;
     const id = count === 0 ? baseSlug : `${baseSlug}-${count}`;
     items.push({ id, level, text, line: i + 1 });
   }
   return items;
+}
+
+/**
+ * Returns `prev` when `next` lists the same headings (id, level, text, line),
+ * so screens that get the TOC don't redraw while typing inside a paragraph.
+ */
+export function stableToc(prev: TocItem[] | null, next: TocItem[]): TocItem[] {
+  if (!prev || prev.length !== next.length) return next;
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (a.line !== b.line || a.level !== b.level || a.id !== b.id || a.text !== b.text) return next;
+  }
+  return prev;
+}
+
+/** Same characters as the regex class `\s` (and what `String.prototype.trim` removes). */
+function isJsWhitespace(c: number): boolean {
+  if (c <= 32) return c === 32 || (c >= 9 && c <= 13);
+  if (c < 160) return false;
+  return (
+    c === 160 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 ||
+    c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff
+  );
+}
+
+/**
+ * Status-bar numbers in one pass (no copies of the note): characters without
+ * whitespace and whitespace-separated words. Same results as
+ * `text.replace(/\s/g, '').length` and `text.trim().split(/\s+/).length`.
+ */
+export function countTextStats(text: string): { charsNoSpaces: number; words: number } {
+  let charsNoSpaces = 0;
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    if (isJsWhitespace(text.charCodeAt(i))) {
+      inWord = false;
+    } else {
+      charsNoSpaces++;
+      if (!inWord) {
+        words++;
+        inWord = true;
+      }
+    }
+  }
+  return { charsNoSpaces, words };
 }
 
 /* ------------------------------------------------------------------ */

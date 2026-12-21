@@ -32,6 +32,8 @@ export interface AppSettings {
   web_search_providers?: string[];
   /** Full model ids (provider/model) that need a paid key (newer servers). */
   paid_only_models?: string[];
+  /** Backup file name, sent once after the server reset a corrupt settings.json. */
+  settings_reset_backup?: string;
 }
 
 export interface ChatMessage {

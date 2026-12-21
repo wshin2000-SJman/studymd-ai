@@ -1,6 +1,5 @@
 import {
   Suspense,
-  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -31,21 +30,27 @@ import {
   saveNote,
 } from './api/client';
 import { Sidebar } from './components/Sidebar';
-import { NoteWorkspace } from './components/NoteWorkspace';
+import { NoteWorkspace, retryEditorLoad } from './components/NoteWorkspace';
+import { ChatPanel } from './components/ChatPanel';
 import {
-  ChatPanel,
   migrateChatHistory,
+  reportChatSave,
   removeChatHistory,
   removeFolderChatHistory,
-} from './components/ChatPanel';
+} from './utils/chatStore';
 import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { AboutModal } from './components/AboutModal';
-import { ErrorBoundary } from './components/ErrorBoundary';
+import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
   extractToc,
   findSurroundingContext,
+  stableToc,
 } from './utils/markdown';
+import { SaveQueue, type SaveResult } from './utils/saveQueue';
+import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
+import { lazyWithRetry } from './utils/lazyWithRetry';
+import { forgetLastNote, setLastNote } from './utils/lastNote';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
@@ -58,10 +63,10 @@ import type {
   TocItem,
 } from './types';
 
-const FollowUpModal = lazy(() =>
+const FollowUpModal = lazyWithRetry(() =>
   import('./components/FollowUpModal').then((m) => ({ default: m.FollowUpModal }))
 );
-const SettingsModal = lazy(() =>
+const SettingsModal = lazyWithRetry(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 );
 
@@ -91,13 +96,16 @@ export default function App() {
   // Changes only when a different note is opened (rename/move keep it).
   const [noteSessionKey, setNoteSessionKey] = useState(0);
   const [content, setContent] = useState<string>('');
-  const [savedContent, setSavedContent] = useState<string>('');
+  // True when the editor text differs from the text last saved or loaded.
+  const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveErrorCount, setSaveErrorCount] = useState(0);
   const [saveBlocked, setSaveBlocked] = useState(false);
   const [autosaveNudge, setAutosaveNudge] = useState(0);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  // An important notice that stays until the user closes it (own slot: toasts never replace it).
+  const [stickyNotice, setStickyNotice] = useState<string | null>(null);
   const [serverGone, setServerGone] = useState(false);
 
   const [showLeftPane, setShowLeftPane] = useState(true);
@@ -109,16 +117,33 @@ export default function App() {
   const [followUpSelection, setFollowUpSelection] = useState<FollowUpSelection | null>(null);
   const [jumpTarget, setJumpTarget] = useState<TocItem | null>(null);
 
-  const isDirty = content !== savedContent;
   const deferredContent = useDeferredValue(content);
-  const toc = useMemo(() => extractToc(deferredContent), [deferredContent]);
+  // Same array while the headings don't change, so the sidebar and preview don't redraw.
+  const tocRef = useRef<TocItem[] | null>(null);
+  const toc = useMemo(() => {
+    tocRef.current = stableToc(tocRef.current, extractToc(deferredContent));
+    return tocRef.current;
+  }, [deferredContent]);
 
   const activeNotePathRef = useRef<string | null>(activeNotePath);
+  // The editor text, kept current by every content change (not only on render).
   const contentRef = useRef<string>(content);
-  const isDirtyRef = useRef<boolean>(isDirty);
+  // Text last saved or loaded; isDirty compares against it.
+  const savedTextRef = useRef<string>('');
+  const dirtyCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inFlightSaveRef = useRef<Promise<unknown> | null>(null);
-  const saveSeqRef = useRef<number>(0);
+  // Every save, and every rename/move/delete, runs through this queue one at a time.
+  const [saveQueue] = useState(() => new SaveQueue());
+  // Bumped synchronously whenever a different note is shown (rename/move keep it).
+  const sessionRef = useRef(0);
+  // Text last confirmed on disk for the open note.
+  const lastSavedBodyRef = useRef<string>('');
+  // A save of `body` to `path` got no answer: it may have landed. Checked before the next save.
+  const unansweredSaveRef = useRef<UnansweredSave | null>(null);
+  // Chat-history removals for a deleted note, run after the next note is shown.
+  const afterSwitchRef = useRef<Array<() => void>>([]);
+  // The open note was just deleted (until the next note is shown): never save to it.
+  const deletedPathRef = useRef<string | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // File time (ms) of the version we loaded/saved last; sent as base_mtime.
@@ -132,8 +157,7 @@ export default function App() {
   const notesTruncatedRef = useRef(false);
 
   activeNotePathRef.current = activeNotePath;
-  contentRef.current = content;
-  isDirtyRef.current = isDirty;
+  setLastNote(activeNotePath, content);
   saveErrorCountRef.current = saveErrorCount;
 
   const clearAutoSaveTimer = useCallback(() => {
@@ -142,6 +166,12 @@ export default function App() {
       autoSaveTimerRef.current = null;
     }
   }, []);
+
+  /** The open note has text that is not on disk yet (refs: current even between renders). */
+  const hasUnsavedEdits = useCallback(
+    () => Boolean(activeNotePathRef.current) && contentRef.current !== lastSavedBodyRef.current,
+    []
+  );
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -154,6 +184,74 @@ export default function App() {
     }, message.length > 40 ? 4500 : 2400);
   }, []);
 
+  /** Stores settings fetched from the server; tells the user once if the server had to reset a corrupt file. */
+  const applyLoadedSettings = useCallback(
+    (loaded: AppSettings) => {
+      setSettings(loaded);
+      if (loaded.settings_reset_backup) {
+        setStickyNotice(
+          `설정 파일이 손상되어 초기화했습니다. 예전 설정은 ${loaded.settings_reset_backup} 에 백업해 두었습니다.`
+        );
+      }
+    },
+    []
+  );
+
+  const clearDirtyCheck = useCallback(() => {
+    if (dirtyCheckTimerRef.current !== null) {
+      clearTimeout(dirtyCheckTimerRef.current);
+      dirtyCheckTimerRef.current = null;
+    }
+  }, []);
+
+  /** Shows `text` in the editor as the saved state (a loaded note, or none). */
+  const resetContent = useCallback(
+    (text: string) => {
+      clearDirtyCheck();
+      contentRef.current = text;
+      savedTextRef.current = text;
+      setContent(text);
+      setIsDirty(false);
+    },
+    [clearDirtyCheck]
+  );
+
+  /** `text` is now on disk: the note is clean if the editor still shows it. */
+  const markSaved = useCallback(
+    (text: string) => {
+      clearDirtyCheck();
+      savedTextRef.current = text;
+      setIsDirty(contentRef.current !== text);
+    },
+    [clearDirtyCheck]
+  );
+
+  /**
+   * An edit. A different length is surely unsaved; an equal length (Korean
+   * typing, undo back to the saved text) is compared once typing pauses, so a
+   * big note is not compared in full on every key.
+   */
+  const updateContent = useCallback(
+    (next: string) => {
+      // The editor echoes text set from outside (after a load, a chat append or a
+      // follow-up insert): nothing changed, so keep the dirty state and autosave as they are.
+      const current = contentRef.current;
+      if (next.length === current.length && next === current) return;
+      clearDirtyCheck();
+      contentRef.current = next;
+      // Also at render; this one keeps the crash screen's copy current if that render throws.
+      setLastNote(activeNotePathRef.current, next);
+      setContent(next);
+      setIsDirty(true);
+      if (next.length !== savedTextRef.current.length) return;
+      dirtyCheckTimerRef.current = setTimeout(() => {
+        dirtyCheckTimerRef.current = null;
+        if (contentRef.current === savedTextRef.current) setIsDirty(false);
+      }, 250);
+    },
+    [clearDirtyCheck]
+  );
+
   const setBlocked = useCallback((path: string | null) => {
     autosaveBlockedRef.current = path;
     setSaveBlocked(path !== null);
@@ -162,50 +260,73 @@ export default function App() {
   /** Shows a freshly loaded note (a new editor session: undo history starts over). */
   const showLoadedNote = useCallback(
     (data: NoteContent) => {
+      sessionRef.current += 1;
+      lastSavedBodyRef.current = data.content;
+      unansweredSaveRef.current = null;
+      deletedPathRef.current = null;
       activeNotePathRef.current = data.path;
       setActiveNotePath(data.path);
       setActiveNoteName(data.name);
-      setContent(data.content);
-      setSavedContent(data.content);
+      resetContent(data.content);
       baseMtimeRef.current = typeof data.mtime === 'number' ? data.mtime : undefined;
       setBlocked(null);
       setSaveErrorCount(0);
       setNoteSessionKey((k) => k + 1);
     },
-    [setBlocked]
+    [resetContent, setBlocked]
   );
 
   const clearActiveNote = useCallback(() => {
+    sessionRef.current += 1;
+    lastSavedBodyRef.current = '';
+    unansweredSaveRef.current = null;
+    deletedPathRef.current = null;
     activeNotePathRef.current = null;
     setActiveNotePath(null);
     setActiveNoteName('');
-    setContent('');
-    setSavedContent('');
+    resetContent('');
     baseMtimeRef.current = undefined;
     setBlocked(null);
     setSaveErrorCount(0);
     setNoteSessionKey((k) => k + 1);
-  }, [setBlocked]);
+  }, [resetContent, setBlocked]);
 
-  const loadNoteByPath = useCallback(
-    async (notePath: string): Promise<boolean> => {
+  /** Fetches a note to show; null when it failed (toast shown) or a newer load replaced it. */
+  const fetchNoteToShow = useCallback(
+    async (notePath: string): Promise<{ data: NoteContent; signal: AbortSignal } | null> => {
       loadAbortRef.current?.abort();
       const controller = new AbortController();
       loadAbortRef.current = controller;
 
       try {
         const data = await getNote(notePath, controller.signal);
-        if (controller.signal.aborted) return false;
-        showLoadedNote(data);
-        return true;
+        if (controller.signal.aborted) return null;
+        return { data, signal: controller.signal };
       } catch (err) {
-        if ((err as Error).name === 'AbortError') return false;
+        if ((err as Error).name === 'AbortError') return null;
         showToast(`노트 불러오기 실패: ${(err as Error).message}`);
-        return false;
+        return null;
       }
     },
-    [showLoadedNote, showToast]
+    [showToast]
   );
+
+  const loadNoteByPath = useCallback(
+    async (notePath: string): Promise<boolean> => {
+      const loaded = await fetchNoteToShow(notePath);
+      if (!loaded) return false;
+      showLoadedNote(loaded.data);
+      return true;
+    },
+    [fetchNoteToShow, showLoadedNote]
+  );
+
+  // Runs after ChatPanel's own note-switch effect (parent effects run after child
+  // effects), so a mid-answer history it just wrote for a deleted note is removed too.
+  useEffect(() => {
+    const pending = afterSwitchRef.current.splice(0);
+    for (const fn of pending) fn();
+  }, [noteSessionKey]);
 
   const refreshStats = useCallback(async () => {
     try {
@@ -246,7 +367,7 @@ export default function App() {
   // Initial load: settings and notes load separately, so one failing doesn't block the other
   useEffect(() => {
     getSettings()
-      .then(setSettings)
+      .then(applyLoadedSettings)
       .catch((err) => showToast(`설정 불러오기 실패: ${(err as Error).message}`));
 
     (async () => {
@@ -260,21 +381,12 @@ export default function App() {
     return () => {
       loadAbortRef.current?.abort();
       clearAutoSaveTimer();
+      clearDirtyCheck();
       if (toastTimerRef.current !== null) {
         clearTimeout(toastTimerRef.current);
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const waitForInFlightSave = useCallback(async () => {
-    while (inFlightSaveRef.current) {
-      try {
-        await inFlightSaveRef.current;
-      } catch {
-        // errors are handled by the save itself
-      }
-    }
   }, []);
 
   const askConflict = useCallback(
@@ -297,83 +409,128 @@ export default function App() {
   }, []);
 
   /**
-   * Saves the open note. Returns true when the note on disk now matches what
-   * the user sees (or there was nothing to save).
+   * Saves the open note through the save queue (one save at a time, in order).
+   * 'saved': the note on disk now matches what was sent. 'skipped': nothing to
+   * save, or the open note changed before this save's turn. 'failed': tried and failed.
    */
   const handleSaveNote = useCallback(
-    async (overrideContent?: string, options: SaveOptions = {}): Promise<boolean> => {
-      const targetPath = activeNotePathRef.current;
-      if (!targetPath) return true;
+    async (overrideContent?: string, options: SaveOptions = {}): Promise<SaveResult> => {
+      if (!activeNotePathRef.current) return 'skipped';
       clearAutoSaveTimer();
-
-      // Serialize saves so an older write never lands after a newer one
-      await waitForInFlightSave();
-      if (activeNotePathRef.current !== targetPath) return false;
-      if (pathOpRef.current === targetPath) return false;
-      if (options.manual) setBlocked(null);
-
-      const seq = ++saveSeqRef.current;
-      const body = overrideContent ?? contentRef.current;
-      setIsSaving(true);
+      const session = sessionRef.current;
 
       let failure: unknown = null;
-      const run = (async () => {
+      let failedPath = '';
+      const result = await saveQueue.enqueue(async (): Promise<SaveResult> => {
+        // Read the path at our turn: a rename/move that ran before us changed it.
+        // (A rename/move/delete is itself a queue job, so none runs during this one.)
+        const targetPath = activeNotePathRef.current;
+        if (!targetPath || sessionRef.current !== session) return 'skipped';
+        if (deletedPathRef.current === targetPath) return 'skipped';
+        // A conflict is waiting for the user: don't stack a second dialog or toast.
+        if (conflictResolveRef.current) return 'skipped';
+        if (!options.manual && autosaveBlockedRef.current === targetPath) return 'skipped';
+        if (options.manual) setBlocked(null);
+
+        // An earlier save got no answer (timeout). If it did land, take the file's
+        // new time as our base so this save is not reported as a conflict.
+        // Returns true when it landed (the check is then done).
+        const adoptIfLanded = async (): Promise<boolean> => {
+          const unanswered = unansweredSaveRef.current;
+          if (!unanswered || unanswered.path !== targetPath) return false;
+          try {
+            const onDisk = await getNote(targetPath);
+            if (sessionRef.current !== session) return false;
+            const landed = adoptLandedSave(unanswered, targetPath, onDisk);
+            if (!landed) return false;
+            baseMtimeRef.current = landed.baseMtime;
+            lastSavedBodyRef.current = landed.lastSavedBody;
+            unansweredSaveRef.current = null;
+            return true;
+          } catch {
+            return false; // keep the check for next time; the save reports its own error
+          }
+        };
+        await adoptIfLanded();
+        if (sessionRef.current !== session) return 'skipped';
+
+        const body = overrideContent ?? contentRef.current;
+        if (!options.force && body === lastSavedBodyRef.current) {
+          markSaved(body);
+          setSaveErrorCount(0);
+          return 'skipped';
+        }
+
+        setIsSaving(true);
         try {
-          const saved = await saveNote(targetPath, body, {
-            baseMtime: baseMtimeRef.current,
-            force: options.force,
-          });
-          if (activeNotePathRef.current === targetPath) {
+          const put = () =>
+            saveNote(targetPath, body, { baseMtime: baseMtimeRef.current, force: options.force });
+          let saved;
+          try {
+            saved = await put();
+          } catch (err) {
+            // The unanswered save may have landed after our check: not a real conflict.
+            if (getErrorStatus(err) !== 409 || !(await adoptIfLanded())) throw err;
+            saved = await put();
+          }
+          if (sessionRef.current === session) {
             if (typeof saved?.mtime === 'number') baseMtimeRef.current = saved.mtime;
-            if (saveSeqRef.current === seq) setSavedContent(body);
+            lastSavedBodyRef.current = body;
+            if (unansweredSaveRef.current?.path === targetPath) unansweredSaveRef.current = null;
+            markSaved(body);
             setSaveErrorCount(0);
           }
           void refreshStats();
+          return 'saved';
         } catch (err) {
           failure = err;
+          failedPath = targetPath;
+          // No answer (status 0): the write may still have reached the disk.
+          if (getErrorStatus(err) === 0 && sessionRef.current === session) {
+            unansweredSaveRef.current = { path: targetPath, body };
+          }
+          return 'failed';
         } finally {
-          if (saveSeqRef.current === seq) setIsSaving(false);
+          setIsSaving(false);
         }
-      })();
+      });
 
-      inFlightSaveRef.current = run;
-      try {
-        await run;
-      } finally {
-        if (inFlightSaveRef.current === run) inFlightSaveRef.current = null;
-      }
-
-      if (!failure) return true;
+      if (result !== 'failed') return result;
       const status = getErrorStatus(failure);
       const message = (failure as Error).message || '알 수 없는 오류';
 
       if (status === 409) {
-        setBlocked(targetPath);
+        setBlocked(failedPath);
         const choice = await askConflict();
-        if (activeNotePathRef.current !== targetPath) return false;
+        if (sessionRef.current !== session) return 'skipped';
         if (choice === 'overwrite') {
           return handleSaveNote(undefined, { force: true, manual: true });
         }
         if (choice === 'reload') {
-          return loadNoteByPath(targetPath);
+          return (await loadNoteByPath(failedPath)) ? 'saved' : 'failed';
         }
         showToast('저장하지 않았습니다. 준비되면 Ctrl+S로 다시 저장해 주세요.');
-        return false;
+        return 'failed';
       }
       if (status === 404) {
-        setBlocked(targetPath);
+        setBlocked(failedPath);
         showToast(
           '노트 파일을 찾을 수 없어 저장하지 못했습니다. 다른 곳에서 지워졌거나 옮겨졌을 수 있습니다. 지금 내용은 화면에 남아 있으니 필요하면 복사해 두세요.'
         );
-        return false;
+        return 'failed';
       }
       if (options.manual || saveErrorCountRef.current === 0) {
-        showToast(`저장 실패: ${message} (잠시 후 자동으로 다시 시도합니다)`);
+        // 503 (settings busy) and 401 (relaunch) already say what to do.
+        showToast(
+          status === 503 || status === 401
+            ? `저장 실패: ${message}`
+            : `저장 실패: ${message} (잠시 후 자동으로 다시 시도합니다)`
+        );
       }
       setSaveErrorCount((c) => c + 1);
-      return false;
+      return 'failed';
     },
-    [askConflict, clearAutoSaveTimer, loadNoteByPath, refreshStats, setBlocked, showToast, waitForInFlightSave]
+    [askConflict, clearAutoSaveTimer, loadNoteByPath, markSaved, refreshStats, saveQueue, setBlocked, showToast]
   );
 
   // Debounced auto-save, with growing waits after failures (2s, 4s, 8s ... 30s)
@@ -431,19 +588,29 @@ export default function App() {
   }, [isDirty]);
 
   /**
-   * Saves pending edits before leaving the open note. If saving fails, asks
-   * whether to leave anyway. Returns false when the user wants to stay.
+   * Saves pending edits before leaving the open note. Only a save that really
+   * failed asks whether to leave anyway ('skipped' never asks).
+   * 'stay': the user wants to stay; 'discard': leave without saving.
    */
-  const ensureSavedBeforeLeave = useCallback(async (): Promise<boolean> => {
+  const saveBeforeLeave = useCallback(async (): Promise<LeaveResult> => {
     clearAutoSaveTimer();
-    if (!activeNotePathRef.current || !isDirtyRef.current) {
-      await waitForInFlightSave();
-      return true;
+    if (!hasUnsavedEdits()) {
+      await saveQueue.idle();
+      return 'ok';
     }
-    const ok = await handleSaveNote(undefined, { manual: true });
-    if (ok) return true;
-    return window.confirm('저장에 실패했습니다. 저장하지 않고 이동할까요?');
-  }, [clearAutoSaveTimer, handleSaveNote, waitForInFlightSave]);
+    const result = await handleSaveNote(undefined, { manual: true });
+    // Skipped (e.g. a conflict dialog is waiting) while this note still has
+    // unsaved text: don't leave, or that text would be dropped.
+    if (result === 'skipped' && hasUnsavedEdits()) return 'stay';
+    if (result !== 'failed') return 'ok';
+    return window.confirm('저장에 실패했습니다. 저장하지 않고 계속할까요?') ? 'discard' : 'stay';
+  }, [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, saveQueue]);
+
+  /** Returns false when the user wants to stay on the open note. */
+  const ensureSavedBeforeLeave = useCallback(
+    async (): Promise<boolean> => (await saveBeforeLeave()) !== 'stay',
+    [saveBeforeLeave]
+  );
 
   const handleSelectNote = useCallback(
     async (nextPath: string): Promise<boolean> => {
@@ -451,12 +618,20 @@ export default function App() {
         setMobileTab('note');
         return true;
       }
-      if (!(await ensureSavedBeforeLeave())) return false;
-      const ok = await loadNoteByPath(nextPath);
-      setMobileTab('note');
+      const session = sessionRef.current;
+      // Saves, loads, then keeps saving any typing done meanwhile before switching.
+      const ok = await switchNote({
+        save: saveBeforeLeave,
+        fetch: () => fetchNoteToShow(nextPath),
+        isSameNote: () => sessionRef.current === session,
+        hasUnsavedEdits,
+        currentText: () => contentRef.current,
+        show: showLoadedNote,
+      });
+      if (ok) setMobileTab('note');
       return ok;
     },
-    [ensureSavedBeforeLeave, loadNoteByPath]
+    [fetchNoteToShow, hasUnsavedEdits, saveBeforeLeave, showLoadedNote]
   );
 
   const handleCreateNote = useCallback(
@@ -496,13 +671,29 @@ export default function App() {
         if (isActive) {
           // Save first so the copy kept in the trash has the latest text
           clearAutoSaveTimer();
-          if (isDirtyRef.current) await handleSaveNote(undefined, { manual: true });
+          if (hasUnsavedEdits()) await handleSaveNote(undefined, { manual: true });
         }
-        await waitForInFlightSave();
-        const deleted = await withPathOp(notePath, () => deleteNote(notePath));
+        // Claim the queue: no save can run between our turn and the delete.
+        const deleted = await saveQueue.enqueue(() =>
+          withPathOp(notePath, async () => {
+            const res = await deleteNote(notePath);
+            // Saves queued behind us for the deleted note have nothing to save to.
+            if (activeNotePathRef.current === notePath) {
+              sessionRef.current += 1;
+              deletedPathRef.current = notePath;
+            }
+            return res;
+          })
+        );
         removeChatHistory(notePath);
+        // The chat panel may write a mid-answer history for this note when it
+        // switches away; remove that again once the next note is shown.
+        if (activeNotePathRef.current === notePath) {
+          afterSwitchRef.current.push(() => removeChatHistory(notePath));
+        }
+        // The note is gone: if the list can't be read, close it rather than leave it open.
         const [nextList, statsData] = await Promise.all([
-          fetchNoteList(),
+          fetchNoteList().catch(() => [] as NoteSummary[]),
           getLibraryStats().catch(() => null),
         ]);
         if (statsData) setLibraryStats(statsData);
@@ -514,6 +705,8 @@ export default function App() {
             clearActiveNote();
           }
         }
+        // The crash screen must not offer the text of a note that is now in the trash.
+        forgetLastNote((p) => p === notePath);
         showToast(
           deleted?.moved_to_trash
             ? '노트를 삭제했습니다. (노트 폴더 안 .trash 폴더에 보관됩니다)'
@@ -523,7 +716,7 @@ export default function App() {
         showToast(`삭제 실패: ${(err as Error).message}`);
       }
     },
-    [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, loadNoteByPath, showToast, waitForInFlightSave, withPathOp]
+    [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, hasUnsavedEdits, loadNoteByPath, saveQueue, showToast, withPathOp]
   );
 
   const handleCreateFolder = useCallback(
@@ -553,19 +746,28 @@ export default function App() {
       try {
         if (affectsActive) {
           clearAutoSaveTimer();
-          if (isDirtyRef.current) await handleSaveNote(undefined, { manual: true });
+          if (hasUnsavedEdits()) await handleSaveNote(undefined, { manual: true });
         }
-        await waitForInFlightSave();
-        const deleted = await withPathOp(affectsActive && activeAtStart ? activeAtStart : folderPath, () =>
-          deleteFolder(folderPath, hasChildren)
+        const deleted = await saveQueue.enqueue(() =>
+          withPathOp(affectsActive && activeAtStart ? activeAtStart : folderPath, async () => {
+            const res = await deleteFolder(folderPath, hasChildren);
+            if (affectsActive && activeAtStart && activeNotePathRef.current === activeAtStart) {
+              sessionRef.current += 1;
+              deletedPathRef.current = activeAtStart;
+            }
+            return res;
+          })
         );
         removeFolderChatHistory(folderPath);
+        if (affectsActive && activeNotePathRef.current === activeAtStart) {
+          afterSwitchRef.current.push(() => removeFolderChatHistory(folderPath));
+        }
         const [nextNotes, nextFolders, statsData] = await Promise.all([
-          fetchNoteList(),
-          listFolders(),
+          fetchNoteList().catch(() => [] as NoteSummary[]),
+          listFolders().catch(() => null),
           getLibraryStats().catch(() => null),
         ]);
-        setFolders(nextFolders);
+        if (nextFolders) setFolders(nextFolders);
         if (statsData) setLibraryStats(statsData);
         if (affectsActive && activeNotePathRef.current === activeAtStart) {
           if (nextNotes.length > 0) {
@@ -575,6 +777,7 @@ export default function App() {
             clearActiveNote();
           }
         }
+        forgetLastNote((p) => p === folderPath || p.startsWith(`${folderPath}/`));
         showToast(
           deleted?.moved_to_trash
             ? `'${folderPath}' 폴더를 삭제했습니다. (노트 폴더 안 .trash 폴더에 보관됩니다)`
@@ -584,7 +787,7 @@ export default function App() {
         showToast(`폴더 삭제 실패: ${(err as Error).message}`);
       }
     },
-    [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, loadNoteByPath, showToast, waitForInFlightSave, withPathOp]
+    [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, hasUnsavedEdits, loadNoteByPath, saveQueue, showToast, withPathOp]
   );
 
   /** Shared by rename and move: keeps the editor, undo history and unsaved edits. */
@@ -594,12 +797,15 @@ export default function App() {
       if (isActive) {
         clearAutoSaveTimer();
         // Try to save first; if it fails the edits stay on screen and are saved to the new place.
-        if (isDirtyRef.current) await handleSaveNote(undefined, { manual: true });
+        if (hasUnsavedEdits()) await handleSaveNote(undefined, { manual: true });
       }
-      await waitForInFlightSave();
-      return withPathOp(oldPath, async () => {
+      // Claim the queue: saves queued after this go to the new path.
+      return saveQueue.enqueue(() => withPathOp(oldPath, async () => {
         const renamed = await renameNote(oldPath, target);
-        migrateChatHistory(oldPath, renamed.path);
+        reportChatSave(migrateChatHistory(oldPath, renamed.path), showToast);
+        if (unansweredSaveRef.current?.path === oldPath) {
+          unansweredSaveRef.current = { ...unansweredSaveRef.current, path: renamed.path };
+        }
         if (activeNotePathRef.current === oldPath) {
           // Switch right away so the next save goes to the new file
           activeNotePathRef.current = renamed.path;
@@ -608,9 +814,9 @@ export default function App() {
           if (autosaveBlockedRef.current === oldPath) setBlocked(renamed.path);
         }
         return renamed;
-      });
+      }));
     },
-    [clearAutoSaveTimer, handleSaveNote, setBlocked, waitForInFlightSave, withPathOp]
+    [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, saveQueue, setBlocked, showToast, withPathOp]
   );
 
   const handleRenameNote = useCallback(
@@ -666,15 +872,15 @@ export default function App() {
       }
       const base = contentRef.current.replace(/\s+$/, '');
       const next = base ? `${base}\n\n${snippet.trim()}\n` : `${snippet.trim()}\n`;
-      setContent(next);
-      const ok = await handleSaveNote(next);
+      updateContent(next);
+      const result = await handleSaveNote(next);
       showToast(
-        ok
+        result === 'saved'
           ? '선택한 내용을 마크다운 노트에 추가했습니다.'
           : '노트에 추가했지만 아직 저장되지 않았습니다.'
       );
     },
-    [handleSaveNote, showToast]
+    [handleSaveNote, showToast, updateContent]
   );
 
   const handleApplyFollowUp = useCallback(
@@ -704,18 +910,18 @@ export default function App() {
           { appendIfNotFound: true }
         );
       }
-      setContent(result.updatedMarkdown);
+      updateContent(result.updatedMarkdown);
       setFollowUpSelection(null);
-      await handleSaveNote(result.updatedMarkdown);
-      showToast(
+      const saved = await handleSaveNote(result.updatedMarkdown);
+      const done =
         mode === 'footnote'
           ? `주석 [^${result.footnoteNumber}]을(를) 노트에 추가했습니다.`
           : result.located
             ? '추가 질문 답변을 선택한 위치 아래에 삽입했습니다.'
-            : '추가 질문 답변을 노트 맨 끝에 추가했습니다.'
-      );
+            : '추가 질문 답변을 노트 맨 끝에 추가했습니다.';
+      showToast(saved === 'saved' ? done : `${done.replace(/했습니다\.$/, '했지만')} 아직 저장되지 않았습니다.`);
     },
-    [followUpSelection, handleSaveNote, showToast]
+    [followUpSelection, handleSaveNote, showToast, updateContent]
   );
 
   const handleRefreshNotes = useCallback(() => {
@@ -729,28 +935,54 @@ export default function App() {
     setMobileTab('note');
   }, []);
 
+  const handleCreateFirstNote = useCallback(() => {
+    void handleCreateNote('새 노트');
+  }, [handleCreateNote]);
+
   const handleSaveCurrent = useCallback(() => {
     void handleSaveNote(undefined, { manual: true });
   }, [handleSaveNote]);
 
+  // null until the follow-up dialog is on screen; then whether it holds an answer.
+  const followUpShownRef = useRef<{ hasAnswer: boolean } | null>(null);
+  const handleFollowUpShownState = useCallback((state: { hasAnswer: boolean }) => {
+    followUpShownRef.current = state;
+  }, []);
+  const handleFollowUpCrash = useCallback(() => {
+    FollowUpModal.retryAfterFailure();
+    const shown = followUpShownRef.current;
+    followUpShownRef.current = null;
+    setFollowUpSelection(null);
+    if (!shown) {
+      // Never got on screen (e.g. its code could not be loaded).
+      showToast('이어서 묻기 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.');
+      return;
+    }
+    // The note itself is untouched; only the dialog's own unsent answer is lost.
+    showToast(
+      shown.hasAnswer
+        ? '이어서 묻기 창에 오류가 생겼습니다. 다시 열어 주세요. 노트는 그대로이며, 노트에 넣지 않은 답은 사라졌습니다.'
+        : '이어서 묻기 창에 오류가 생겼습니다. 다시 열어 주세요.'
+    );
+  }, [showToast]);
+
   const handleAskFollowUp = useCallback((selection: FollowUpSelection) => {
+    followUpShownRef.current = null;
     setFollowUpSelection(selection);
   }, []);
 
   const handleOpenSettings = useCallback(async () => {
     if (!settings) {
       try {
-        setSettings(await getSettings());
+        applyLoadedSettings(await getSettings());
       } catch (err) {
         showToast(`설정을 불러오지 못해 기본값으로 엽니다: ${(err as Error).message}`);
       }
     }
     setShowSettings(true);
-  }, [settings, showToast]);
+  }, [applyLoadedSettings, settings, showToast]);
 
-  const handleChangeContent = useCallback((next: string) => {
-    setContent(next);
-  }, []);
+  const getNoteContent = useCallback(() => contentRef.current, []);
 
   const activeModel = settings?.model || 'gemini/gemini-2.5-flash';
 
@@ -813,6 +1045,7 @@ export default function App() {
             mobileTab === 'sidebar' ? 'flex w-full' : 'hidden'
           } ${showLeftPane ? 'md:flex md:w-64 lg:w-72' : 'md:hidden'} shrink-0`}
         >
+          <ErrorBoundary fallback={panelFallback}>
           <Sidebar
             notes={notes}
             folders={folders}
@@ -831,6 +1064,7 @@ export default function App() {
             onJumpToHeading={handleJumpToHeading}
             onJumpToSearchMatch={handleJumpToSearchMatch}
           />
+          </ErrorBoundary>
         </div>
 
         {/* Center Markdown Workspace */}
@@ -840,9 +1074,10 @@ export default function App() {
           } min-w-0 flex-1 md:flex`}
         >
           <ErrorBoundary
-            title="워크스페이스 렌더링 오류"
+            title="노트 화면을 표시하지 못했습니다."
             description="노트를 표시하는 중 예기치 않은 오류가 발생했습니다."
             resetKey={activeNotePath}
+            onError={retryEditorLoad}
           >
             <NoteWorkspace
               notePath={activeNotePath}
@@ -859,10 +1094,12 @@ export default function App() {
               isDirty={isDirty}
               isSaving={isSaving}
               jumpTarget={jumpTarget}
-              onChangeContent={handleChangeContent}
+              toc={toc}
+              tocSource={deferredContent}
+              onChangeContent={updateContent}
               onSave={handleSaveCurrent}
               onAskFollowUp={handleAskFollowUp}
-              onCreateFirstNote={() => void handleCreateNote('새 노트')}
+              onCreateFirstNote={handleCreateFirstNote}
               onNotify={showToast}
             />
           </ErrorBoundary>
@@ -874,6 +1111,7 @@ export default function App() {
             mobileTab === 'chat' ? 'flex w-full' : 'hidden'
           } ${showRightPane ? 'md:flex md:w-[360px] lg:w-[420px]' : 'md:hidden'} shrink-0`}
         >
+          <ErrorBoundary fallback={panelFallback}>
           <ChatPanel
             activeModel={activeModel}
             settings={settings ?? FALLBACK_SETTINGS}
@@ -882,10 +1120,11 @@ export default function App() {
             notePath={activeNotePath}
             noteSessionKey={noteSessionKey}
             noteTitle={activeNoteName}
-            noteContent={deferredContent}
+            getNoteContent={getNoteContent}
             onAppendToNote={handleAppendToNote}
             onOpenSettings={handleOpenSettings}
           />
+          </ErrorBoundary>
         </div>
       </main>
 
@@ -925,6 +1164,10 @@ export default function App() {
 
       {/* Follow-up Modal (Lazy-loaded) */}
       {followUpSelection && (
+        <ErrorBoundary
+          fallback={() => null}
+          onError={handleFollowUpCrash}
+        >
         <Suspense fallback={null}>
           <FollowUpModal
             selectedText={followUpSelection.text}
@@ -936,8 +1179,10 @@ export default function App() {
             onToast={showToast}
             onClose={() => setFollowUpSelection(null)}
             onApply={handleApplyFollowUp}
+            onShownState={handleFollowUpShownState}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* About Modal */}
@@ -945,6 +1190,10 @@ export default function App() {
 
       {/* Settings Modal (Lazy-loaded) */}
       {showSettings && (
+        <ErrorBoundary
+          fallback={() => null}
+          onError={() => { SettingsModal.retryAfterFailure(); setShowSettings(false); showToast('설정 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
+        >
         <Suspense fallback={null}>
           <SettingsModal
             settings={settings ?? FALLBACK_SETTINGS}
@@ -970,6 +1219,7 @@ export default function App() {
             }}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Save conflict dialog */}
@@ -1016,6 +1266,23 @@ export default function App() {
       {serverGone && (
         <div className="fixed inset-x-0 top-0 z-[60] bg-rose-700 px-4 py-2 text-center text-sm font-medium text-white shadow-lg">
           앱이 종료되어 연결이 끊겼습니다. 저장되지 않은 내용은 복사해 두고, My Tiny Library를 다시 실행해 주세요.
+        </div>
+      )}
+
+      {/* Sticky notice: stays until closed, above the ordinary toast */}
+      {stickyNotice && (
+        <div
+          role="alert"
+          className="fixed bottom-28 left-1/2 z-50 flex max-w-[90vw] -translate-x-1/2 items-start gap-3 rounded-xl border border-amber-500/50 bg-slate-900/95 px-4 py-2.5 text-xs font-medium text-slate-100 shadow-2xl md:bottom-16"
+        >
+          <span className="break-all">{stickyNotice}</span>
+          <button
+            type="button"
+            onClick={() => setStickyNotice(null)}
+            className="shrink-0 rounded-md border border-slate-600 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+          >
+            닫기
+          </button>
         </div>
       )}
 

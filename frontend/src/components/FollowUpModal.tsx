@@ -24,6 +24,27 @@ interface FollowUpModalProps {
   onToast: (msg: string) => void;
   onClose: () => void;
   onApply: (question: string, answer: string, mode: InsertMode) => void;
+  /** Called once the dialog is on screen, and again whenever an answer appears or goes. */
+  onShownState?: (state: { hasAnswer: boolean }) => void;
+}
+
+export const FOLLOWUP_DISCARD_CONFIRM = '받은 답을 버리고 닫을까요?';
+
+/** True when another open modal dialog is drawn above `self` (higher z-index, or same and later in the page). */
+function anotherModalAbove(self: HTMLElement | null): boolean {
+  if (!self) return false;
+  const zOf = (el: Element) => {
+    const z = parseInt(window.getComputedStyle(el).zIndex, 10);
+    return Number.isNaN(z) ? 0 : z;
+  };
+  const myZ = zOf(self);
+  for (const el of Array.from(document.querySelectorAll('[aria-modal="true"]'))) {
+    if (el === self || el.contains(self) || self.contains(el)) continue;
+    const z = zOf(el);
+    if (z > myZ) return true;
+    if (z === myZ && self.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) return true;
+  }
+  return false;
 }
 
 const QUICK_PROMPTS = [
@@ -43,10 +64,14 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   onToast,
   onClose,
   onApply,
+  onShownState,
 }) => {
   const [question, setQuestion] = useState('이 개념을 이해하기 쉽게 설명해줘');
   const [insertMode, setInsertMode] = useState<InsertMode>('below_details');
   const [answer, setAnswer] = useState('');
+  /** The question the current answer belongs to (the input may have been edited since). */
+  const [askedQuestion, setAskedQuestion] = useState('');
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusLine, setStatusLine] = useState<string | null>(null);
@@ -67,6 +92,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
     const q = (customQuestion ?? question).trim();
     if (!q || isStreaming) return;
     setQuestion(q);
+    setAskedQuestion(q);
     setAnswer('');
     setError(null);
     setStatusLine(null);
@@ -122,6 +148,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   };
 
   const handleClose = () => {
+    const hasAnswer = (answer + pendingDeltaRef.current).trim() !== '';
+    if (hasAnswer && !window.confirm(FOLLOWUP_DISCARD_CONFIRM)) return;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -136,6 +164,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing) {
+        // A dialog on top of this one (e.g. the save conflict) owns Escape.
+        if (anotherModalAbove(rootRef.current)) return;
         e.preventDefault();
         handleCloseRef.current();
       }
@@ -144,11 +174,18 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // Lets the app tell "never opened" from "crashed while open" (and whether an answer is lost).
+  const hasAnswerNow = answer.trim() !== '' || isStreaming;
+  useEffect(() => {
+    onShownState?.({ hasAnswer: hasAnswerNow });
+  }, [hasAnswerNow, onShownState]);
+
   // Stop a running answer if the dialog goes away
   useEffect(() => () => abortRef.current?.abort(), []);
 
   return (
     <div
+      ref={rootRef}
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
@@ -350,7 +387,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           <button
             type="button"
             disabled={!answer.trim() || isStreaming}
-            onClick={() => onApply(question, answer, insertMode)}
+            onClick={() => onApply(askedQuestion, answer, insertMode)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />

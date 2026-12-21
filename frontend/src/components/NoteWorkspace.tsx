@@ -1,6 +1,5 @@
 import React, {
   Suspense,
-  lazy,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -37,16 +36,22 @@ import {
   Replace,
 } from 'lucide-react';
 import { uploadNoteAsset } from '../api/client';
-import { extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
+import { countTextStats, extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
 import { selectionToSourceRange } from '../utils/selectionSource';
 import { ErrorBoundary } from './ErrorBoundary';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import type { CursorStatus, MarkdownEditorHandle } from './MarkdownEditor';
 import { RichMarkdown } from './RichMarkdown';
 import type { FollowUpSelection, TocItem } from '../types';
 
-const MarkdownEditor = lazy(() =>
+const MarkdownEditor = lazyWithRetry(() =>
   import('./MarkdownEditor').then((m) => ({ default: m.MarkdownEditor }))
 );
+
+/** Lets the next render import the editor again after its code failed to load. */
+export function retryEditorLoad(): void {
+  MarkdownEditor.retryAfterFailure();
+}
 
 interface NoteWorkspaceProps {
   notePath: string | null;
@@ -59,6 +64,9 @@ interface NoteWorkspaceProps {
   isDirty: boolean;
   isSaving: boolean;
   jumpTarget: TocItem | null;
+  /** Headings of `tocSource` (the app's deferred copy of the note). */
+  toc: TocItem[];
+  tocSource: string;
   onChangeContent: (next: string) => void;
   onSave: () => void;
   onAskFollowUp: (selection: FollowUpSelection) => void;
@@ -77,6 +85,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   isDirty,
   isSaving,
   jumpTarget,
+  toc,
+  tocSource,
   onChangeContent,
   onSave,
   onAskFollowUp,
@@ -158,8 +168,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   // Document statistics for status bar
   const docStats = useMemo(() => {
     const charsWithSpaces = deferredContent.length;
-    const charsNoSpaces = deferredContent.replace(/\s/g, '').length;
-    const words = deferredContent.trim() ? deferredContent.trim().split(/\s+/).length : 0;
+    const { charsNoSpaces, words } = countTextStats(deferredContent);
     const readMinutes = Math.max(1, Math.ceil(charsNoSpaces / 450));
     return { charsWithSpaces, charsNoSpaces, words, readMinutes };
   }, [deferredContent]);
@@ -993,6 +1002,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               >
                 <RichMarkdown
                   content={previewContent}
+                  toc={toc}
+                  tocSource={tocSource}
                   enableHeadingIds
                   sourcePositions
                   onToggleCheckbox={toggleTaskCheckbox}
