@@ -756,6 +756,20 @@ export function applyFollowUpToMarkdown(
 /* Remote images                                                       */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Which heavy rendering add-ons a note needs, so they load only then:
+ * KaTeX for `$…$` / `$$…$$` math, highlight.js for fenced code that names a language
+ * (highlighting runs with `detect: false`, so unlabeled code is never colored).
+ * Errs toward loading: a stray `$` costs only a download, never a wrong render.
+ */
+export function markdownExtrasNeeded(markdown: string): { math: boolean; code: boolean } {
+  return {
+    math: markdown.includes('$'),
+    // Any indent, and fences inside quotes (`> ```js`) or list items (`- ```bash`) count too.
+    code: /^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?[ \t>]*(?:`{3,}|~{3,})[ \t]*[^\s`~]/m.test(markdown),
+  };
+}
+
 /** True for images that would be loaded from another computer on the internet. */
 export function isRemoteUrl(src: string | undefined | null): boolean {
   if (!src) return false;

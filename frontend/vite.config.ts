@@ -46,9 +46,9 @@ export default defineConfig({
             'remark-math',
             'rehype-raw',
             'rehype-sanitize',
-            'rehype-katex',
-            'rehype-highlight',
           ],
+          // rehype-katex and rehype-highlight are left out on purpose: RichMarkdown imports them
+          // only when a note has math or labeled code, so they get their own chunks.
           'icons-vendor': ['lucide-react'],
         },
       },
