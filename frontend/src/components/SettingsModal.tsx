@@ -267,6 +267,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               })}
             </div>
           </div>
+          {/* Local notes directory */}
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">
+              <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
+              로컬 마크다운 노트 폴더 경로 (Obsidian 볼트 지정 가능)
+            </label>
+            <input
+              type="text"
+              value={notesDir}
+              onChange={(e) => setNotesDir(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+
           {/* Provider selection */}
           <div>
             <label className="mb-2 block font-medium text-slate-300">
@@ -445,20 +459,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
             </div>
           )}
-
-          {/* Local notes directory */}
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">
-              <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-              로컬 마크다운 노트 폴더 경로 (Obsidian 볼트 지정 가능)
-            </label>
-            <input
-              type="text"
-              value={notesDir}
-              onChange={(e) => setNotesDir(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
 
           {/* System prompt */}
           <div>
