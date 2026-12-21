@@ -201,6 +201,22 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "${TARGET}"
 
+      # The Intel binary is cross-built and never run here, so at least check its architecture.
+      - name: Check binary architecture
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="rust-server/target/${TARGET}/release/MyTinyLibrary"
+          EXPECTED="${TARGET%%-*}"
+          [[ "${EXPECTED}" == "aarch64" ]] && EXPECTED="arm64"
+          ARCHS="$(lipo -archs "${BIN}")"
+          echo "${BIN}: ${ARCHS}"
+          if [[ " ${ARCHS} " != *" ${EXPECTED} "* ]]; then
+            echo "::error::${BIN} is built for '${ARCHS}', expected ${EXPECTED}" >&2
+            exit 1
+          fi
+
       - name: Package .app bundle and .dmg
         env:
           VERSION: ${{ needs.build-frontend.outputs.version }}

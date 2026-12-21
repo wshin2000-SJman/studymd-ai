@@ -70,6 +70,8 @@ jobs:
       # rust-server/build.rs needs frontend/dist/index.html, so build the frontend first.
       - name: Build frontend
         working-directory: frontend
+        # bash (-e) stops at the first failing command; pwsh would only check the last one.
+        shell: bash
         run: |
           npm ci
           npm run build
