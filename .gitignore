@@ -23,7 +23,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Personal notes: only the starter note is part of the repo
+# Personal notes: the notes/ folder is not tracked
 notes/*
 
 # Local tooling & release output
