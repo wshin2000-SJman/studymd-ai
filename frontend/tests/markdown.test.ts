@@ -298,8 +298,15 @@ test('extras: fenced code with a language needs highlighting', () => {
   assert.equal(markdownExtrasNeeded('  ~~~ rust\nfn main() {}\n~~~').code, true);
 });
 
-test('extras: fence without a language, inline code or 4+ space indent needs no highlighting', () => {
+test('extras: fenced code inside quotes, lists or deep indent needs highlighting', () => {
+  assert.equal(markdownExtrasNeeded('> ```js\n> let a = 1;\n> ```').code, true);
+  assert.equal(markdownExtrasNeeded('1. 설치\n   - 단계\n      ```bash\n      npm i\n      ```').code, true);
+  assert.equal(markdownExtrasNeeded('- ```python\n  x = 1\n  ```').code, true);
+  assert.equal(markdownExtrasNeeded('    ```js\n    indented').code, true);
+});
+
+test('extras: fence without a language or inline code needs no highlighting', () => {
   assert.equal(markdownExtrasNeeded('```\nplain\n```').code, false);
+  assert.equal(markdownExtrasNeeded('> ```\n> plain\n> ```').code, false);
   assert.equal(markdownExtrasNeeded('`code` 안의 글').code, false);
-  assert.equal(markdownExtrasNeeded('    ```js\n    indented').code, false);
 });

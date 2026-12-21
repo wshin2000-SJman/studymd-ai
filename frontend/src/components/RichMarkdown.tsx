@@ -269,7 +269,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
       const done = () => {
         if (alive) setExtrasLoaded((n) => n + 1);
       };
-      // A failed load (e.g. app updated underneath) keeps the plain render; the next note retries.
+      // A failed load (e.g. app updated underneath) keeps the plain render; the next edit or note retries.
       if (needs.math && !mathPlugin) {
         loadMath().then(done, () => {
           mathLoading = null;
@@ -283,7 +283,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
       return () => {
         alive = false;
       };
-    }, [needs.math, needs.code]);
+    }, [needs.math, needs.code, content]);
 
     const rehypePlugins = useMemo<RehypePlugins>(() => {
       const list = [...BASE_REHYPE_PLUGINS];
