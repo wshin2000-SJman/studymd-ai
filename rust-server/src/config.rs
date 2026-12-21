@@ -166,8 +166,6 @@ pub struct SettingsUpdate {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api_keys: Option<HashMap<String, String>>,
-    /// Legacy: base URL of the (next) current provider. Ignored when `provider_bases` is sent.
-    pub api_base: Option<String>,
     pub provider_bases: Option<HashMap<String, String>>,
     pub notes_dir: Option<String>,
     pub system_prompt: Option<String>,
@@ -180,8 +178,6 @@ pub struct PublicSettings {
     pub model: String,
     pub api_keys_masked: HashMap<String, String>,
     pub has_api_keys: HashMap<String, bool>,
-    /// Base URL of the current provider (kept for older clients).
-    pub api_base: String,
     pub provider_bases: HashMap<String, String>,
     pub notes_dir: String,
     pub settings_file: String,
@@ -789,7 +785,6 @@ impl ConfigManager {
             model: settings.model.clone(),
             api_keys_masked: masked,
             has_api_keys: has,
-            api_base: settings.base_for(&settings.provider),
             provider_bases: settings.provider_bases.clone(),
             notes_dir: settings.notes_dir.clone(),
             settings_file: self.settings_file.to_string_lossy().to_string(),

@@ -42,7 +42,9 @@ fn main() {
         if ico_path.exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(ico_path.to_str().unwrap());
-            let _ = res.compile();
+            if let Err(e) = res.compile() {
+                println!("cargo:warning=Windows icon was not embedded: {e}");
+            }
         }
     }
 
@@ -52,6 +54,11 @@ fn main() {
     fs::create_dir_all(&compressed_root).unwrap();
 
     let dist_dir = Path::new("../frontend/dist");
+    if !dist_dir.join("index.html").is_file() {
+        panic!(
+            "frontend/dist/index.html is missing: build the frontend first (cd frontend && npm run build) before building the server"
+        );
+    }
     let mut files = Vec::new();
     walk_dir(dist_dir, dist_dir, &mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
