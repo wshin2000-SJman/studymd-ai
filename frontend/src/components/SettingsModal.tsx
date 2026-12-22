@@ -4,6 +4,8 @@ import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
 import { useT } from '../i18n/useT';
+import { t } from '../i18n/index.ts';
+import type { ko } from '../i18n/ko.ts';
 import { effectiveProvider, hasPaidOnlyInfo, isPaidOnly } from '../utils/aiAccess';
 
 interface SettingsModalProps {
@@ -20,10 +22,12 @@ interface SettingsModalProps {
 const BASE_URL_PROVIDERS = ['ollama', 'custom'] as const;
 type BaseUrlProvider = (typeof BASE_URL_PROVIDERS)[number];
 
-const BASE_URL_HINTS: Record<BaseUrlProvider, { label: string; placeholder: string }> = {
-  ollama: { label: 'Ollama 주소 (선택 — 비우면 내 PC의 Ollama)', placeholder: '예: http://localhost:11434' },
-  custom: { label: 'Custom / LiteLLM 프록시 주소', placeholder: '예: http://localhost:4000' },
-};
+function baseUrlHints(tr: typeof ko): Record<BaseUrlProvider, { label: string; placeholder: string }> {
+  return {
+    ollama: { label: tr.settingsOllamaBaseLabel, placeholder: tr.settingsOllamaBasePh },
+    custom: { label: tr.settingsCustomBaseLabel, placeholder: tr.settingsCustomBasePh },
+  };
+}
 
 function isBaseUrlProvider(p: string): p is BaseUrlProvider {
   return (BASE_URL_PROVIDERS as readonly string[]).includes(p);
@@ -38,14 +42,16 @@ function initialBases(settings: AppSettings): Record<BaseUrlProvider, string> {
 /** Providers whose API key can be marked as a free-plan key. */
 const FREE_KEY_PROVIDERS = ['gemini', 'openai', 'anthropic', 'openrouter'];
 
-const PROVIDERS = [
-  { id: 'gemini', label: 'Google Gemini', placeholder: 'AIza...' },
-  { id: 'openai', label: 'OpenAI', placeholder: 'sk-...' },
-  { id: 'anthropic', label: 'Anthropic Claude', placeholder: 'sk-ant-...' },
-  { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...' },
-  { id: 'ollama', label: 'Ollama (로컬)', placeholder: '로컬 Ollama는 키 불필요' },
-  { id: 'custom', label: 'Custom / LiteLLM Proxy', placeholder: 'API Key (선택)' },
-];
+function getProviders(tr: typeof ko) {
+  return [
+    { id: 'gemini', label: 'Google Gemini', placeholder: 'AIza...' },
+    { id: 'openai', label: 'OpenAI', placeholder: 'sk-...' },
+    { id: 'anthropic', label: 'Anthropic Claude', placeholder: 'sk-ant-...' },
+    { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...' },
+    { id: 'ollama', label: tr.settingsOllamaLabel, placeholder: tr.settingsOllamaKeyPh },
+    { id: 'custom', label: 'Custom / LiteLLM Proxy', placeholder: tr.settingsCustomKeyPh },
+  ];
+}
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
@@ -57,6 +63,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const initialThemeRef = useRef<ThemeId>(getSavedTheme());
   const [theme, setTheme] = useState<ThemeId>(initialThemeRef.current);
   const tr = useT();
+  const PROVIDERS = getProviders(tr);
+  const BASE_URL_HINTS = baseUrlHints(tr);
   const [provider, setProvider] = useState(settings.provider);
   const [model, setModel] = useState(settings.model);
   const [apiKeys, setApiKeys] = useState<Record<string, string>>({
@@ -117,10 +125,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
       setLiveModels(res.models);
       if (res.models.length === 0) {
-        setError('조회된 모델이 없습니다.');
+        setError(t().settingsNoModels);
       }
     } catch (err) {
-      setError((err as Error).message || '모델 목록 불러오기 실패');
+      setError((err as Error).message || t().settingsModelsFailed);
     } finally {
       setLoadingModels(false);
     }
@@ -139,7 +147,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) {
-      setError('설정을 불러오지 못해 지금은 저장할 수 없습니다. 창을 닫았다가 다시 열어 주세요.');
+      setError(t().settingsCannotSaveClose);
       return;
     }
     setSaving(true);
@@ -187,7 +195,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onSaved(updated);
       onClose();
     } catch (err) {
-      setError((err as Error).message || '설정 저장에 실패했습니다.');
+      setError((err as Error).message || t().settingsSaveFailed);
     } finally {
       setSaving(false);
     }
@@ -207,7 +215,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-indigo-400" />
             <h2 className="text-sm font-semibold text-slate-100">
-              AI 라우터 (LiteLLM) 및 환경 설정
+              {tr.settingsTitle}
             </h2>
           </div>
           <button
@@ -224,7 +232,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div>
             <label className="mb-2 flex items-center gap-1.5 font-medium text-slate-300">
               <Palette className="h-3.5 w-3.5 text-indigo-400" />
-              화면 테마 (눈 보호 팔레트 — 클릭 시 실시간 미리보기)
+              {tr.settingsThemeLabel}
             </label>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {THEME_OPTIONS.map((opt) => {
@@ -264,7 +272,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">
               <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-              로컬 마크다운 노트 폴더 경로 (Obsidian 볼트 지정 가능)
+              {tr.settingsNotesDirLabel}
             </label>
             <input
               type="text"
@@ -277,7 +285,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Provider selection */}
           <div>
             <label className="mb-2 block font-medium text-slate-300">
-              AI 제공자 (LiteLLM Provider)
+              {tr.settingsProviderLabel}
             </label>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
               {PROVIDERS.map((p) => {
@@ -308,11 +316,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <div className="mb-1.5 flex items-center justify-between">
                 <label className="font-medium text-slate-300">
-                  {PROVIDERS.find((p) => p.id === provider)?.label} API 키
+                  {tr.settingsApiKeyLabel(PROVIDERS.find((p) => p.id === provider)?.label ?? '')}
                 </label>
                 {settings.has_api_keys[provider] && (
                   <span className="text-[11px] text-emerald-400">
-                    저장됨 ({settings.api_keys_masked[provider]})
+                    {tr.settingsKeySaved(settings.api_keys_masked[provider])}
                   </span>
                 )}
               </div>
@@ -324,7 +332,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }
                 placeholder={
                   settings.has_api_keys[provider]
-                    ? '새 키를 입력하면 기존 키를 덮어씁니다 (비워두면 유지)'
+                    ? tr.settingsKeyOverwritePh
                     : PROVIDERS.find((p) => p.id === provider)?.placeholder
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
@@ -339,18 +347,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                     className="h-3.5 w-3.5 accent-indigo-500"
                   />
-                  무료 키(무료 요금제)
+                  {tr.settingsFreeKey}
                 </label>
               )}
               <p className="mt-1 text-[11px] text-slate-500">
-                키는 내 PC의 설정 파일
+                {tr.settingsKeyStoredPre}
                 {settings.settings_file ? (
                   <>
                     {' '}
                     (<code className="break-all text-slate-400">{settings.settings_file}</code>)
                   </>
                 ) : null}
-                에만 저장됩니다.
+                {tr.settingsKeyStoredPost}
               </p>
             </div>
           )}
@@ -359,7 +367,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div>
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <label className="font-medium text-slate-300">
-                사용할 모델 (LiteLLM 모델명 — 직접 입력 가능)
+                {tr.settingsModelLabel}
               </label>
               <button
                 type="button"
@@ -368,14 +376,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
-                {loadingModels ? '불러오는 중...' : 'API에서 실시간 모델 불러오기'}
+                {loadingModels ? tr.settingsLoading : tr.settingsFetchLive}
               </button>
             </div>
             <input
               type="text"
               value={model}
               onChange={(e) => setModel(e.target.value)}
-              placeholder="예: gemini/gemini-3.8-flash"
+              placeholder={tr.settingsModelPh}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
             {liveModels.length > 8 && (
@@ -383,7 +391,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="text"
                 value={modelFilter}
                 onChange={(e) => setModelFilter(e.target.value)}
-                placeholder={`불러온 ${liveModels.length}개 모델 검색 (예: flash, pro, 3.8)...`}
+                placeholder={tr.settingsModelSearchPh(liveModels.length)}
                 className="mt-2 w-full rounded-md border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
               />
             )}
@@ -407,7 +415,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           isPresetPaidOnly(preset) ? 'text-amber-400' : 'text-emerald-400'
                         }`}
                       >
-                        {isPresetPaidOnly(preset) ? '유료 전용' : '무료 가능'}
+                        {isPresetPaidOnly(preset) ? tr.settingsPaidOnly : tr.settingsFreeOk}
                       </span>
                     )}
                   </button>
@@ -416,12 +424,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
             {hiddenPaidCount > 0 && (
               <p className="mt-1 text-[11px] text-slate-500">
-                (무료 키라 유료 전용 모델 {hiddenPaidCount}개 숨김)
+                {tr.settingsHiddenPaid(hiddenPaidCount)}
               </p>
             )}
             {showPaidOnlyWarning && (
               <p className="mt-1 text-[11px] text-amber-400">
-                이 모델은 유료 전용입니다. 무료 키로는 거절될 수 있습니다.
+                {tr.settingsPaidOnlyWarn}
               </p>
             )}
           </div>
@@ -447,7 +455,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 settings.has_api_keys.custom &&
                 !apiKeys.custom.trim() && (
                   <p className="mt-1 text-[11px] text-amber-400">
-                    주소를 바꾸면 안전을 위해 저장된 Custom 키가 지워집니다. 새 주소에 맞는 키를 위 칸에 함께 입력해 주세요.
+                    {tr.settingsCustomKeyWipe}
                   </p>
                 )}
             </div>
@@ -456,11 +464,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* System prompt */}
           <div>
             <label className="mb-1.5 block font-medium text-slate-300">
-              기본 시스템 프롬프트
+              {tr.settingsSystemPrompt}
             </label>
             <textarea
               rows={3}
               value={systemPrompt}
+              placeholder={tr.defaultSystemPrompt}
               onChange={(e) => setSystemPrompt(e.target.value)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
@@ -479,16 +488,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={handleCancel}
             className="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
           >
-            취소
+            {tr.cancel}
           </button>
           <button
             type="submit"
             disabled={saving || readOnly}
-            title={readOnly ? '설정을 불러오지 못해 지금은 저장할 수 없습니다.' : undefined}
+            title={readOnly ? tr.settingsCannotSave : undefined}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
-            {saving ? '저장 중...' : '저장하고 바로 적용'}
+            {saving ? tr.settingsSaving : tr.settingsSaveApply}
           </button>
         </div>
       </form>

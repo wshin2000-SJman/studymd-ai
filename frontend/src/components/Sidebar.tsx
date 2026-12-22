@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { searchNotes } from '../api/client';
 import type { NoteSummary, SearchMatch, TocItem } from '../types';
+import { t } from '../i18n/index.ts';
+import { useT } from '../i18n/useT.ts';
 
 interface SidebarProps {
   notes: NoteSummary[];
@@ -118,6 +120,7 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
   renameValue,
   actions,
 }) => {
+  const tr = useT();
   const folderLabel = note.path.includes('/')
     ? note.path.slice(0, note.path.lastIndexOf('/'))
     : '';
@@ -178,7 +181,7 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
               e.stopPropagation();
               actions.startRename(note);
             }}
-            title="이름 변경"
+            title={tr.rename}
             className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-indigo-300"
           >
             <Pencil className="h-3 w-3" />
@@ -189,7 +192,7 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
               e.stopPropagation();
               actions.remove(note);
             }}
-            title="삭제"
+            title={tr.delete}
             className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
           >
             <Trash2 className="h-3 w-3" />
@@ -219,6 +222,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onJumpToHeading,
   onJumpToSearchMatch,
 }) => {
+  const tr = useT();
   const [tab, setTab] = useState<'files' | 'toc'>('files');
   const [search, setSearch] = useState('');
   const [searchMode, setSearchMode] = useState<'name' | 'content'>('name');
@@ -356,7 +360,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       submitRename: (note) => void latestRef.current.handleRenameSubmit(note),
       cancelRename: () => setRenamingPath(null),
       remove: (note) => {
-        if (window.confirm(`'${note.name}.md' 노트를 삭제할까요?`)) {
+        if (window.confirm(t().sidebarConfirmDeleteNote(note.name))) {
           latestRef.current.onDeleteNote(note.path);
         }
       },
@@ -432,7 +436,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 e.stopPropagation();
                 openCreateNote(node.path);
               }}
-              title={`'${node.name}' 폴더 안에 새 노트`}
+              title={tr.sidebarNewNoteInFolder(node.name)}
               className="rounded p-1 text-slate-400 hover:bg-indigo-600/30 hover:text-indigo-200"
             >
               <FilePlus className="h-3 w-3" />
@@ -443,7 +447,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 e.stopPropagation();
                 onDeleteFolder(node.path, hasChildren);
               }}
-              title="폴더 삭제"
+              title={tr.sidebarDeleteFolder}
               className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
             >
               <Trash2 className="h-3 w-3" />
@@ -475,7 +479,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           }`}
         >
           <FileText className="h-3.5 w-3.5" />
-          노트 ({notes.length})
+          {tr.sidebarTabNotes(notes.length)}
         </button>
         <button
           type="button"
@@ -487,7 +491,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           }`}
         >
           <ListTree className="h-3.5 w-3.5" />
-          실시간 목차 ({toc.length})
+          {tr.sidebarTabToc(toc.length)}
         </button>
       </div>
 
@@ -495,9 +499,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         <div className="flex-1 overflow-y-auto p-3">
           {toc.length === 0 ? (
             <div className="mt-8 text-center text-xs text-slate-500 leading-relaxed">
-              마크다운에 <code className="rounded bg-slate-800 px-1 py-0.5 text-slate-300"># 제목</code>을 작성하면
+              {tr.sidebarTocHintPre}<code className="rounded bg-slate-800 px-1 py-0.5 text-slate-300">{tr.sidebarTocHeading}</code>{tr.sidebarTocHintPost}
               <br />
-              여기에 실시간 목차가 생성됩니다.
+              {tr.sidebarTocHint2}
             </div>
           ) : (
             <nav className="space-y-0.5">
@@ -526,7 +530,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder={searchMode === 'name' ? '노트 이름 검색...' : '전체 본문 검색...'}
+                  placeholder={searchMode === 'name' ? tr.sidebarSearchNamePh : tr.sidebarSearchContentPh}
                   className="w-full rounded-md border border-slate-700/80 bg-slate-950/70 py-1.5 pl-8 pr-2 text-xs text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
                 />
               </div>
@@ -535,14 +539,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 onClick={() =>
                   setSearchMode((m) => (m === 'name' ? 'content' : 'name'))
                 }
-                title={searchMode === 'name' ? '본문 전체 검색으로 전환' : '파일명 검색으로 전환'}
+                title={searchMode === 'name' ? tr.sidebarSwitchToContent : tr.sidebarSwitchToName}
                 className={`rounded-md border px-1.5 py-1 text-[10px] font-medium transition ${
                   searchMode === 'content'
                     ? 'border-indigo-500 bg-indigo-600/20 text-indigo-300'
                     : 'border-slate-700 text-slate-400 hover:bg-slate-800'
                 }`}
               >
-                {searchMode === 'content' ? '본문' : '이름'}
+                {searchMode === 'content' ? tr.sidebarModeContent : tr.sidebarModeName}
               </button>
               <button
                 type="button"
@@ -551,7 +555,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                     ? setCreatingMode('none')
                     : openCreateNote('')
                 }
-                title="새 마크다운 노트 만들기"
+                title={tr.sidebarNewNote}
                 className="rounded-md bg-indigo-600 p-1.5 text-white hover:bg-indigo-500"
               >
                 <FilePlus className="h-3.5 w-3.5" />
@@ -563,7 +567,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                     ? setCreatingMode('none')
                     : openCreateFolder('')
                 }
-                title="새 폴더 만들기"
+                title={tr.sidebarNewFolder}
                 className="rounded-md border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-indigo-300"
               >
                 <FolderPlus className="h-3.5 w-3.5" />
@@ -571,7 +575,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <button
                 type="button"
                 onClick={onRefreshNotes}
-                title="목록 새로고침"
+                title={tr.sidebarRefresh}
                 className="rounded-md border border-slate-700 p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -582,7 +586,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <form onSubmit={handleCreateSubmit} className="space-y-1">
                 {targetFolderForNew && (
                   <div className="truncate text-[10px] text-indigo-300">
-                    위치: {targetFolderForNew}/
+                    {tr.sidebarLocation(targetFolderForNew)}
                   </div>
                 )}
                 <div className="flex items-center gap-1">
@@ -593,8 +597,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                     onChange={(e) => setNewItemName(e.target.value)}
                     placeholder={
                       creatingMode === 'folder'
-                        ? '새 폴더 이름 (예: 알고리즘)'
-                        : '새 노트 제목 (예: 운영체제_정리)'
+                        ? tr.sidebarNewFolderPh
+                        : tr.sidebarNewNotePh
                     }
                     className="flex-1 rounded-md border border-indigo-500/60 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
                   />
@@ -602,7 +606,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                     type="submit"
                     className="rounded-md bg-indigo-600 px-2 py-1 text-xs font-medium text-white hover:bg-indigo-500"
                   >
-                    생성
+                    {tr.sidebarCreate}
                   </button>
                 </div>
               </form>
@@ -627,7 +631,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   : 'border-slate-700 text-slate-400'
               }`}
             >
-              여기에 놓으면 최상위 폴더로 이동
+              {tr.sidebarDropToRoot}
             </div>
           )}
 
@@ -646,11 +650,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               searchMode === 'content' ? (
                 isSearchingContent ? (
                   <div className="mt-6 text-center text-xs text-slate-500">
-                    본문 검색 중...
+                    {tr.sidebarSearchingContent}
                   </div>
                 ) : contentMatches.length === 0 ? (
                   <div className="mt-6 text-center text-xs text-slate-500">
-                    일치하는 본문이 없습니다.
+                    {tr.sidebarNoContentMatch}
                   </div>
                 ) : (
                   <div className="space-y-1">
@@ -676,14 +680,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 )
               ) : filteredNotes.length === 0 ? (
                 <div className="mt-6 text-center text-xs text-slate-500">
-                  검색 결과가 없습니다.
+                  {tr.sidebarNoResults}
                 </div>
               ) : (
                 filteredNotes.map((note) => renderNoteItem(note, 0, true))
               )
             ) : tree.folders.length === 0 && tree.notes.length === 0 ? (
               <div className="mt-6 text-center text-xs text-slate-500">
-                노트가 없습니다.
+                {tr.sidebarNoNotes}
               </div>
             ) : (
               <>
@@ -699,12 +703,12 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       <div className="border-t border-slate-800 px-3 py-2 text-[11px] text-slate-500">
         {notesTruncated && (
           <div className="mb-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-300">
-            노트가 너무 많아 일부만 보여 주고 있습니다.
+            {tr.sidebarTooMany}
           </div>
         )}
         <div className="flex items-center gap-1.5 truncate" title={notesDir}>
           <FolderOpen className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-          <span className="truncate">{notesDir || '로컬 폴더'}</span>
+          <span className="truncate">{notesDir || tr.sidebarLocalFolder}</span>
         </div>
       </div>
     </aside>
