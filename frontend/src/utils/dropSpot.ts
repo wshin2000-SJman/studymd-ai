@@ -1,4 +1,4 @@
-import { computeFenceMask } from './markdown.ts';
+import { computeFenceIds, computeFenceMask } from './markdown.ts';
 
 export const DROP_SPOT_MARK = '<!-- mtl-drop-spot -->';
 
@@ -18,15 +18,36 @@ function isMarkerLine(line: string): boolean {
   return MARK_LINE_RE.test(line);
 }
 
+interface Seg {
+  text: string;
+  /** The line's own break ('' for the last line). */
+  brk: string;
+  start: number;
+}
+
+function segments(md: string): Seg[] {
+  const segs: Seg[] = [];
+  const re = /\r?\n/g;
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(md))) {
+    segs.push({ text: md.slice(pos, m.index), brk: m[0], start: pos });
+    pos = m.index + m[0].length;
+  }
+  segs.push({ text: md.slice(pos), brk: '', start: pos });
+  return segs;
+}
+
+function joinSegs(segs: Seg[], nl: string): string {
+  return segs.map((s, i) => (i < segs.length - 1 ? s.text + (s.brk || nl) : s.text)).join('');
+}
+
 /** First marker line outside code fences: offsets of the line (without its line break). */
 export function findDropSpot(md: string): { from: number; to: number } | null {
-  const lines = md.split(/\r?\n/);
+  const segs = segments(md);
   const mask = computeFenceMask(md);
-  let offset = 0;
-  const nlLen = eol(md).length;
-  for (let i = 0; i < lines.length; i++) {
-    if (!mask[i] && isMarkerLine(lines[i])) return { from: offset, to: offset + lines[i].length };
-    offset += lines[i].length + nlLen;
+  for (let i = 0; i < segs.length; i++) {
+    if (!mask[i] && isMarkerLine(segs[i].text)) return { from: segs[i].start, to: segs[i].start + segs[i].text.length };
   }
   return null;
 }
@@ -35,14 +56,14 @@ export function hasDropSpot(md: string): boolean {
   return findDropSpot(md) !== null;
 }
 
-function withoutMarkers(md: string): string[] {
+function withoutMarkers(md: string): Seg[] {
   const mask = computeFenceMask(md);
-  return md.split(/\r?\n/).filter((l, i) => mask[i] || !isMarkerLine(l));
+  return segments(md).filter((s, i) => mask[i] || !isMarkerLine(s.text));
 }
 
 /** Every marker line removed (fenced ones kept). For text sent to the AI. */
 export function stripDropSpots(md: string): string {
-  return withoutMarkers(md).join(eol(md));
+  return joinSegs(withoutMarkers(md), eol(md));
 }
 
 /** One minimal change turning `before` into `after` (empty when equal). */
@@ -60,23 +81,24 @@ function diffChange(before: string, after: string): TextChange[] {
  *  right after the line containing `cursor`; if that line is inside a fence, after the fence's closing line. */
 export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
   const nl = eol(md);
-  const lines = md.split(/\r?\n/);
+  const segs = segments(md);
   const mask = computeFenceMask(md);
+  const ids = computeFenceIds(md.split(/\r?\n/));
   let idx = 0;
-  let offset = 0;
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i < segs.length; i++) {
     idx = i;
-    if (cursor <= offset + lines[i].length) break;
-    offset += lines[i].length + nl.length;
+    if (cursor <= segs[i].start + segs[i].text.length) break;
   }
-  while (mask[idx] && idx + 1 < lines.length && mask[idx + 1]) idx++;
-  const out: string[] = [];
-  lines.forEach((l, i) => {
-    if (!mask[i] && isMarkerLine(l)) return;
-    out.push(l);
-    if (i === idx) out.push(DROP_SPOT_MARK);
+  if (mask[idx]) {
+    while (idx + 1 < segs.length && ids[idx + 1] === ids[idx]) idx++;
+  }
+  const out: Seg[] = [];
+  segs.forEach((s, i) => {
+    if (!mask[i] && isMarkerLine(s.text)) return;
+    out.push(s);
+    if (i === idx) out.push({ text: DROP_SPOT_MARK, brk: nl, start: 0 });
   });
-  return diffChange(md, out.join(nl));
+  return diffChange(md, joinSegs(out, nl));
 }
 
 /** Changes that remove every marker line outside fences. */
@@ -92,7 +114,7 @@ export function insertAtDropSpot(md: string, snippet: string): { markdown: strin
   const spot = findDropSpot(md);
   if (!spot) {
     const base = md.replace(/\s+$/, '');
-    return { markdown: base ? `${base}\n\n${text}\n` : `${text}\n`, usedSpot: false };
+    return { markdown: base ? `${base}${nl}${nl}${text}${nl}` : `${text}${nl}`, usedSpot: false };
   }
   const before = md.slice(0, spot.from).replace(/\s+$/, '');
   const rest = md.slice(spot.from);

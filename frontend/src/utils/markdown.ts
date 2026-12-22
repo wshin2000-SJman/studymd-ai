@@ -65,7 +65,7 @@ function leadChar(line: string): number {
  * is at least as long as the opening one, backtick fences can't have a
  * backtick in the info string, an unclosed fence runs to the end.
  */
-function computeFenceIds(lines: string[]): number[] {
+export function computeFenceIds(lines: string[]): number[] {
   const ids: number[] = new Array(lines.length).fill(-1);
   let blockId = -1;
   let open: { char: string; len: number } | null = null;

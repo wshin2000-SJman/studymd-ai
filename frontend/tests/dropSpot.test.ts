@@ -95,3 +95,28 @@ test('stripDropSpots: removes every unfenced marker', () => {
   const f = '```\n' + M + '\n```\n' + M;
   assert.equal(stripDropSpots(f), '```\n' + M + '\n```\n'.slice(0, -1));
 });
+
+test('CRLF: no marker appends with CRLF', () => {
+  assert.equal(insertAtDropSpot('a\r\n', 'x').markdown, 'a\r\n\r\nx\r\n');
+});
+
+test('CRLF: place, remove, strip', () => {
+  const md = 'l1\r\nl2\r\nl3';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 4)), `l1\r\nl2\r\n${M}\r\nl3`);
+  const md2 = `l1\r\n${M}\r\nl2\r\n`;
+  assert.equal(applyChanges(md2, removeDropSpotChanges(md2)), 'l1\r\nl2\r\n');
+  assert.equal(stripDropSpots(md2), 'l1\r\nl2\r\n');
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 9)), `l1\r\nl2\r\nl3\r\n${M}`);
+});
+
+test('mixed endings: findDropSpot and place offsets', () => {
+  const md = `a\r\nb\n${M}\nc`;
+  assert.deepEqual(findDropSpot(md), { from: 5, to: 27 });
+  const m2 = 'a\r\nb\nc\r\nd';
+  assert.equal(applyChanges(m2, placeDropSpotChanges(m2, 5)), `a\r\nb\nc\r\n${M}\r\nd`);
+});
+
+test('placeDropSpotChanges: adjacent fenced blocks use the first block end', () => {
+  const md = '```\na\n```\n```\nb\n```\n';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 5)), `\`\`\`\na\n\`\`\`\n${M}\n\`\`\`\nb\n\`\`\`\n`);
+});
