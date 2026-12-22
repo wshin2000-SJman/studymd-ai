@@ -119,13 +119,13 @@ As you accumulate knowledge by writing notes and adding footnotes (character `+1
 
 | Lv | Rank | Points needed | Lv | Rank | Points needed |
 | :---: | :--- | :---: | :---: | :--- | :---: |
-| **Lv.1** | 소박한 책꽂이 | `0 pt` | **Lv.8** | 구립 도서관 | `400,000 pt` |
-| **Lv.2** | 근사한 책꽂이 | `3,000 pt` | **Lv.9** | 시립 도서관 | `760,000 pt` |
-| **Lv.3** | 작은 책장 | `10,000 pt` | **Lv.10** | 국립 도서관 | `1,300,000 pt` |
-| **Lv.4** | 육중한 책장 | `24,000 pt` | **Lv.11** | 대도서관 | `2,000,000 pt` |
-| **Lv.5** | 아담한 서재 | `50,000 pt` | **Lv.12** | 데이터센터 | `3,000,000 pt` |
-| **Lv.6** | 근사한 서재 | `100,000 pt` | **Lv.13** | **아카식레코드** | `5,000,000 pt` |
-| **Lv.7** | 우리동네 도서관 | `200,000 pt` | | | |
+| **Lv.1** | Humble Bookshelf | `0 pt` | **Lv.8** | District Library | `400,000 pt` |
+| **Lv.2** | Fine Bookshelf | `3,000 pt` | **Lv.9** | City Library | `760,000 pt` |
+| **Lv.3** | Little Bookcase | `10,000 pt` | **Lv.10** | National Library | `1,300,000 pt` |
+| **Lv.4** | Sturdy Bookcase | `24,000 pt` | **Lv.11** | Grand Library | `2,000,000 pt` |
+| **Lv.5** | Cozy Study | `50,000 pt` | **Lv.12** | Data Center | `3,000,000 pt` |
+| **Lv.6** | Handsome Study | `100,000 pt` | **Lv.13** | **Akashic Records** | `5,000,000 pt` |
+| **Lv.7** | Neighborhood Library | `200,000 pt` | | | |
 
 ---
 
