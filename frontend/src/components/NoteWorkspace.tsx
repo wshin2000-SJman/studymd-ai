@@ -75,6 +75,10 @@ interface NoteWorkspaceProps {
   onAskFollowUp: (selection: FollowUpSelection) => void;
   onCreateFirstNote?: () => void;
   onNotify?: (message: string) => void;
+  /** Settings › Extra features › links is on. */
+  wikiLinks?: boolean;
+  /** Opens (or offers to create) the note a [[link]] in the preview points to. */
+  onOpenWikiLink?: (target: string) => void;
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
@@ -95,6 +99,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onAskFollowUp,
   onCreateFirstNote,
   onNotify,
+  wikiLinks = false,
+  onOpenWikiLink,
 }) => {
   const tr = useT();
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
@@ -1029,6 +1035,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   sourcePositions
                   onToggleCheckbox={toggleTaskCheckbox}
                   onFootnoteClick={handleFootnoteClick}
+                  wikiLinks={wikiLinks}
+                  onWikiLinkClick={onOpenWikiLink}
                 />
               </ErrorBoundary>
             </article>

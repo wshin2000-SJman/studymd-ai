@@ -50,6 +50,8 @@ import {
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
+import { useLinksFeature } from './utils/linksFeature';
+import { newNotePathFor, parseWikiTarget, resolveWikiTarget } from './utils/wikiLink';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
 import { useT, useLang } from './i18n/useT';
@@ -94,6 +96,7 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [notesTruncated, setNotesTruncated] = useState(false);
+  const linksOn = useLinksFeature();
   const [folders, setFolders] = useState<string[]>([]);
   const [libraryStats, setLibraryStats] = useState<LibraryStats | null>(null);
   const [activeNotePath, setActiveNotePath] = useState<string | null>(null);
@@ -864,6 +867,24 @@ export default function App() {
     [refreshNotes, renameOrMove, showToast]
   );
 
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  /** A [[link]] in the preview: open the note it means, or offer to create it. */
+  const handleOpenWikiLink = useCallback(
+    (target: string) => {
+      const from = activeNotePathRef.current;
+      const path = resolveWikiTarget(target, from, notesRef.current.map((n) => n.path));
+      if (path) {
+        void handleSelectNote(path);
+        return;
+      }
+      const name = parseWikiTarget(target).target;
+      if (!name || !window.confirm(t().wikiCreateConfirm(name))) return;
+      void handleCreateNote(newNotePathFor(target, from));
+    },
+    [handleCreateNote, handleSelectNote]
+  );
+
   const handleJumpToSearchMatch = useCallback(
     async (match: SearchMatch) => {
       const ok = await handleSelectNote(match.path);
@@ -1147,6 +1168,8 @@ export default function App() {
               onAskFollowUp={handleAskFollowUp}
               onCreateFirstNote={handleCreateFirstNote}
               onNotify={showToast}
+              wikiLinks={linksOn}
+              onOpenWikiLink={handleOpenWikiLink}
             />
           </ErrorBoundary>
         </div>

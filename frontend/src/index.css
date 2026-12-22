@@ -395,3 +395,15 @@
   white-space: pre;
   pointer-events: none;
 }
+
+/* [[wikilink]] in the preview (Settings › Extra features). */
+a[data-wiki-target] {
+  cursor: pointer;
+  color: rgb(var(--c-accent-400));
+  text-decoration: none;
+  border-bottom: 1px dashed rgb(var(--c-accent-400) / 0.6);
+}
+a[data-wiki-target]:hover,
+a[data-wiki-target]:focus-visible {
+  border-bottom-style: solid;
+}

@@ -137,6 +137,8 @@ export const ko = {
   copy: '복사',
   externalImage: (host: string) => `외부 이미지: ${host} (클릭하면 새 창에서 열림)`,
   footnoteLinkTitle: '클릭하여 주석 보기',
+  wikiLinkTitle: (name: string) => `'${name}' 노트 열기`,
+  wikiCreateConfirm: (name: string) => `'${name}' 노트가 아직 없습니다. 새로 만들까요?`,
   followUpDiscardConfirm: '받은 답을 버리고 닫을까요?',
   followUpQuick1: '쉽게 풀어서 설명해줘',
   followUpQuick2: '구체적인 예시를 들어줘',

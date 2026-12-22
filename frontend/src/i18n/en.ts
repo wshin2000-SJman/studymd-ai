@@ -139,6 +139,8 @@ export const en: typeof ko = {
   copy: 'Copy',
   externalImage: (host: string) => `External image: ${host} (opens in a new tab)`,
   footnoteLinkTitle: 'Click to view the footnote',
+  wikiLinkTitle: (name: string) => `Open note '${name}'`,
+  wikiCreateConfirm: (name: string) => `There's no note '${name}' yet. Create it?`,
   followUpDiscardConfirm: 'Discard the answer and close?',
   followUpQuick1: 'Explain it simply',
   followUpQuick2: 'Give a concrete example',
