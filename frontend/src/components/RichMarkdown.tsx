@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import { extractToc, isRemoteUrl, markdownExtrasNeeded, remoteHost } from '../utils/markdown';
 import type { TocItem } from '../types';
+import { t } from '../i18n/index.ts';
+import { useLang, useT } from '../i18n/useT.ts';
 import remarkHighlight from '../utils/remarkHighlight';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
@@ -168,6 +170,7 @@ const CALLOUT_STYLES: Record<
 };
 
 const CodeBlock: React.FC<{ children?: React.ReactNode; srcAttrs?: Record<string, number> }> = React.memo(({ children, srcAttrs }) => {
+  const tr = useT();
   const [copied, setCopied] = useState(false);
 
   let codeText = '';
@@ -204,12 +207,12 @@ const CodeBlock: React.FC<{ children?: React.ReactNode; srcAttrs?: Record<string
           {copied ? (
             <>
               <Check className="h-3 w-3 text-emerald-400" />
-              복사됨
+              {tr.copied}
             </>
           ) : (
             <>
               <Copy className="h-3 w-3" />
-              복사
+              {tr.copy}
             </>
           )}
         </button>
@@ -345,6 +348,8 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     const canToggle = Boolean(onToggleCheckbox);
     const canFootnote = Boolean(onFootnoteClick);
 
+    // The link/image labels read the current language when the components are built, so rebuild on a language change.
+    const lang = useLang();
     const components = useMemo((): Components => {
       const src = (node: unknown): Record<string, number> | undefined => {
         if (!sourcePositions) return undefined;
@@ -421,7 +426,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
                 className="not-prose inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 no-underline hover:border-indigo-500 hover:text-slate-100"
               >
                 <ImageOff className="h-3 w-3 shrink-0 text-slate-500" />
-                외부 이미지: {remoteHost(imgSrc || '')} (클릭하면 새 창에서 열림)
+                {t().externalImage(remoteHost(imgSrc || ''))}
               </a>
             );
           }
@@ -537,7 +542,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
                     e.preventDefault();
                   }
                 }}
-                title="클릭하여 주석 보기"
+                title={t().footnoteLinkTitle}
                 {...props}
               >
                 {children}
@@ -566,7 +571,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           );
         },
       };
-    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote]);
+    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, lang]);
 
     return (
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins} components={components}>

@@ -1,5 +1,6 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { setLang } from '../src/i18n/index.ts';
 import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
@@ -234,6 +235,16 @@ test('non-stream: 5xx with a text body shows the server error message', async ()
     assert.equal(getErrorStatus(err), 502);
     return true;
   });
+});
+
+test('non-stream: 5xx fallback follows the UI language', async () => {
+  setLang('en');
+  try {
+    mockFetch(() => Promise.resolve(new Response('boom', { status: 500 })));
+    await assert.rejects(getSettings(), { message: 'A server error occurred.' });
+  } finally {
+    setLang('ko');
+  }
 });
 
 test('non-stream: other non-JSON status shows HTTP code', async () => {

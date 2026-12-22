@@ -43,6 +43,8 @@ import { lazyWithRetry } from '../utils/lazyWithRetry';
 import type { CursorStatus, MarkdownEditorHandle } from './MarkdownEditor';
 import { RichMarkdown } from './RichMarkdown';
 import type { FollowUpSelection, TocItem } from '../types';
+import { t } from '../i18n/index.ts';
+import { useT } from '../i18n/useT.ts';
 
 const MarkdownEditor = lazyWithRetry(() =>
   import('./MarkdownEditor').then((m) => ({ default: m.MarkdownEditor }))
@@ -93,6 +95,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onCreateFirstNote,
   onNotify,
 }) => {
+  const tr = useT();
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
     typeof window !== 'undefined' && window.innerWidth < 640 ? 'preview' : 'split'
   );
@@ -438,7 +441,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   const handleEditorAskSelection = () => {
     const sel = editorRef.current?.getSelectionRange();
     if (!sel) {
-      onNotify?.('편집기에서 질문할 단어나 문장을 먼저 드래그해 주세요.');
+      onNotify?.(t().wsSelectInEditorFirst);
       return;
     }
     const doc = contentRef.current;
@@ -456,7 +459,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     async (file: File) => {
       const startedFor = editorKeyRef.current;
       try {
-        onNotify?.('이미지 업로드 중...');
+        onNotify?.(t().wsUploadingImage);
         const uploaded = await uploadNoteAsset(file);
         if (editorKeyRef.current !== startedFor) {
           // The user opened another note while uploading: don't put it in the wrong note.
@@ -469,8 +472,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           }
           onNotify?.(
             copied
-              ? '업로드 중에 다른 노트로 바뀌어 이미지를 넣지 않았습니다. 이미지 링크를 복사해 두었으니 원하는 곳에 붙여 넣으세요.'
-              : `업로드 중에 다른 노트로 바뀌어 이미지를 넣지 않았습니다. 이미지 링크: ${uploaded.markdown}`
+              ? t().wsImageNotInsertedCopied
+              : t().wsImageNotInserted(uploaded.markdown)
           );
           return;
         }
@@ -479,9 +482,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
         } else {
           onChangeContent(`${contentRef.current.trimEnd()}\n\n${uploaded.markdown}\n`);
         }
-        onNotify?.('이미지를 노트에 삽입했습니다.');
+        onNotify?.(t().wsImageInserted);
       } catch (err) {
-        onNotify?.(`이미지 업로드 실패: ${(err as Error).message}`);
+        onNotify?.(t().wsImageUploadFailed((err as Error).message));
       }
     },
     [onChangeContent, onNotify]
@@ -500,11 +503,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   const insertMarkdownTable = (rows: number, cols: number) => {
     const safeRows = Math.max(2, Math.min(20, Math.floor(rows) || 3));
     const safeCols = Math.max(1, Math.min(12, Math.floor(cols) || 3));
-    const header = `| ${Array.from({ length: safeCols }, (_, i) => `열 ${i + 1}`).join(' | ')} |`;
+    const header = `| ${Array.from({ length: safeCols }, (_, i) => t().wsTableCol(i + 1)).join(' | ')} |`;
     const divider = `| ${Array.from({ length: safeCols }, () => ':---').join(' | ')} |`;
     const bodyRows = Array.from(
       { length: safeRows - 1 },
-      () => `| ${Array.from({ length: safeCols }, () => '내용').join(' | ')} |`
+      () => `| ${Array.from({ length: safeCols }, () => t().wsTableCell).join(' | ')} |`
     );
     const tableMd = `\n${header}\n${divider}\n${bodyRows.join('\n')}\n\n`;
 
@@ -522,7 +525,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       if (next !== null) {
         onChangeContent(next);
       } else {
-        onNotify?.('체크박스 위치를 찾지 못했습니다. 편집 화면에서 직접 바꿔 주세요.');
+        onNotify?.(t().wsCheckboxNotFound);
       }
     },
     [onChangeContent, onNotify]
@@ -545,13 +548,13 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/50 px-4 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <h1 className="truncate text-sm font-semibold text-slate-100">
-            {noteName || '노트를 선택하세요'}
+            {noteName || tr.wsNoNoteTitle}
           </h1>
           <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
             .md
           </span>
-          {isDirty && <span className="text-[11px] text-amber-400">● 수정됨</span>}
-          {isSaving && <span className="text-[11px] text-indigo-400">저장 중...</span>}
+          {isDirty && <span className="text-[11px] text-amber-400">{tr.wsModified}</span>}
+          {isSaving && <span className="text-[11px] text-indigo-400">{tr.saving}</span>}
           {saveProblem && !isSaving && isDirty && (
             <span className="text-[11px] text-rose-400">{saveProblem}</span>
           )}
@@ -575,7 +578,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   searchInputRef.current?.blur();
                 }
               }}
-              placeholder="문서 내 검색..."
+              placeholder={tr.wsSearchPh}
               className={`bg-transparent text-[11px] text-slate-200 placeholder-slate-500 transition-all focus:outline-none ${
                 docSearch ? 'w-32 sm:w-40' : 'w-24 focus:w-36 sm:w-32 sm:focus:w-44'
               }`}
@@ -591,7 +594,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   type="button"
                   onClick={() => handleStepDocSearch(-1)}
                   disabled={docSearchMatches.length === 0}
-                  title="이전 일치 (Shift+Enter)"
+                  title={tr.wsPrevMatch}
                   className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
                 >
                   <ChevronUp className="h-3 w-3" />
@@ -600,7 +603,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   type="button"
                   onClick={() => handleStepDocSearch(1)}
                   disabled={docSearchMatches.length === 0}
-                  title="다음 일치 (Enter)"
+                  title={tr.wsNextMatch}
                   className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
                 >
                   <ChevronDown className="h-3 w-3" />
@@ -608,7 +611,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => setDocSearch('')}
-                  title="검색 지우기"
+                  title={tr.wsClearSearch}
                   className="rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
                 >
                   <X className="h-3 w-3" />
@@ -619,7 +622,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <button
                 type="button"
                 onClick={openReplace}
-                title="찾기 및 바꾸기 패널 열기 (Ctrl+H)"
+                title={tr.wsOpenReplace}
                 className="ml-0.5 border-l border-slate-800 pl-1 text-slate-500 hover:text-indigo-300"
               >
                 <Replace className="h-3 w-3" />
@@ -632,7 +635,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <button
               type="button"
               onClick={() => setViewMode('preview')}
-              title="미리보기 (Ctrl+E)"
+              title={tr.wsPreviewTitle}
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                 viewMode === 'preview'
                   ? 'bg-indigo-600 text-white'
@@ -640,12 +643,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               }`}
             >
               <Eye className="h-3.5 w-3.5" />
-              미리보기
+              {tr.wsPreview}
             </button>
             <button
               type="button"
               onClick={() => setViewMode('split')}
-              title="분할 보기 (Ctrl+E)"
+              title={tr.wsSplitTitle}
               className={`hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition sm:inline-flex ${
                 viewMode === 'split'
                   ? 'bg-indigo-600 text-white'
@@ -653,12 +656,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               }`}
             >
               <Columns2 className="h-3.5 w-3.5" />
-              분할
+              {tr.wsSplit}
             </button>
             <button
               type="button"
               onClick={() => setViewMode('edit')}
-              title="편집 모드 (Ctrl+E)"
+              title={tr.wsEditTitle}
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                 viewMode === 'edit'
                   ? 'bg-indigo-600 text-white'
@@ -666,7 +669,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               }`}
             >
               <Code2 className="h-3.5 w-3.5" />
-              편집
+              {tr.wsEdit}
             </button>
           </div>
 
@@ -674,28 +677,28 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <button
               type="button"
               onClick={handleEditorAskSelection}
-              title="편집기에서 드래그한 텍스트로 추가 질문"
+              title={tr.wsAskSelectionTitle}
               className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              선택 질문
+              {tr.wsAskSelection}
             </button>
           )}
 
           <button
             type="button"
             onClick={onSave}
-            title="저장 (Ctrl+S)"
+            title={tr.wsSaveTitle}
             className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
           >
             <Save className="h-3.5 w-3.5" />
-            저장
+            {tr.wsSave}
           </button>
 
           <button
             type="button"
             onClick={handleExportMd}
-            title=".md 파일 다운로드"
+            title={tr.wsDownloadTitle}
             className="rounded-md border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700"
           >
             <Download className="h-3.5 w-3.5" />
@@ -720,10 +723,10 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
       {!notePath ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
           <p className="text-sm font-medium text-slate-300">
-            열려 있는 노트가 없습니다.
+            {tr.wsNoNoteOpen}
           </p>
           <p className="text-xs text-slate-500">
-            왼쪽 서가에서 노트를 선택하거나 새 노트를 만들어 공부를 시작해 보세요.
+            {tr.wsNoNoteHint}
           </p>
           {onCreateFirstNote && (
             <button
@@ -731,7 +734,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               onClick={onCreateFirstNote}
               className="mt-1 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
             >
-              + 새 노트 만들기
+              {tr.wsCreateFirstNote}
             </button>
           )}
         </div>
@@ -752,24 +755,24 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <div className="flex flex-wrap items-center gap-0.5 border-b border-slate-800 bg-slate-900/40 px-2.5 py-1 text-slate-400">
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('# ', '', '제목 1', true)}
-                title="제목 1 (# )"
+                onClick={() => editorRef.current?.applyFormat('# ', '', tr.wsHeading1, true)}
+                title={tr.wsHeading1Title}
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
                 H1
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('## ', '', '제목 2', true)}
-                title="제목 2 (## )"
+                onClick={() => editorRef.current?.applyFormat('## ', '', tr.wsHeading2, true)}
+                title={tr.wsHeading2Title}
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
                 H2
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('### ', '', '제목 3', true)}
-                title="제목 3 (### )"
+                onClick={() => editorRef.current?.applyFormat('### ', '', tr.wsHeading3, true)}
+                title={tr.wsHeading3Title}
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
                 H3
@@ -777,32 +780,32 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <span className="mx-1 h-3.5 w-px bg-slate-800" />
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('**', '**', '굵은 텍스트')}
-                title="굵게 (Ctrl+B)"
+                onClick={() => editorRef.current?.applyFormat('**', '**', tr.editorBoldText)}
+                title={tr.wsBoldTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Bold className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('*', '*', '기울임')}
-                title="기울임 (Ctrl+I)"
+                onClick={() => editorRef.current?.applyFormat('*', '*', tr.editorItalicText)}
+                title={tr.wsItalicTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Italic className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('~~', '~~', '취소선')}
-                title="취소선 (Ctrl+Shift+X)"
+                onClick={() => editorRef.current?.applyFormat('~~', '~~', tr.editorStrikeText)}
+                title={tr.wsStrikeTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Strikethrough className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('==', '==', '형광펜 강조')}
-                title="형광펜 하이라이트 (Ctrl+Shift+H)"
+                onClick={() => editorRef.current?.applyFormat('==', '==', tr.editorHighlightText)}
+                title={tr.wsHighlightTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Highlighter className="h-3.5 w-3.5" />
@@ -810,15 +813,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('`', '`', 'code')}
-                title="인라인 코드 (Ctrl+`)"
+                title={tr.wsInlineCodeTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Terminal className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('[', '](https://)', '링크 텍스트')}
-                title="링크 삽입 (Ctrl+K)"
+                onClick={() => editorRef.current?.applyFormat('[', '](https://)', tr.editorLinkText)}
+                title={tr.wsLinkTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Link2 className="h-3.5 w-3.5" />
@@ -826,32 +829,32 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <span className="mx-1 h-3.5 w-px bg-slate-800" />
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('- ', '', '목록 항목', true)}
-                title="글머리 기호 (- 항목)"
+                onClick={() => editorRef.current?.applyFormat('- ', '', tr.wsListItem, true)}
+                title={tr.wsBulletTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <List className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('1. ', '', '번호 항목', true)}
-                title="번호 목록 (1. 항목)"
+                onClick={() => editorRef.current?.applyFormat('1. ', '', tr.wsNumberedItem, true)}
+                title={tr.wsNumberedTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <ListOrdered className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('- [ ] ', '', '할 일', true)}
-                title="체크리스트 (- [ ] )"
+                onClick={() => editorRef.current?.applyFormat('- [ ] ', '', tr.wsTodo, true)}
+                title={tr.wsChecklistTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <CheckSquare className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => editorRef.current?.applyFormat('> ', '', '인용문', true)}
-                title="인용구 / 콜아웃 (> [!note])"
+                onClick={() => editorRef.current?.applyFormat('> ', '', tr.wsQuote, true)}
+                title={tr.wsQuoteTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Quote className="h-3.5 w-3.5" />
@@ -861,7 +864,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 onClick={() =>
                   editorRef.current?.applyFormat('\n```python\n', '\n```\n', 'print("Hello")')
                 }
-                title="코드 블록"
+                title={tr.wsCodeBlockTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Code className="h-3.5 w-3.5" />
@@ -869,7 +872,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('\n$$\n', '\n$$\n', 'E = mc^2')}
-                title="LaTeX 수식 블록 ($$)"
+                title={tr.wsLatexTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Sigma className="h-3.5 w-3.5" />
@@ -880,7 +883,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => setShowTablePicker((v) => !v)}
-                  title="표 삽입 (크기 선택)"
+                  title={tr.wsTableTitle}
                   className={`rounded p-1 hover:bg-slate-800 hover:text-slate-100 ${
                     showTablePicker ? 'bg-slate-800 text-indigo-300' : ''
                   }`}
@@ -890,9 +893,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 {showTablePicker && (
                   <div className="absolute left-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-slate-700 bg-slate-900 p-3 shadow-2xl">
                     <div className="mb-2 flex items-center justify-between text-[11px] text-slate-300">
-                      <span className="font-medium">표 크기 선택</span>
+                      <span className="font-medium">{tr.wsTablePick}</span>
                       <span className="font-mono text-indigo-300">
-                        {tableHover.rows}행 × {tableHover.cols}열
+                        {tr.wsTableSize(tableHover.rows, tableHover.cols)}
                       </span>
                     </div>
                     <div className="grid grid-cols-6 gap-1">
@@ -942,7 +945,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                         onClick={() => insertMarkdownTable(customRows, customCols)}
                         className="ml-auto rounded bg-indigo-600 px-2 py-0.5 font-medium text-white hover:bg-indigo-500"
                       >
-                        삽입
+                        {tr.wsInsert}
                       </button>
                     </div>
                   </div>
@@ -952,7 +955,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                title="이미지 첨부 (또는 Ctrl+V 붙여넣기)"
+                title={tr.wsImageTitle}
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <ImagePlus className="h-3.5 w-3.5" />
@@ -963,7 +966,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               <Suspense
                 fallback={
                   <div className="flex h-full items-center justify-center text-xs text-slate-500">
-                    에디터 로딩 중...
+                    {tr.wsEditorLoading}
                   </div>
                 }
               >
@@ -997,8 +1000,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           >
             <article className="prose prose-invert prose-slate mx-auto max-w-3xl prose-headings:scroll-mt-6 prose-a:text-indigo-400 prose-code:rounded prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-img:rounded-lg prose-img:border prose-img:border-slate-800">
               <ErrorBoundary
-                title="마크다운 미리보기 오류"
-                description="잘못된 마크다운 또는 HTML 구문으로 미리보기가 중단되었습니다. 편집 모드에서 구문을 수정하면 자동으로 복구됩니다."
+                title={tr.wsPreviewErrorTitle}
+                description={tr.wsPreviewErrorDesc}
                 resetKey={deferredContent}
               >
                 <RichMarkdown
@@ -1026,16 +1029,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             </span>
           )}
           {cursorStatus.selectedChars > 0 && (
-            <span className="text-indigo-400">선택 {cursorStatus.selectedChars}자</span>
+            <span className="text-indigo-400">{tr.wsSelectedChars(cursorStatus.selectedChars)}</span>
           )}
         </div>
         <div className="flex items-center gap-3">
-          <span>{docStats.words.toLocaleString()}단어</span>
+          <span>{tr.wsWords(docStats.words)}</span>
           <span>
-            {docStats.charsWithSpaces.toLocaleString()}자 (공백 제외{' '}
-            {docStats.charsNoSpaces.toLocaleString()}자)
+            {tr.wsChars(docStats.charsWithSpaces, docStats.charsNoSpaces)}
           </span>
-          <span>읽기 약 {docStats.readMinutes}분</span>
+          <span>{tr.wsReadMinutes(docStats.readMinutes)}</span>
         </div>
       </footer>
 
@@ -1063,7 +1065,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/50 bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xl shadow-indigo-950/60 transition hover:bg-indigo-500"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            이 내용 추가 질문
+            {tr.askAboutThis}
           </button>
         </div>
       )}
@@ -1074,7 +1076,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           <div className="mb-1.5 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-300">
               <Bookmark className="h-3.5 w-3.5" />
-              주석 [^{activeFootnote.key}]
+              {tr.wsFootnote(activeFootnote.key)}
             </div>
             <button
               type="button"

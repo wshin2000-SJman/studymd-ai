@@ -1,3 +1,4 @@
+import { getLang, t } from '../i18n/index.ts';
 import type {
   AppSettings,
   LibraryStats,
@@ -15,11 +16,6 @@ const SSE_IDLE_TIMEOUT_MS = 90_000;
 // Rename/move and folder delete may move many files (and chat assets) on a slow disk.
 const PATH_OP_TIMEOUT_MS = 60_000;
 
-const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
-const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
-const HTTP_5XX_MSG = '서버 오류가 발생했습니다.';
-
-const RELAUNCH_MESSAGE = '연결이 끊겼습니다. 앱 아이콘으로 다시 열어 주세요.';
 
 /** Error from the local server, with the HTTP status (0 = no response). */
 class ApiError extends Error {
@@ -67,6 +63,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   if (token) {
     headers.set('X-StudyMD-Token', token);
   }
+  headers.set('X-MTL-Lang', getLang());
   let res = await fetch(path, { ...init, headers });
 
   // Auto-recover once on 401 (e.g., local backend restarted with a fresh session token)
@@ -76,6 +73,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
     if (freshToken) {
       const retryHeaders = new Headers(init.headers);
       retryHeaders.set('X-StudyMD-Token', freshToken);
+      retryHeaders.set('X-MTL-Lang', getLang());
       res = await fetch(path, { ...init, headers: retryHeaders });
     }
   }
@@ -83,15 +81,15 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
 }
 
 async function errorDetail(res: Response): Promise<string> {
-  if (res.status === 401) return RELAUNCH_MESSAGE;
+  if (res.status === 401) return t().relaunchMsg;
   try {
     const data = await res.json();
     if (data && typeof data.detail === 'string' && data.detail) return data.detail;
   } catch {
     // not JSON (e.g. a plain-text rejection): fall through to a friendly message
   }
-  if (res.status === 413) return HTTP_413_MSG;
-  if (res.status >= 500) return HTTP_5XX_MSG;
+  if (res.status === 413) return t().http413Msg;
+  if (res.status >= 500) return t().http5xxMsg;
   return `HTTP ${res.status}`;
 }
 
@@ -105,7 +103,7 @@ async function handleJson<T>(res: Response): Promise<T> {
 /**
  * Runs `run` with a signal that aborts on the caller's signal or after `ms`.
  * The whole call (token, request and body) is raced against the abort, so a
- * hung server cannot hang the UI. Timeout => ApiError(TIMEOUT_MSG, 0);
+ * hung server cannot hang the UI. Timeout => ApiError(t().timeoutMsg, 0);
  * a caller abort => the usual AbortError.
  */
 async function withTimeout<T>(
@@ -125,7 +123,7 @@ async function withTimeout<T>(
   let removeAbortWait = () => {};
   const aborted = new Promise<never>((_, reject) => {
     const fail = () =>
-      reject(timedOut ? new ApiError(TIMEOUT_MSG, 0) : new DOMException('Aborted', 'AbortError'));
+      reject(timedOut ? new ApiError(t().timeoutMsg, 0) : new DOMException('Aborted', 'AbortError'));
     if (controller.signal.aborted) fail();
     else {
       controller.signal.addEventListener('abort', fail, { once: true });
@@ -136,7 +134,7 @@ async function withTimeout<T>(
   try {
     return await Promise.race([run(controller.signal), aborted]);
   } catch (err) {
-    if (timedOut) throw new ApiError(TIMEOUT_MSG, 0);
+    if (timedOut) throw new ApiError(t().timeoutMsg, 0);
     throw err;
   } finally {
     clearTimeout(timer);
@@ -366,7 +364,7 @@ async function streamSse(
   const complete = () => finish(() => cb.onDone());
   // After the stream stopped early, decide between user abort, timeout and a real error.
   const endEarly = (msg: string) => {
-    if (timedOut) fail(TIMEOUT_MSG);
+    if (timedOut) fail(t().timeoutMsg);
     else if (controller.signal.aborted) complete();
     else fail(msg);
   };
@@ -380,7 +378,7 @@ async function streamSse(
     } else if (e.type === 'status' && typeof e.message === 'string') {
       cb.onStatus?.(e.message);
     } else if (e.type === 'error') {
-      fail(typeof e.message === 'string' && e.message ? e.message : 'AI 응답 중 오류가 발생했습니다.');
+      fail(typeof e.message === 'string' && e.message ? e.message : t().aiResponseError);
       return true;
     } else if (e.type === 'done') {
       complete();
@@ -402,7 +400,7 @@ async function streamSse(
         })
       );
     } catch (err) {
-      endEarly((err as Error).message || '서버에 연결할 수 없습니다.');
+      endEarly((err as Error).message || t().serverUnreachable);
       return;
     }
     if (!res.ok) {
@@ -414,7 +412,7 @@ async function streamSse(
     }
     reader = res.body?.getReader() ?? null;
     if (!reader) {
-      fail('스트리밍 응답을 읽을 수 없습니다.');
+      fail(t().streamUnreadable);
       return;
     }
     if (controller.signal.aborted) {
@@ -430,7 +428,7 @@ async function streamSse(
       try {
         chunk = await reader.read();
       } catch (err) {
-        endEarly((err as Error).message || '스트리밍 연결 오류');
+        endEarly((err as Error).message || t().streamConnError);
         return;
       }
       if (controller.signal.aborted) {
@@ -448,18 +446,18 @@ async function streamSse(
         if (dispatch(evt)) return;
       }
       if (eof) {
-        fail('응답 스트림이 완료되기 전에 연결이 끊겼습니다.');
+        fail(t().streamDropped);
         return;
       }
       if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-        fail('스트리밍 응답 버퍼 한도를 초과했습니다.');
+        fail(t().streamBufferExceeded);
         return;
       }
     }
   } catch (err) {
     // A callback threw. Report it once; if a final callback already ran, let it surface.
     if (finished) throw err;
-    fail((err as Error)?.message || '스트리밍 처리 중 오류가 발생했습니다.');
+    fail((err as Error)?.message || t().streamProcessError);
   } finally {
     clearTimeout(timer);
     callerSignal?.removeEventListener('abort', stop);

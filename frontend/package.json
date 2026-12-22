@@ -2,6 +2,7 @@
   "name": "my-tiny-library-frontend",
   "private": true,
   "version": "1.0.4",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",

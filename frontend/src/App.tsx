@@ -51,6 +51,8 @@ import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
+import { useT, useLang } from './i18n/useT';
+import { setLang, t } from './i18n/index';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
@@ -86,6 +88,8 @@ type ConflictChoice = 'overwrite' | 'reload' | 'cancel';
 type SaveOptions = { force?: boolean; manual?: boolean };
 
 export default function App() {
+  const lang = useLang();
+  const tr = useT();
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [notesTruncated, setNotesTruncated] = useState(false);
@@ -190,7 +194,7 @@ export default function App() {
       setSettings(loaded);
       if (loaded.settings_reset_backup) {
         setStickyNotice(
-          `설정 파일이 손상되어 초기화했습니다. 예전 설정은 ${loaded.settings_reset_backup} 에 백업해 두었습니다.`
+          t().settingsResetNotice(loaded.settings_reset_backup)
         );
       }
     },
@@ -304,7 +308,7 @@ export default function App() {
         return { data, signal: controller.signal };
       } catch (err) {
         if ((err as Error).name === 'AbortError') return null;
-        showToast(`노트 불러오기 실패: ${(err as Error).message}`);
+        showToast(t().loadNoteFailed((err as Error).message));
         return null;
       }
     },
@@ -342,7 +346,7 @@ export default function App() {
     setNotes(info.notes);
     setNotesTruncated(info.truncated);
     if (info.truncated && !notesTruncatedRef.current) {
-      showToast('노트가 너무 많아 일부만 보여 줍니다.');
+      showToast(t().tooManyNotes);
     }
     notesTruncatedRef.current = info.truncated;
     return info.notes;
@@ -368,13 +372,13 @@ export default function App() {
   useEffect(() => {
     getSettings()
       .then(applyLoadedSettings)
-      .catch((err) => showToast(`설정 불러오기 실패: ${(err as Error).message}`));
+      .catch((err) => showToast(t().loadSettingsFailed((err as Error).message)));
 
     (async () => {
       try {
         await refreshNotes(true);
       } catch (err) {
-        showToast(`노트 목록 불러오기 실패: ${(err as Error).message}`);
+        showToast(t().loadNoteListFailed((err as Error).message));
       }
     })();
 
@@ -497,7 +501,7 @@ export default function App() {
 
       if (result !== 'failed') return result;
       const status = getErrorStatus(failure);
-      const message = (failure as Error).message || '알 수 없는 오류';
+      const message = (failure as Error).message || t().unknownError;
 
       if (status === 409) {
         setBlocked(failedPath);
@@ -509,13 +513,13 @@ export default function App() {
         if (choice === 'reload') {
           return (await loadNoteByPath(failedPath)) ? 'saved' : 'failed';
         }
-        showToast('저장하지 않았습니다. 준비되면 Ctrl+S로 다시 저장해 주세요.');
+        showToast(t().notSavedRetryToast);
         return 'failed';
       }
       if (status === 404) {
         setBlocked(failedPath);
         showToast(
-          '노트 파일을 찾을 수 없어 저장하지 못했습니다. 다른 곳에서 지워졌거나 옮겨졌을 수 있습니다. 지금 내용은 화면에 남아 있으니 필요하면 복사해 두세요.'
+          t().noteFileMissing
         );
         return 'failed';
       }
@@ -523,8 +527,8 @@ export default function App() {
         // 503 (settings busy) and 401 (relaunch) already say what to do.
         showToast(
           status === 503 || status === 401
-            ? `저장 실패: ${message}`
-            : `저장 실패: ${message} (잠시 후 자동으로 다시 시도합니다)`
+            ? t().saveFailed(message)
+            : t().saveFailedRetrying(message)
         );
       }
       setSaveErrorCount((c) => c + 1);
@@ -603,7 +607,7 @@ export default function App() {
     // unsaved text: don't leave, or that text would be dropped.
     if (result === 'skipped' && hasUnsavedEdits()) return 'stay';
     if (result !== 'failed') return 'ok';
-    return window.confirm('저장에 실패했습니다. 저장하지 않고 계속할까요?') ? 'discard' : 'stay';
+    return window.confirm(t().confirmDiscardAfterSaveFail) ? 'discard' : 'stay';
   }, [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, saveQueue]);
 
   /** Returns false when the user wants to stay on the open note. */
@@ -642,9 +646,9 @@ export default function App() {
         showLoadedNote(created);
         await refreshNotes(false);
         setMobileTab('note');
-        showToast(`'${created.name}.md' 노트를 생성했습니다.`);
+        showToast(t().noteCreated(created.name));
       } catch (err) {
-        showToast(`생성 실패: ${(err as Error).message}`);
+        showToast(t().createFailed((err as Error).message));
       }
     },
     [ensureSavedBeforeLeave, refreshNotes, showLoadedNote, showToast]
@@ -709,11 +713,11 @@ export default function App() {
         forgetLastNote((p) => p === notePath);
         showToast(
           deleted?.moved_to_trash
-            ? '노트를 삭제했습니다. (노트 폴더 안 .trash 폴더에 보관됩니다)'
-            : '노트를 삭제했습니다.'
+            ? t().noteDeletedToTrash
+            : t().noteDeleted
         );
       } catch (err) {
-        showToast(`삭제 실패: ${(err as Error).message}`);
+        showToast(t().deleteFailed((err as Error).message));
       }
     },
     [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, hasUnsavedEdits, loadNoteByPath, saveQueue, showToast, withPathOp]
@@ -724,9 +728,9 @@ export default function App() {
       try {
         await createFolder(folderPath);
         await refreshNotes(false);
-        showToast(`'${folderPath}' 폴더를 생성했습니다.`);
+        showToast(t().folderCreated(folderPath));
       } catch (err) {
-        showToast(`폴더 생성 실패: ${(err as Error).message}`);
+        showToast(t().folderCreateFailed((err as Error).message));
       }
     },
     [refreshNotes, showToast]
@@ -735,8 +739,8 @@ export default function App() {
   const handleDeleteFolder = useCallback(
     async (folderPath: string, hasChildren: boolean) => {
       const msg = hasChildren
-        ? `'${folderPath}' 폴더와 안의 모든 노트를 함께 삭제할까요?`
-        : `'${folderPath}' 폴더를 삭제할까요?`;
+        ? t().confirmDeleteFolderWithNotes(folderPath)
+        : t().confirmDeleteFolder(folderPath);
       if (!window.confirm(msg)) return;
       const activeAtStart = activeNotePathRef.current;
       const affectsActive = Boolean(
@@ -780,11 +784,11 @@ export default function App() {
         forgetLastNote((p) => p === folderPath || p.startsWith(`${folderPath}/`));
         showToast(
           deleted?.moved_to_trash
-            ? `'${folderPath}' 폴더를 삭제했습니다. (노트 폴더 안 .trash 폴더에 보관됩니다)`
-            : `'${folderPath}' 폴더를 삭제했습니다.`
+            ? t().folderDeletedToTrash(folderPath)
+            : t().folderDeleted(folderPath)
         );
       } catch (err) {
-        showToast(`폴더 삭제 실패: ${(err as Error).message}`);
+        showToast(t().folderDeleteFailed((err as Error).message));
       }
     },
     [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, hasUnsavedEdits, loadNoteByPath, saveQueue, showToast, withPathOp]
@@ -824,9 +828,9 @@ export default function App() {
       try {
         const renamed = await renameOrMove(oldPath, newName);
         await refreshNotes(false).catch(() => undefined);
-        showToast(`노트 이름을 '${renamed.name}.md'(으)로 변경했습니다.`);
+        showToast(t().noteRenamed(renamed.name));
       } catch (err) {
-        showToast(`이름 변경 실패: ${(err as Error).message}`);
+        showToast(t().renameFailed((err as Error).message));
       }
     },
     [refreshNotes, renameOrMove, showToast]
@@ -845,11 +849,11 @@ export default function App() {
         await refreshNotes(false).catch(() => undefined);
         showToast(
           targetFolder
-            ? `'${moved.name}' 노트를 '${targetFolder}' 폴더로 이동했습니다.`
-            : `'${moved.name}' 노트를 최상위 폴더로 이동했습니다.`
+            ? t().noteMovedToFolder(moved.name, targetFolder)
+            : t().noteMovedToRoot(moved.name)
         );
       } catch (err) {
-        showToast(`이동 실패: ${(err as Error).message}`);
+        showToast(t().moveFailed((err as Error).message));
       }
     },
     [refreshNotes, renameOrMove, showToast]
@@ -867,7 +871,7 @@ export default function App() {
   const handleAppendToNote = useCallback(
     async (snippet: string) => {
       if (!activeNotePathRef.current) {
-        showToast('먼저 왼쪽에서 노트를 선택하거나 생성해 주세요.');
+        showToast(t().selectNoteFirst);
         return;
       }
       const base = contentRef.current.replace(/\s+$/, '');
@@ -876,8 +880,8 @@ export default function App() {
       const result = await handleSaveNote(next);
       showToast(
         result === 'saved'
-          ? '선택한 내용을 마크다운 노트에 추가했습니다.'
-          : '노트에 추가했지만 아직 저장되지 않았습니다.'
+          ? t().appendedSaved
+          : t().appendedUnsaved
       );
     },
     [handleSaveNote, showToast, updateContent]
@@ -895,10 +899,10 @@ export default function App() {
       );
       if (!result.located) {
         const append = window.confirm(
-          '선택한 구절을 노트에서 찾지 못했습니다. (그 사이 내용이 바뀌었을 수 있습니다)\n\n답변을 노트 맨 끝에 추가할까요?'
+          t().followUpNotFoundConfirm
         );
         if (!append) {
-          showToast('노트에 넣지 않았습니다. 답변은 창에 그대로 남아 있습니다.');
+          showToast(t().followUpNotInserted);
           return; // keep the dialog open so the answer isn't lost
         }
         result = applyFollowUpToMarkdown(
@@ -913,20 +917,22 @@ export default function App() {
       updateContent(result.updatedMarkdown);
       setFollowUpSelection(null);
       const saved = await handleSaveNote(result.updatedMarkdown);
-      const done =
+      const ok = saved === 'saved';
+      const msgs = t();
+      showToast(
         mode === 'footnote'
-          ? `주석 [^${result.footnoteNumber}]을(를) 노트에 추가했습니다.`
+          ? (ok ? msgs.footnoteAdded : msgs.footnoteAddedUnsaved)(result.footnoteNumber as number)
           : result.located
-            ? '추가 질문 답변을 선택한 위치 아래에 삽입했습니다.'
-            : '추가 질문 답변을 노트 맨 끝에 추가했습니다.';
-      showToast(saved === 'saved' ? done : `${done.replace(/했습니다\.$/, '했지만')} 아직 저장되지 않았습니다.`);
+            ? ok ? msgs.followUpBelowDone : msgs.followUpBelowUnsaved
+            : ok ? msgs.followUpEndDone : msgs.followUpEndUnsaved
+      );
     },
     [followUpSelection, handleSaveNote, showToast, updateContent]
   );
 
   const handleRefreshNotes = useCallback(() => {
     refreshNotes(false).catch((err) =>
-      showToast(`노트 목록 불러오기 실패: ${(err as Error).message}`)
+      showToast(t().loadNoteListFailed((err as Error).message))
     );
   }, [refreshNotes, showToast]);
 
@@ -936,7 +942,7 @@ export default function App() {
   }, []);
 
   const handleCreateFirstNote = useCallback(() => {
-    void handleCreateNote('새 노트');
+    void handleCreateNote(t().newNoteName);
   }, [handleCreateNote]);
 
   const handleSaveCurrent = useCallback(() => {
@@ -955,14 +961,14 @@ export default function App() {
     setFollowUpSelection(null);
     if (!shown) {
       // Never got on screen (e.g. its code could not be loaded).
-      showToast('이어서 묻기 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.');
+      showToast(t().followUpOpenFailed);
       return;
     }
     // The note itself is untouched; only the dialog's own unsent answer is lost.
     showToast(
       shown.hasAnswer
-        ? '이어서 묻기 창에 오류가 생겼습니다. 다시 열어 주세요. 노트는 그대로이며, 노트에 넣지 않은 답은 사라졌습니다.'
-        : '이어서 묻기 창에 오류가 생겼습니다. 다시 열어 주세요.'
+        ? t().followUpCrashedLost
+        : t().followUpCrashed
     );
   }, [showToast]);
 
@@ -976,7 +982,7 @@ export default function App() {
       try {
         applyLoadedSettings(await getSettings());
       } catch (err) {
-        showToast(`설정을 불러오지 못해 기본값으로 엽니다: ${(err as Error).message}`);
+        showToast(t().settingsLoadFailedDefaults((err as Error).message));
       }
     }
     setShowSettings(true);
@@ -994,7 +1000,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowLeftPane((v) => !v)}
-            title="목차/노트 사이드바 토글"
+            title={tr.toggleSidebarTitle}
             className="hidden rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 md:inline-flex"
           >
             <PanelLeft className="h-4 w-4" />
@@ -1002,7 +1008,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowAbout(true)}
-            title="My Tiny Library 정보 보기"
+            title={tr.aboutTitle}
             className="flex items-center gap-2.5 rounded-lg px-1.5 py-1 text-left transition hover:bg-slate-800/70"
           >
             <img
@@ -1020,16 +1026,27 @@ export default function App() {
           <LibraryRankBadge stats={libraryStats} />
           <button
             type="button"
+            onClick={() => setLang(lang === 'ko' ? 'en' : 'ko')}
+            title={tr.langToggleTitle}
+            aria-label={tr.langToggleAria}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-400 transition hover:border-indigo-500 hover:text-white"
+          >
+            <span className={lang === 'ko' ? 'font-bold text-indigo-400' : ''}>한</span>
+            <span>/</span>
+            <span className={lang === 'en' ? 'font-bold text-indigo-400' : ''}>EN</span>
+          </button>
+          <button
+            type="button"
             onClick={handleOpenSettings}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-indigo-500 hover:text-white"
           >
             <Settings className="h-3.5 w-3.5 text-indigo-400" />
-            <span className="hidden sm:inline">API 키 / 설정</span>
+            <span className="hidden sm:inline">{tr.settingsButton}</span>
           </button>
           <button
             type="button"
             onClick={() => setShowRightPane((v) => !v)}
-            title="AI 채팅창 토글"
+            title={tr.toggleChatTitle}
             className="hidden rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 md:inline-flex"
           >
             <PanelRight className="h-4 w-4" />
@@ -1074,8 +1091,8 @@ export default function App() {
           } min-w-0 flex-1 md:flex`}
         >
           <ErrorBoundary
-            title="노트 화면을 표시하지 못했습니다."
-            description="노트를 표시하는 중 예기치 않은 오류가 발생했습니다."
+            title={tr.noteRenderFailedTitle}
+            description={tr.noteRenderFailedDesc}
             resetKey={activeNotePath}
             onError={retryEditorLoad}
           >
@@ -1084,9 +1101,9 @@ export default function App() {
               editorKey={noteSessionKey}
               saveProblem={
                 saveBlocked
-                  ? '저장 안 됨 · Ctrl+S로 다시 저장'
+                  ? tr.saveProblemBlocked
                   : saveErrorCount > 0
-                    ? '저장 실패 · 다시 시도 중'
+                    ? tr.saveProblemRetrying
                     : null
               }
               noteName={activeNoteName}
@@ -1138,7 +1155,7 @@ export default function App() {
           }`}
         >
           <ListTree className="h-4 w-4" />
-          목차/노트
+          {tr.tabSidebar}
         </button>
         <button
           type="button"
@@ -1148,7 +1165,7 @@ export default function App() {
           }`}
         >
           <FileText className="h-4 w-4" />
-          마크다운
+          {tr.tabNote}
         </button>
         <button
           type="button"
@@ -1158,7 +1175,7 @@ export default function App() {
           }`}
         >
           <MessageSquare className="h-4 w-4" />
-          AI 채팅
+          {tr.tabChat}
         </button>
       </nav>
 
@@ -1192,7 +1209,7 @@ export default function App() {
       {showSettings && (
         <ErrorBoundary
           fallback={() => null}
-          onError={() => { SettingsModal.retryAfterFailure(); setShowSettings(false); showToast('설정 창을 열지 못했습니다. 잠시 뒤 다시 눌러 주세요.'); }}
+          onError={() => { SettingsModal.retryAfterFailure(); setShowSettings(false); showToast(t().settingsOpenFailed); }}
         >
         <Suspense fallback={null}>
           <SettingsModal
@@ -1212,10 +1229,10 @@ export default function App() {
                   await refreshNotes(!activeNotePathRef.current);
                 }
               } catch (err) {
-                showToast(`노트 목록 불러오기 실패: ${(err as Error).message}`);
+                showToast(t().loadNoteListFailed((err as Error).message));
                 return;
               }
-              showToast(`설정이 저장되었습니다 (${updated.model})`);
+              showToast(t().settingsSaved(updated.model));
             }}
           />
         </Suspense>
@@ -1231,10 +1248,10 @@ export default function App() {
         >
           <div className="w-full max-w-md rounded-xl border border-amber-500/40 bg-slate-900 p-5 shadow-2xl">
             <h2 className="mb-2 text-sm font-semibold text-amber-300">
-              다른 프로그램에서 이 노트가 바뀌었습니다.
+              {tr.conflictTitle}
             </h2>
             <p className="mb-4 text-xs leading-relaxed text-slate-300">
-              '{activeNoteName}.md' 파일이 이 앱 밖에서 수정되었습니다. 어느 쪽 내용을 남길지 골라 주세요.
+              {tr.conflictBody(activeNoteName)}
             </p>
             <div className="flex flex-wrap justify-end gap-2">
               <button
@@ -1242,21 +1259,21 @@ export default function App() {
                 onClick={() => resolveConflict('cancel')}
                 className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-400 hover:bg-slate-800"
               >
-                나중에
+                {tr.conflictLater}
               </button>
               <button
                 type="button"
                 onClick={() => resolveConflict('reload')}
                 className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
               >
-                다시 불러오기
+                {tr.conflictReload}
               </button>
               <button
                 type="button"
                 onClick={() => resolveConflict('overwrite')}
                 className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
               >
-                내 내용으로 덮어쓰기
+                {tr.conflictOverwrite}
               </button>
             </div>
           </div>
@@ -1265,7 +1282,7 @@ export default function App() {
 
       {serverGone && (
         <div className="fixed inset-x-0 top-0 z-[60] bg-rose-700 px-4 py-2 text-center text-sm font-medium text-white shadow-lg">
-          앱이 종료되어 연결이 끊겼습니다. 저장되지 않은 내용은 복사해 두고, My Tiny Library를 다시 실행해 주세요.
+          {tr.serverGone}
         </div>
       )}
 
@@ -1281,7 +1298,7 @@ export default function App() {
             onClick={() => setStickyNotice(null)}
             className="shrink-0 rounded-md border border-slate-600 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
           >
-            닫기
+            {tr.close}
           </button>
         </div>
       )}

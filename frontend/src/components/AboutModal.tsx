@@ -1,12 +1,14 @@
 import React, { useEffect } from 'react';
 import { X, ExternalLink, User, Globe } from 'lucide-react';
 import logo192 from '../assets/logo-192.png';
+import { useT } from '../i18n/useT.ts';
 
 interface AboutModalProps {
   onClose: () => void;
 }
 
 export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
+  const tr = useT();
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -29,7 +31,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
         <button
           type="button"
           onClick={onClose}
-          title="닫기"
+          title={tr.aboutClose}
           className="absolute right-3.5 top-3.5 rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
         >
           <X className="h-4 w-4" />
@@ -49,7 +51,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           My Tiny <span className="text-indigo-400">Library</span>
         </h2>
         <p className="mt-1 text-xs text-slate-400">
-          AI 사서와 함께 나만의 지식을 쌓아가는 마크다운 도서관
+          {tr.aboutTagline}
         </p>
 
         {/* Creator Info Card */}
@@ -57,7 +59,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-slate-400">
               <User className="h-3.5 w-3.5 text-indigo-400" />
-              제작자
+              {tr.aboutCreator}
             </span>
             <span className="font-semibold text-slate-100">Wonseup Shin</span>
           </div>
@@ -67,7 +69,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-slate-400">
               <Globe className="h-3.5 w-3.5 text-indigo-400" />
-              홈페이지
+              {tr.aboutHomepage}
             </span>
             <a
               href="https://wsshin.vercel.app/"
@@ -86,7 +88,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           onClick={onClose}
           className="mt-5 w-full rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
         >
-          닫기
+          {tr.aboutClose}
         </button>
       </div>
     </div>

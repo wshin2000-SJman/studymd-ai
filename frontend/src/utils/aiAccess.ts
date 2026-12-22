@@ -1,12 +1,15 @@
 // Pure rules for "free key" and "web search support". No React / DOM so node:test can import it.
 // Mirrors rust-server/src/llm.rs (route_model, provider_label).
 import type { AppSettings } from '../types';
+import { t } from '../i18n/index.ts';
 
-export const FREE_BLOCK_MSG =
-  "무료 API에서는 웹 검색을 쓸 수 없습니다. 설정에서 '무료 키' 표시를 끄거나 유료 키를 쓰세요.";
+// Messages are resolved at call time (never cached) so a language switch applies at once.
+export function freeBlockMsg(): string {
+  return t().freeBlockMsg;
+}
 
-export function UNSUPPORTED_MSG(label: string): string {
-  return `지금 고른 AI(${label})는 이 앱에서 웹 검색을 지원하지 않습니다.`;
+export function unsupportedMsg(label: string): string {
+  return t().unsupportedMsg(label);
 }
 
 const PREFIX_TABLE: [string, string][] = [
@@ -26,7 +29,7 @@ const LABELS: Record<string, string> = {
 };
 
 export function providerLabel(provider: string): string {
-  return LABELS[provider] ?? '사용자 지정';
+  return LABELS[provider] ?? t().customProvider;
 }
 
 export function effectiveProvider(model: string, selected: string): string {
@@ -57,12 +60,25 @@ export function isFreeTarget(settings: AppSettings, model: string): boolean {
   return stripPrefix(model, provider).toLowerCase().endsWith(':free');
 }
 
-export function webSearchBlockReason(settings: AppSettings, model: string): string | null {
+/** Why web search is blocked, as a code (never compare message text). */
+export type WebSearchBlock = { code: 'unsupported'; label: string } | { code: 'free' };
+
+export function webSearchBlock(settings: AppSettings, model: string): WebSearchBlock | null {
   const provider = effectiveProvider(model, settings.provider);
   const supported = settings.web_search_providers ?? [];
-  if (!supported.includes(provider)) return UNSUPPORTED_MSG(providerLabel(provider));
-  if (isFreeTarget(settings, model)) return FREE_BLOCK_MSG;
+  if (!supported.includes(provider)) return { code: 'unsupported', label: providerLabel(provider) };
+  if (isFreeTarget(settings, model)) return { code: 'free' };
   return null;
+}
+
+/** Message for a block code, in the current language (call at display time). */
+export function webSearchBlockMessage(block: WebSearchBlock): string {
+  return block.code === 'free' ? freeBlockMsg() : unsupportedMsg(block.label);
+}
+
+export function webSearchBlockReason(settings: AppSettings, model: string): string | null {
+  const block = webSearchBlock(settings, model);
+  return block === null ? null : webSearchBlockMessage(block);
 }
 
 export function isPaidOnly(settings: AppSettings, model: string): boolean {
@@ -81,13 +97,13 @@ export function hasPaidOnlyInfo(settings: AppSettings, provider: string): boolea
   return (settings.paid_only_models ?? []).some((x) => x.toLowerCase().startsWith(prefix));
 }
 
-/** (Does nothing until the real settings are loaded.) When the web-search switch is on but the model/settings now block it: turn it off, and toast the reason unless it was just shown. */
+/** (Does nothing until the real settings are loaded.) When the web-search switch is on but the model/settings now block it: turn it off, and return the block key to toast (null when it was just shown; `key` is a code, never translated text) unless it was just shown. */
 export function webSearchAutoOff(
   on: boolean,
-  reason: string | null,
+  key: string | null,
   lastToasted: string | null,
   loaded = true
 ): { turnOff: boolean; toast: string | null } {
-  if (!loaded || !on || reason === null) return { turnOff: false, toast: null };
-  return { turnOff: true, toast: reason === lastToasted ? null : reason };
+  if (!loaded || !on || key === null) return { turnOff: false, toast: null };
+  return { turnOff: true, toast: key === lastToasted ? null : key };
 }

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  FREE_BLOCK_MSG,
-  UNSUPPORTED_MSG,
+  freeBlockMsg,
+  unsupportedMsg,
   effectiveProvider,
   isFreeTarget,
   hasPaidOnlyInfo,
@@ -46,23 +46,23 @@ test('isFreeTarget routes by prefix', () => {
 
 test('webSearchBlockReason', () => {
   const old = mk({ provider: 'openai' });
-  assert.equal(webSearchBlockReason(old, 'gpt-x'), UNSUPPORTED_MSG('OpenAI'));
-  assert.equal(webSearchBlockReason(mk(), 'gemini-3.8-flash'), UNSUPPORTED_MSG('Gemini'));
+  assert.equal(webSearchBlockReason(old, 'gpt-x'), unsupportedMsg('OpenAI'));
+  assert.equal(webSearchBlockReason(mk(), 'gemini-3.8-flash'), unsupportedMsg('Gemini'));
   const wsp = ['gemini', 'anthropic', 'openrouter'];
   assert.equal(
     webSearchBlockReason(mk({ web_search_providers: wsp, free_keys: { gemini: true } }), 'gemini-3.8-flash'),
-    FREE_BLOCK_MSG
+    freeBlockMsg()
   );
   assert.equal(webSearchBlockReason(mk({ web_search_providers: wsp }), 'gemini-3.8-flash'), null);
   assert.equal(
     webSearchBlockReason(mk({ provider: 'ollama', web_search_providers: wsp }), 'llama'),
-    UNSUPPORTED_MSG('Ollama')
+    unsupportedMsg('Ollama')
   );
   assert.equal(
     webSearchBlockReason(mk({ provider: 'custom', web_search_providers: wsp }), 'm'),
-    UNSUPPORTED_MSG('사용자 지정')
+    unsupportedMsg('사용자 지정')
   );
-  assert.equal(UNSUPPORTED_MSG('Claude'), '지금 고른 AI(Claude)는 이 앱에서 웹 검색을 지원하지 않습니다.');
+  assert.equal(unsupportedMsg('Claude'), '지금 고른 AI(Claude)는 이 앱에서 웹 검색을 지원하지 않습니다.');
 });
 
 test('isPaidOnly', () => {
@@ -84,19 +84,19 @@ test('hasPaidOnlyInfo is per provider', () => {
 });
 
 test('webSearchAutoOff: only when switch is on and blocked; same reason toasts once', () => {
-  assert.deepEqual(webSearchAutoOff(false, FREE_BLOCK_MSG, null), { turnOff: false, toast: null });
+  assert.deepEqual(webSearchAutoOff(false, freeBlockMsg(), null), { turnOff: false, toast: null });
   assert.deepEqual(webSearchAutoOff(true, null, null), { turnOff: false, toast: null });
-  assert.deepEqual(webSearchAutoOff(true, FREE_BLOCK_MSG, null), { turnOff: true, toast: FREE_BLOCK_MSG });
-  assert.deepEqual(webSearchAutoOff(true, FREE_BLOCK_MSG, FREE_BLOCK_MSG), { turnOff: true, toast: null });
+  assert.deepEqual(webSearchAutoOff(true, freeBlockMsg(), null), { turnOff: true, toast: freeBlockMsg() });
+  assert.deepEqual(webSearchAutoOff(true, freeBlockMsg(), freeBlockMsg()), { turnOff: true, toast: null });
 });
 
 test('webSearchAutoOff: does nothing before settings are loaded', () => {
-  assert.deepEqual(webSearchAutoOff(true, UNSUPPORTED_MSG('Gemini'), null, false), {
+  assert.deepEqual(webSearchAutoOff(true, unsupportedMsg('Gemini'), null, false), {
     turnOff: false,
     toast: null,
   });
-  assert.deepEqual(webSearchAutoOff(true, UNSUPPORTED_MSG('Gemini'), null, true), {
+  assert.deepEqual(webSearchAutoOff(true, unsupportedMsg('Gemini'), null, true), {
     turnOff: true,
-    toast: UNSUPPORTED_MSG('Gemini'),
+    toast: unsupportedMsg('Gemini'),
   });
 });

@@ -4,7 +4,7 @@ import {
   useImperativeHandle,
   useRef,
 } from 'react';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -42,6 +42,8 @@ import {
   findPrevious,
 } from '@codemirror/search';
 import { tags as t } from '@lezer/highlight';
+import { getLang, t as tr, type Lang } from '../i18n/index.ts';
+import { useLang } from '../i18n/useT.ts';
 
 export interface CursorStatus {
   line: number;
@@ -98,7 +100,8 @@ const markdownHighlightStyle = HighlightStyle.define([
   { tag: t.number, color: '#fbbf24' },
 ]);
 
-const koreanPhrases = EditorState.phrases.of({
+// CodeMirror's built-in search panel is English; Korean gets these phrases, English keeps the defaults.
+const KOREAN_PHRASES = {
   Find: '찾기',
   Replace: '바꾸기',
   next: '다음',
@@ -120,7 +123,11 @@ const koreanPhrases = EditorState.phrases.of({
   'Unfolded lines': '펼쳐진 줄',
   'Fold line': '접기',
   'Unfold line': '펼치기',
-});
+};
+
+function searchPhrases(lang: Lang) {
+  return EditorState.phrases.of(lang === 'ko' ? KOREAN_PHRASES : {});
+}
 
 const editorTheme = EditorView.theme({
   '&': {
@@ -221,7 +228,7 @@ function runFormat(
   view: EditorView,
   prefix: string,
   suffix = '',
-  placeholderText = '텍스트',
+  placeholderText = tr().editorText,
   linePrefix = false
 ) {
   const { state } = view;
@@ -312,6 +319,9 @@ function runFormat(
 export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorProps>(
   ({ value, onChange, onFocus, onCursorChange, onScrollFraction, onPasteImage }, ref) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
+    const phrasesCompartmentRef = useRef(new Compartment());
+    const placeholderCompartmentRef = useRef(new Compartment());
+    const lang = useLang();
     const viewRef = useRef<EditorView | null>(null);
     const onChangeRef = useRef(onChange);
     const onFocusRef = useRef(onFocus);
@@ -338,21 +348,21 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         {
           key: 'Mod-b',
           run: (view) => {
-            runFormat(view, '**', '**', '굵은 텍스트');
+            runFormat(view, '**', '**', tr().editorBoldText);
             return true;
           },
         },
         {
           key: 'Mod-i',
           run: (view) => {
-            runFormat(view, '*', '*', '기울임');
+            runFormat(view, '*', '*', tr().editorItalicText);
             return true;
           },
         },
         {
           key: 'Mod-k',
           run: (view) => {
-            runFormat(view, '[', '](https://)', '링크 텍스트');
+            runFormat(view, '[', '](https://)', tr().editorLinkText);
             return true;
           },
         },
@@ -366,7 +376,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         {
           key: 'Mod-Shift-x',
           run: (view) => {
-            runFormat(view, '~~', '~~', '취소선');
+            runFormat(view, '~~', '~~', tr().editorStrikeText);
             return true;
           },
         },
@@ -378,7 +388,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         {
           key: 'Mod-Shift-h',
           run: (view) => {
-            runFormat(view, '==', '==', '형광펜 강조');
+            runFormat(view, '==', '==', tr().editorHighlightText);
             return true;
           },
         },
@@ -456,9 +466,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           EditorView.lineWrapping,
           markdown({ base: markdownLanguage }),
           syntaxHighlighting(markdownHighlightStyle),
-          koreanPhrases,
+          phrasesCompartmentRef.current.of(searchPhrases(getLang())),
           editorTheme,
-          cmPlaceholder('# 제목을 입력하고 마크다운으로 공부 내용을 정리해 보세요...'),
+          placeholderCompartmentRef.current.of(cmPlaceholder(tr().editorPlaceholder)),
           customShortcuts,
           keymap.of([
             ...closeBracketsKeymap,
@@ -513,6 +523,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     const syncExternalValueRef = useRef(syncExternalValue);
     syncExternalValueRef.current = syncExternalValue;
 
+    // Switch the search-panel wording and the empty-note hint when the language changes.
+    useEffect(() => {
+      viewRef.current?.dispatch({
+        effects: [
+          phrasesCompartmentRef.current.reconfigure(searchPhrases(lang)),
+          placeholderCompartmentRef.current.reconfigure(cmPlaceholder(tr().editorPlaceholder)),
+        ],
+      });
+    }, [lang]);
+
     useEffect(() => {
       syncExternalValue();
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -521,7 +541,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     useImperativeHandle(
       ref,
       () => ({
-        applyFormat: (prefix, suffix = '', placeholderText = '텍스트', linePrefix = false) => {
+        applyFormat: (prefix, suffix = '', placeholderText = tr().editorText, linePrefix = false) => {
           const view = viewRef.current;
           if (!view) return;
           runFormat(view, prefix, suffix, placeholderText, linePrefix);

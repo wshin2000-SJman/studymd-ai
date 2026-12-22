@@ -1,3 +1,5 @@
+[한국어](README.md) | [English](README.en.md)
+
 <div align="center">
   <img src="frontend/public/icon-512.png" alt="My Tiny Library 마스코트" width="168" style="border-radius: 24px;" />
   <h1>My Tiny Library</h1>
@@ -22,6 +24,7 @@ AI 채팅으로 공부하다 보면 좋은 설명을 듣고도 대화가 위로 
 - **초경량 단독 실행 (약 5.2 MB / 설치 파일 약 5.7 MB 안팎)**: Python이나 Node.js를 설치할 필요가 전혀 없습니다.
 - **100% 로컬 `.md` 파일 저장**: 노트는 내 PC의 평범한 `.md` 파일입니다. Obsidian 볼트 폴더를 노트 폴더로 지정해 함께 쓸 수 있습니다.
 - **눈이 편한 4가지 테마**: 기본 **웜 페이퍼(세피아)**, **웜 다크(차콜)**, **에버포레스트**, **기본 다크**를 설정창에서 실시간 미리보기로 전환할 수 있습니다.
+- **한국어·영어 화면 전환**: 상단의 **한/EN** 버튼으로 화면 언어를 바꿉니다. 처음에는 컴퓨터 언어를 따르고, 고른 언어는 기억합니다. AI는 내가 질문한 언어로 답합니다.
 - **웹 검색으로 답하기**: 채팅에서 스위치를 켜면 Gemini·Claude·OpenRouter가 웹을 검색해 답합니다. 무료 키로 표시한 공급자에서는 막혀 있습니다.
 
 ---
@@ -176,6 +179,10 @@ studymd-ai/
 ## 글꼴
 
 화면의 영문·한글은 모두 **D2Coding**(NAVER, SIL Open Font License 1.1)으로 표시합니다. 글꼴을 프로그램 안에 넣어 두어 Windows·macOS·Linux 어디서나 같은 모양으로 보입니다. 글꼴 파일은 보통(Regular) 하나만 들어 있고, 굵은 글씨는 브라우저가 보통 글꼴을 굵게 만들어 보여 줍니다. 라이선스 전문: `frontend/src/assets/fonts/D2Coding-OFL.txt`
+
+## 라이선스
+
+[MIT 라이선스](LICENSE)로 배포합니다. 누구나 자유롭게 쓰고, 고치고, 다시 배포할 수 있습니다(판매 포함). 단, 복사본에는 원작자 저작권 표시와 라이선스 문구를 그대로 남겨야 합니다. 함께 들어간 D2Coding 글꼴은 위 SIL Open Font License 1.1을 따릅니다.
 
 ---
 

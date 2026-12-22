@@ -13,6 +13,8 @@ import { RichMarkdown } from './RichMarkdown';
 import { streamFollowUp } from '../api/client';
 import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
 import type { AppSettings, InsertMode } from '../types';
+import { t } from '../i18n/index.ts';
+import { useT } from '../i18n/useT.ts';
 
 interface FollowUpModalProps {
   selectedText: string;
@@ -27,8 +29,6 @@ interface FollowUpModalProps {
   /** Called once the dialog is on screen, and again whenever an answer appears or goes. */
   onShownState?: (state: { hasAnswer: boolean }) => void;
 }
-
-export const FOLLOWUP_DISCARD_CONFIRM = '받은 답을 버리고 닫을까요?';
 
 /** True when another open modal dialog is drawn above `self` (higher z-index, or same and later in the page). */
 function anotherModalAbove(self: HTMLElement | null): boolean {
@@ -47,13 +47,6 @@ function anotherModalAbove(self: HTMLElement | null): boolean {
   return false;
 }
 
-const QUICK_PROMPTS = [
-  '쉽게 풀어서 설명해줘',
-  '구체적인 예시를 들어줘',
-  '핵심만 2~3문장으로 요약해줘',
-  '관련 개념과 비교해줘',
-];
-
 export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   selectedText,
   surroundingContext,
@@ -66,7 +59,9 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   onApply,
   onShownState,
 }) => {
-  const [question, setQuestion] = useState('이 개념을 이해하기 쉽게 설명해줘');
+  const tr = useT();
+  const quickPrompts = [tr.followUpQuick1, tr.followUpQuick2, tr.followUpQuick3, tr.followUpQuick4];
+  const [question, setQuestion] = useState(() => t().followUpDefaultQuestion);
   const [insertMode, setInsertMode] = useState<InsertMode>('below_details');
   const [answer, setAnswer] = useState('');
   /** The question the current answer belongs to (the input may have been edited since). */
@@ -149,7 +144,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
 
   const handleClose = () => {
     const hasAnswer = (answer + pendingDeltaRef.current).trim() !== '';
-    if (hasAnswer && !window.confirm(FOLLOWUP_DISCARD_CONFIRM)) return;
+    if (hasAnswer && !window.confirm(tr.followUpDiscardConfirm)) return;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -196,7 +191,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-indigo-400" />
             <h2 className="text-sm font-semibold text-slate-100">
-              선택한 내용에 대해 추가 질문하기
+              {tr.followUpTitle}
             </h2>
             <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
               {activeModel}
@@ -216,7 +211,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           {/* Selected snippet */}
           <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/30 p-3">
             <div className="mb-1 text-[11px] font-medium text-indigo-300">
-              노트에서 선택한 구절
+              {tr.followUpSelected}
             </div>
             <p className="max-h-24 overflow-y-auto whitespace-pre-wrap text-sm text-slate-200">
               “{selectedText}”
@@ -226,7 +221,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           {/* Insert mode selector */}
           <div>
             <label className="mb-2 block text-xs font-medium text-slate-300">
-              답변을 마크다운에 추가할 방식
+              {tr.followUpInsertHow}
             </label>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <button
@@ -240,8 +235,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               >
                 <CornerDownRight className="h-4 w-4 shrink-0" />
                 <div>
-                  <div className="font-medium">아래 삽입 (접기)</div>
-                  <div className="text-[10px] opacity-75">&lt;details&gt; 블록</div>
+                  <div className="font-medium">{tr.followUpDetailsTitle}</div>
+                  <div className="text-[10px] opacity-75">{tr.followUpDetailsSub}</div>
                 </div>
               </button>
 
@@ -256,8 +251,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               >
                 <Quote className="h-4 w-4 shrink-0" />
                 <div>
-                  <div className="font-medium">아래 삽입 (콜아웃)</div>
-                  <div className="text-[10px] opacity-75">&gt; 콜아웃 블록</div>
+                  <div className="font-medium">{tr.followUpCalloutTitle}</div>
+                  <div className="text-[10px] opacity-75">{tr.followUpCalloutSub}</div>
                 </div>
               </button>
 
@@ -272,8 +267,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               >
                 <BookmarkPlus className="h-4 w-4 shrink-0" />
                 <div>
-                  <div className="font-medium">주석(각주)으로 달기</div>
-                  <div className="text-[10px] opacity-75">[^번호] 표준 각주</div>
+                  <div className="font-medium">{tr.followUpFootnoteTitle}</div>
+                  <div className="text-[10px] opacity-75">{tr.followUpFootnoteSub}</div>
                 </div>
               </button>
             </div>
@@ -285,7 +280,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             role="switch"
             aria-checked={webSearch.on}
             onClick={webSearch.toggle}
-            title={webSearch.blockReason ?? '답변을 쓰기 전에 웹에서 검색합니다'}
+            title={webSearch.blockReason ?? tr.webSearchTitle}
             className={`flex items-center gap-2 text-[11px] ${
               webSearch.unsupported ? 'text-slate-600' : 'text-slate-400'
             }`}
@@ -301,12 +296,12 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
                 }`}
               />
             </span>
-            <span>🌐 웹 검색</span>
+            <span>{tr.webSearchLabel}</span>
           </button>
 
           {/* Quick prompts */}
           <div className="flex flex-wrap gap-1.5">
-            {QUICK_PROMPTS.map((qp) => (
+            {quickPrompts.map((qp) => (
               <button
                 key={qp}
                 type="button"
@@ -331,7 +326,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
                   handleAsk();
                 }
               }}
-              placeholder="추가로 궁금한 점을 입력하세요..."
+              placeholder={tr.followUpPlaceholder}
               className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
             />
             <button
@@ -345,7 +340,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
               ) : (
                 <Send className="h-4 w-4" />
               )}
-              질문
+              {tr.followUpAsk}
             </button>
           </div>
 
@@ -361,15 +356,15 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
           {(answer || isStreaming) && (
             <div className="rounded-lg border border-slate-700 bg-slate-950/70 p-4">
               <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
-                <span>AI 답변 미리보기</span>
+                <span>{tr.followUpPreview}</span>
                 {isStreaming && (
                   <span className="inline-flex items-center gap-1 text-indigo-400">
-                    <Loader2 className="h-3 w-3 animate-spin" /> 생성 중...
+                    <Loader2 className="h-3 w-3 animate-spin" /> {tr.generating}
                   </span>
                 )}
               </div>
               <div className="prose prose-invert prose-sm max-w-none">
-                <RichMarkdown content={answer || '답변을 생성하고 있습니다...'} />
+                <RichMarkdown content={answer || tr.followUpGenerating} />
               </div>
             </div>
           )}
@@ -382,7 +377,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             onClick={handleClose}
             className="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
           >
-            취소
+            {tr.cancel}
           </button>
           <button
             type="button"
@@ -391,7 +386,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
-            {insertMode === 'footnote' ? '주석(각주)으로 노트에 추가' : '선택 위치 아래에 삽입'}
+            {insertMode === 'footnote' ? tr.followUpApplyFootnote : tr.followUpApplyBelow}
           </button>
         </div>
       </div>

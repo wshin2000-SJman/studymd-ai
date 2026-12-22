@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
-use crate::config::{atomic_write_bytes, file_error_text, is_transient_lock, retry_win_io, FILE_LOCKED_MSG, SETTINGS_BUSY_MSG};
+use crate::config::{atomic_write_bytes, file_error_text, is_transient_lock, retry_win_io, file_locked_msg, settings_busy_msg};
 use crate::llm::err_resp;
 use crate::AppState;
 
@@ -22,8 +22,12 @@ const MAX_NOTES_COUNT: usize = 20_000;
 const TRASH_DIR: &str = ".trash";
 /// Shown when a note is not valid UTF-8 (e.g. an old CP949 file). Never lossy-decode:
 /// a later save would corrupt the file.
-pub(crate) const NON_UTF8_MSG: &str =
-    "UTF-8이 아닌 파일이라 열 수 없습니다. 메모장 등에서 UTF-8로 다시 저장해 주세요.";
+pub(crate) fn non_utf8_msg() -> &'static str {
+    crate::i18n::tr(
+        "UTF-8이 아닌 파일이라 열 수 없습니다. 메모장 등에서 UTF-8로 다시 저장해 주세요.",
+        "This file isn't UTF-8, so it can't be opened. Re-save it as UTF-8 in Notepad or another editor.",
+    )
+}
 const RESERVED_TOP: &[&str] = &[
     "node_modules",
     "__pycache__",
@@ -168,7 +172,7 @@ fn get_notes_root(state: &AppState) -> PathBuf {
 fn notes_root_for_write(state: &AppState) -> Result<PathBuf, Response> {
     match state.config.try_load() {
         Ok(cfg) => Ok(notes_root_from(&cfg.notes_dir)),
-        Err(_) => Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, SETTINGS_BUSY_MSG)),
+        Err(_) => Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, settings_busy_msg())),
     }
 }
 
@@ -186,25 +190,25 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
         .map(|s| s.to_string())
         .collect();
     if parts.is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "노트 이름이 비어 있습니다."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("노트 이름이 비어 있습니다.", "The note name is empty.")));
     }
     if parts.len() > MAX_SCAN_DEPTH + 1 {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "폴더 깊이가 너무 깊습니다."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("폴더 깊이가 너무 깊습니다.", "The folder is nested too deeply.")));
     }
     if RESERVED_TOP.contains(&parts[0].to_lowercase().as_str()) {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
-            format!("'{}'은(는) 시스템 예약 폴더 이름이라 사용할 수 없습니다.", parts[0]),
+            crate::tr!("'{}'은(는) 시스템 예약 폴더 이름이라 사용할 수 없습니다.", "'{}' is a reserved system folder name and can't be used.", parts[0]),
         ));
     }
     for seg in &parts {
         if seg == "." || seg == ".." {
-            return Err(err_resp(StatusCode::BAD_REQUEST, "잘못된 파일 경로입니다."));
+            return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("잘못된 파일 경로입니다.", "Invalid file path.")));
         }
         if seg.starts_with('.') {
             return Err(err_resp(
                 StatusCode::BAD_REQUEST,
-                "파일 또는 폴더 이름은 마침표(.)로 시작할 수 없습니다.",
+                crate::tr!("파일 또는 폴더 이름은 마침표(.)로 시작할 수 없습니다.", "File and folder names can't start with a period (.)."),
             ));
         }
         if seg
@@ -213,20 +217,20 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
         {
             return Err(err_resp(
                 StatusCode::BAD_REQUEST,
-                "파일 이름에 사용할 수 없는 문자가 포함되어 있습니다.",
+                crate::tr!("파일 이름에 사용할 수 없는 문자가 포함되어 있습니다.", "The file name contains characters that aren't allowed."),
             ));
         }
         if seg.ends_with(' ') || seg.ends_with('.') {
             return Err(err_resp(
                 StatusCode::BAD_REQUEST,
-                "파일 또는 폴더 이름은 공백이나 마침표(.)로 끝날 수 없습니다.",
+                crate::tr!("파일 또는 폴더 이름은 공백이나 마침표(.)로 끝날 수 없습니다.", "File and folder names can't end with a space or a period (.)."),
             ));
         }
         let stem = seg.split('.').next().unwrap_or("").to_uppercase();
         if WIN_RESERVED.contains(&stem.as_str()) {
             return Err(err_resp(
                 StatusCode::BAD_REQUEST,
-                format!("Windows 예약어('{}')는 사용할 수 없습니다.", stem),
+                crate::tr!("Windows 예약어('{}')는 사용할 수 없습니다.", "'{}' is a reserved Windows name and can't be used.", stem),
             ));
         }
     }
@@ -247,7 +251,7 @@ fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Respo
             if meta.file_type().is_symlink() {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
-                    "심볼릭 링크 파일은 지원하지 않습니다.",
+                    crate::tr!("심볼릭 링크 파일은 지원하지 않습니다.", "Symbolic link files aren't supported."),
                 ));
             }
         }
@@ -258,7 +262,7 @@ fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Respo
 fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
     let parts = validate_segments(folder_path)?;
     if parts.len() > MAX_SCAN_DEPTH {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "폴더 깊이가 최대 허용치를 초과했습니다."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("폴더 깊이가 최대 허용치를 초과했습니다.", "The folder nesting exceeds the maximum allowed depth.")));
     }
     let mut probe = root.to_path_buf();
     for seg in &parts {
@@ -267,13 +271,13 @@ fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, R
             if meta.file_type().is_symlink() {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
-                    "심볼릭 링크 폴더는 지원하지 않습니다.",
+                    crate::tr!("심볼릭 링크 폴더는 지원하지 않습니다.", "Symbolic link folders aren't supported."),
                 ));
             }
         }
     }
     if probe == root {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "루트 폴더는 변경할 수 없습니다."));
+        return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("루트 폴더는 변경할 수 없습니다.", "The root folder can't be changed.")));
     }
     Ok(probe)
 }
@@ -547,10 +551,10 @@ pub async fn create_folder(
         Err(r) => return r,
     };
     if target.exists() && !target.is_dir() {
-        return err_resp(StatusCode::CONFLICT, "같은 이름의 파일이 이미 존재합니다.");
+        return err_resp(StatusCode::CONFLICT, crate::tr!("같은 이름의 파일이 이미 존재합니다.", "A file with the same name already exists."));
     }
     if let Err(e) = fs::create_dir_all(&target) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("폴더 생성 실패: {}", file_error_text(&e)));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("폴더 생성 실패: {}", "Couldn't create the folder: {}", file_error_text(&e)));
     }
     let rel = target
         .strip_prefix(&root)
@@ -566,7 +570,7 @@ fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathBuf> {
         if m.file_type().is_symlink() || !m.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
-                "휴지통(.trash) 폴더를 사용할 수 없습니다.",
+                crate::tr!("휴지통(.trash) 폴더를 사용할 수 없습니다.", "The trash (.trash) folder can't be used."),
             ));
         }
     }
@@ -582,7 +586,7 @@ fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathBuf> {
         if n > 1000 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "휴지통에 같은 이름이 너무 많습니다.",
+                crate::tr!("휴지통에 같은 이름이 너무 많습니다.", "The trash already has too many items with the same name."),
             ));
         }
         dest = trash.join(format!("{stamp}-{n}-{name}"));
@@ -610,7 +614,7 @@ fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Respon
         Err(r) => return r,
     };
     if !target.exists() || !target.is_dir() {
-        return err_resp(StatusCode::NOT_FOUND, "폴더를 찾을 수 없습니다.");
+        return err_resp(StatusCode::NOT_FOUND, crate::tr!("폴더를 찾을 수 없습니다.", "Folder not found."));
     }
     let has_children = fs::read_dir(&target)
         .map(|mut it| it.next().is_some())
@@ -618,7 +622,7 @@ fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Respon
     if has_children && !recursive {
         return err_resp(
             StatusCode::CONFLICT,
-            "폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.",
+            crate::tr!("폴더 안에 노트나 하위 폴더가 있습니다. 함께 삭제하려면 확인이 필요합니다.", "This folder contains notes or subfolders. Please confirm to delete them together."),
         );
     }
     let res = if has_children {
@@ -627,7 +631,7 @@ fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Respon
         retry_win_io(|| fs::remove_dir(&target))
     };
     if let Err(e) = res {
-        return err_resp(StatusCode::CONFLICT, format!("폴더 삭제 실패: {}", file_error_text(&e)));
+        return err_resp(StatusCode::CONFLICT, crate::tr!("폴더 삭제 실패: {}", "Couldn't delete the folder: {}", file_error_text(&e)));
     }
     Json(serde_json::json!({ "deleted": true, "path": folder_path, "moved_to_trash": has_children }))
         .into_response()
@@ -661,26 +665,26 @@ pub async fn upload_asset(
                     if b.len() > MAX_IMAGE_BYTES {
                         return err_resp(
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            "이미지 크기는 최대 10MB까지 지원합니다.",
+                            crate::tr!("이미지 크기는 최대 10MB까지 지원합니다.", "Images can be up to 10 MB."),
                         );
                     }
                     data = Some(b.to_vec());
                     break;
                 }
-                Err(_) => return err_resp(StatusCode::BAD_REQUEST, "이미지 읽기에 실패했습니다."),
+                Err(_) => return err_resp(StatusCode::BAD_REQUEST, crate::tr!("이미지 읽기에 실패했습니다.", "Couldn't read the image.")),
             }
         }
     }
     let Some(bytes) = data else {
-        return err_resp(StatusCode::BAD_REQUEST, "업로드할 이미지 파일이 없습니다.");
+        return err_resp(StatusCode::BAD_REQUEST, crate::tr!("업로드할 이미지 파일이 없습니다.", "No image file to upload."));
     };
     if bytes.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "빈 이미지 파일입니다.");
+        return err_resp(StatusCode::BAD_REQUEST, crate::tr!("빈 이미지 파일입니다.", "The image file is empty."));
     }
     let Some((ext, _)) = detect_image_ext(&bytes) else {
         return err_resp(
             StatusCode::BAD_REQUEST,
-            "유효한 이미지 파일(PNG, JPG, GIF, WEBP)만 업로드할 수 있습니다.",
+            crate::tr!("유효한 이미지 파일(PNG, JPG, GIF, WEBP)만 업로드할 수 있습니다.", "Only valid image files (PNG, JPG, GIF, WEBP) can be uploaded."),
         );
     };
 
@@ -691,7 +695,7 @@ pub async fn upload_asset(
     let raw_assets = root.join("assets");
     if let Ok(m) = fs::symlink_metadata(&raw_assets) {
         if m.file_type().is_symlink() {
-            return err_resp(StatusCode::BAD_REQUEST, "심볼릭 링크 assets 폴더는 지원하지 않습니다.");
+            return err_resp(StatusCode::BAD_REQUEST, crate::tr!("심볼릭 링크 assets 폴더는 지원하지 않습니다.", "A symbolic link assets folder isn't supported."));
         }
     }
     let _ = fs::create_dir_all(&raw_assets);
@@ -704,7 +708,7 @@ pub async fn upload_asset(
     let target = raw_assets.join(&filename);
 
     if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {}", file_error_text(&e)));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("이미지 저장 실패: {}", "Couldn't save the image: {}", file_error_text(&e)));
     }
     let url = format!("/api/notes/assets/{filename}");
     Json(serde_json::json!({
@@ -725,7 +729,7 @@ pub async fn get_asset(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return err_resp(StatusCode::BAD_REQUEST, "잘못된 이미지 파일명입니다.");
+        return err_resp(StatusCode::BAD_REQUEST, crate::tr!("잘못된 이미지 파일명입니다.", "Invalid image file name."));
     }
     let ext = Path::new(&filename)
         .extension()
@@ -737,27 +741,27 @@ pub async fn get_asset(
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        _ => return err_resp(StatusCode::BAD_REQUEST, "허용되지 않은 파일 형식입니다."),
+        _ => return err_resp(StatusCode::BAD_REQUEST, crate::tr!("허용되지 않은 파일 형식입니다.", "This file type isn't allowed.")),
     };
 
     let root = get_notes_root(&state);
     let raw_assets = root.join("assets");
     if let Ok(m) = fs::symlink_metadata(&raw_assets) {
         if m.file_type().is_symlink() {
-            return err_resp(StatusCode::BAD_REQUEST, "심볼릭 링크 assets 폴더는 지원하지 않습니다.");
+            return err_resp(StatusCode::BAD_REQUEST, crate::tr!("심볼릭 링크 assets 폴더는 지원하지 않습니다.", "A symbolic link assets folder isn't supported."));
         }
     }
     let target = raw_assets.join(&filename);
     if let Ok(m) = fs::symlink_metadata(&target) {
         if m.file_type().is_symlink() || !m.is_file() {
-            return err_resp(StatusCode::NOT_FOUND, "이미지를 찾을 수 없습니다.");
+            return err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found."));
         }
     } else {
-        return err_resp(StatusCode::NOT_FOUND, "이미지를 찾을 수 없습니다.");
+        return err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found."));
     }
     match fs::read(&target) {
         Ok(bytes) => ([(header::CONTENT_TYPE, media_type)], bytes).into_response(),
-        Err(_) => err_resp(StatusCode::NOT_FOUND, "이미지를 찾을 수 없습니다."),
+        Err(_) => err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found.")),
     }
 }
 
@@ -823,7 +827,7 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 /// Runs blocking file work off the async worker threads.
 async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| {
-        err_resp(StatusCode::INTERNAL_SERVER_ERROR, "서버 오류가 발생했습니다.")
+        err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("서버 오류가 발생했습니다.", "A server error occurred."))
     })
 }
 
@@ -841,24 +845,24 @@ fn read_note_at(root: &Path, note_path: String) -> Response {
         Err(r) => return r,
     };
     let Ok(meta) = fs::metadata(&target) else {
-        return err_resp(StatusCode::NOT_FOUND, "노트를 찾을 수 없습니다.");
+        return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found."));
     };
     if !meta.is_file() {
-        return err_resp(StatusCode::NOT_FOUND, "노트를 찾을 수 없습니다.");
+        return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found."));
     }
     if meta.len() as usize > MAX_NOTE_BYTES {
         return err_resp(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "노트 파일 크기가 5MB를 초과하여 열 수 없습니다.",
+            crate::tr!("노트 파일 크기가 5MB를 초과하여 열 수 없습니다.", "This note is over 5 MB, so it can't be opened."),
         );
     }
     let raw = match fs::read_to_string(&target) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, NON_UTF8_MSG);
+            return err_resp(StatusCode::UNPROCESSABLE_ENTITY, non_utf8_msg());
         }
         Err(_) => {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "노트 읽기에 실패했습니다.");
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 읽기에 실패했습니다.", "Couldn't read the note."));
         }
     };
     let content = raw.trim_start_matches('\u{feff}').to_string();
@@ -884,33 +888,33 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
     let stem = target
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "새 노트".into());
+        .unwrap_or_else(|| crate::tr!("새 노트", "New note"));
     let initial = if req.content.trim().is_empty() {
         format!("# {stem}\n\n")
     } else {
         req.content
     };
     if initial.len() > MAX_NOTE_BYTES {
-        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "노트 크기가 5MB를 초과할 수 없습니다.");
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, crate::tr!("노트 크기가 5MB를 초과할 수 없습니다.", "A note can't be larger than 5 MB."));
     }
     if let Some(parent) = target.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {}", file_error_text(&e)));
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 생성 실패: {}", "Couldn't create the note: {}", file_error_text(&e)));
         }
     }
     // Claim the name exclusively so two creations can never overwrite each other.
     match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return err_resp(StatusCode::CONFLICT, "같은 이름의 노트가 이미 존재합니다.");
+            return err_resp(StatusCode::CONFLICT, crate::tr!("같은 이름의 노트가 이미 존재합니다.", "A note with the same name already exists."));
         }
         Err(e) => {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {}", file_error_text(&e)));
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 생성 실패: {}", "Couldn't create the note: {}", file_error_text(&e)));
         }
     }
     if let Err(e) = atomic_write_bytes(&target, initial.as_bytes(), false) {
         let _ = fs::remove_file(&target);
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 생성 실패: {}", file_error_text(&e)));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 생성 실패: {}", "Couldn't create the note: {}", file_error_text(&e)));
     }
     note_response(&target, root, req.name, initial, None)
 }
@@ -933,7 +937,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         Err(r) => return r,
     };
     if req.content.len() > MAX_NOTE_BYTES {
-        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "노트 크기가 5MB를 초과할 수 없습니다.");
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, crate::tr!("노트 크기가 5MB를 초과할 수 없습니다.", "A note can't be larger than 5 MB."));
     }
     // One save at a time: the conflict check and the write must not interleave,
     // or two saves with the same base_mtime could both pass and one would be lost.
@@ -945,7 +949,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         _ => {
             return err_resp(
                 StatusCode::NOT_FOUND,
-                "노트를 찾을 수 없습니다. 다른 곳에서 지워졌거나 이름이 바뀌었을 수 있습니다.",
+                crate::tr!("노트를 찾을 수 없습니다. 다른 곳에서 지워졌거나 이름이 바뀌었을 수 있습니다.", "Note not found. It may have been deleted or renamed elsewhere."),
             )
         }
     };
@@ -956,7 +960,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
                 return (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({
-                        "detail": "다른 프로그램에서 이 노트가 바뀌었습니다.",
+                        "detail": crate::tr!("다른 프로그램에서 이 노트가 바뀌었습니다.", "Another program changed this note."),
                         "current_mtime": current,
                     })),
                 )
@@ -965,7 +969,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         }
     }
     if let Err(e) = atomic_write_bytes(&target, req.content.as_bytes(), false) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("노트 저장 실패: {}", file_error_text(&e)));
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 저장 실패: {}", "Couldn't save the note: {}", file_error_text(&e)));
     }
     let resp = note_response(&target, root, note_path, req.content, None);
     drop(_guard);
@@ -1020,7 +1024,7 @@ fn rename_via_temp(
         return Err(RenameFailure {
             error: std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "임시 이름을 정하지 못했습니다.",
+                crate::tr!("임시 이름을 정하지 못했습니다.", "Couldn't pick a temporary name."),
             ),
             stranded: None,
         });
@@ -1035,16 +1039,16 @@ fn rename_via_temp(
     Ok(())
 }
 
-/// Plain Korean for the usual rename errors; anything else keeps the OS text.
+/// Friendly (language-aware) text for the usual rename errors; anything else keeps the OS text.
 fn rename_error_text(e: &std::io::Error) -> String {
     // Windows: PermissionDenied / 32 / 33 mean another program has the file open.
     if is_transient_lock(e) {
-        return FILE_LOCKED_MSG.into();
+        return file_locked_msg().into();
     }
     match e.kind() {
-        std::io::ErrorKind::PermissionDenied => "파일 권한이 없어 바꿀 수 없습니다.".into(),
-        std::io::ErrorKind::AlreadyExists => "같은 이름의 노트가 이미 있습니다.".into(),
-        std::io::ErrorKind::NotFound => "파일을 찾을 수 없습니다.".into(),
+        std::io::ErrorKind::PermissionDenied => crate::tr!("파일 권한이 없어 바꿀 수 없습니다.", "You don't have permission to change this file."),
+        std::io::ErrorKind::AlreadyExists => crate::tr!("같은 이름의 노트가 이미 있습니다.", "A note with the same name already exists."),
+        std::io::ErrorKind::NotFound => crate::tr!("파일을 찾을 수 없습니다.", "File not found."),
         _ => e.to_string(),
     }
 }
@@ -1056,9 +1060,12 @@ fn rename_failure_message(f: &RenameFailure, root: &Path) -> String {
         Some(tmp) => {
             let rel = rel_path(tmp, root, tmp.to_string_lossy().to_string());
             let sep = if reason.ends_with('.') { " " } else { ". " };
-            format!("이름 변경 실패: {reason}{sep}노트는 '{rel}'에 그대로 있습니다.")
+            crate::tr!(
+                "이름 변경 실패: {reason}{sep}노트는 '{rel}'에 그대로 있습니다.",
+                "Couldn't rename the note: {reason}{sep}The note is still at '{rel}'."
+            )
         }
-        None => format!("이름 변경 실패: {reason}"),
+        None => crate::tr!("이름 변경 실패: {reason}", "Couldn't rename the note: {reason}"),
     }
 }
 
@@ -1068,7 +1075,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         Err(r) => return r,
     };
     if !src.is_file() {
-        return err_resp(StatusCode::NOT_FOUND, "원본 노트를 찾을 수 없습니다.");
+        return err_resp(StatusCode::NOT_FOUND, crate::tr!("원본 노트를 찾을 수 없습니다.", "The original note wasn't found."));
     }
     let dst = match resolve_safe_note_path(&new_name, root) {
         Ok(p) => p,
@@ -1079,7 +1086,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         // On case-insensitive file systems `dst` "exists" when only the letter case changes.
         let case_only = dst.exists() && is_same_file(&src, &dst);
         if dst.exists() && !case_only {
-            return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
+            return err_resp(StatusCode::CONFLICT, crate::tr!("대상 이름의 노트가 이미 존재합니다.", "A note with the target name already exists."));
         }
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
@@ -1092,10 +1099,10 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
             // std has no portable "rename without overwrite"; check again right before
             // renaming to keep the window as small as possible.
             if dst.exists() {
-                return err_resp(StatusCode::CONFLICT, "대상 이름의 노트가 이미 존재합니다.");
+                return err_resp(StatusCode::CONFLICT, crate::tr!("대상 이름의 노트가 이미 존재합니다.", "A note with the target name already exists."));
             }
             if let Err(e) = retry_win_io(|| fs::rename(&src, &dst)) {
-                return err_resp(StatusCode::CONFLICT, format!("이름 변경 실패: {}", rename_error_text(&e)));
+                return err_resp(StatusCode::CONFLICT, crate::tr!("이름 변경 실패: {}", "Couldn't rename the note: {}", rename_error_text(&e)));
             }
         }
     }
@@ -1124,10 +1131,10 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
         Err(r) => return r,
     };
     if !target.is_file() {
-        return err_resp(StatusCode::NOT_FOUND, "노트를 찾을 수 없습니다.");
+        return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found."));
     }
     if let Err(e) = move_to_trash(root, &target) {
-        return err_resp(StatusCode::CONFLICT, format!("노트 삭제 실패: {}", file_error_text(&e)));
+        return err_resp(StatusCode::CONFLICT, crate::tr!("노트 삭제 실패: {}", "Couldn't delete the note: {}", file_error_text(&e)));
     }
     Json(serde_json::json!({ "deleted": true, "path": note_path, "moved_to_trash": true })).into_response()
 }
@@ -1254,10 +1261,10 @@ mod tests {
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
         let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v2", None, true))).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["detail"], format!("노트 저장 실패: {FILE_LOCKED_MSG}"));
+        assert_eq!(body["detail"], format!("노트 저장 실패: {}", file_locked_msg()));
         let (st, body) = parts(delete_note_at(r.p(), "n".into())).await;
         assert_eq!(st, StatusCode::CONFLICT);
-        assert_eq!(body["detail"], format!("노트 삭제 실패: {FILE_LOCKED_MSG}"));
+        assert_eq!(body["detail"], format!("노트 삭제 실패: {}", file_locked_msg()));
         drop(lock);
         assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
     }
@@ -1268,7 +1275,7 @@ mod tests {
         assert_eq!(file_error_text(&e), "disk full");
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         if cfg!(windows) {
-            assert_eq!(file_error_text(&denied), FILE_LOCKED_MSG);
+            assert_eq!(file_error_text(&denied), file_locked_msg());
         } else {
             assert_eq!(file_error_text(&denied), denied.to_string());
         }
@@ -1437,9 +1444,9 @@ mod tests {
         fs::write(r.p().join("old.md"), [0xC7u8, 0xD1, 0xB1, 0xDB]).unwrap();
         let (st, body) = parts(read_note_at(r.p(), "old".into())).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(body["detail"], NON_UTF8_MSG);
+        assert_eq!(body["detail"], non_utf8_msg());
         assert_eq!(
-            NON_UTF8_MSG,
+            non_utf8_msg(),
             "UTF-8이 아닌 파일이라 열 수 없습니다. 메모장 등에서 UTF-8로 다시 저장해 주세요."
         );
     }

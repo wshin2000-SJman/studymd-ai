@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FREE_BLOCK_MSG, webSearchAutoOff, webSearchBlockReason } from './aiAccess';
+import { effectiveProvider, webSearchAutoOff, webSearchBlock, webSearchBlockMessage } from './aiAccess';
 import type { AppSettings } from '../types';
+import { t } from '../i18n/index.ts';
+import { useLang } from '../i18n/useT.ts';
 
 const WEB_SEARCH_KEY = 'studymd_web_search';
 const WEB_SEARCH_EVENT = 'studymd-web-search';
@@ -31,19 +33,23 @@ export function useWebSearchSwitch(
   settingsLoaded: boolean
 ) {
   const [on, setOn] = useState(loadWebSearch);
-  const blockReason = webSearchBlockReason(settings, model);
+  useLang(); // re-render (and re-translate the reason) when the language changes
+  const block = webSearchBlock(settings, model);
+  const blockReason = block === null ? null : webSearchBlockMessage(block);
   const lastToastedRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (settingsLoaded && blockReason === null) lastToastedRef.current = null;
-    const { turnOff, toast } = webSearchAutoOff(on, blockReason, lastToastedRef.current, settingsLoaded);
+    if (settingsLoaded && block === null) lastToastedRef.current = null;
+    // De-dupe on the block code (+ provider id), never on the translated text.
+    const blockKey = block === null ? null : block.code === 'unsupported' ? `unsupported:${effectiveProvider(model, settings.provider)}` : 'free';
+    const { turnOff, toast } = webSearchAutoOff(on, blockKey, lastToastedRef.current, settingsLoaded);
     if (turnOff) {
       setOn(false);
       saveWebSearch(false);
     }
-    if (toast) {
+    if (toast && block !== null) {
       lastToastedRef.current = toast;
-      onToast(toast);
+      onToast(webSearchBlockMessage(block));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings, model, settingsLoaded]);
@@ -63,7 +69,7 @@ export function useWebSearchSwitch(
 
   const toggle = useCallback(() => {
     if (!settingsLoaded) {
-      onToast('설정을 아직 불러오지 못했습니다. 잠시 뒤 다시 눌러 주세요.');
+      onToast(t().settingsNotLoadedYet);
       return;
     }
     if (blockReason !== null) {
@@ -78,7 +84,7 @@ export function useWebSearchSwitch(
   return {
     on: settingsLoaded && on && blockReason === null,
     blockReason: settingsLoaded ? blockReason : null,
-    unsupported: settingsLoaded && blockReason !== null && blockReason !== FREE_BLOCK_MSG,
+    unsupported: settingsLoaded && block !== null && block.code === 'unsupported',
     toggle,
   };
 }

@@ -15,6 +15,8 @@ import { streamChat } from '../api/client';
 import { selectionToMarkdown } from '../utils/selectionSource';
 import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
 import type { AppSettings, ChatMessage } from '../types';
+import { dateLocale, t } from '../i18n/index.ts';
+import { useT } from '../i18n/useT.ts';
 import {
   chatToPersist,
   loadChatHistory,
@@ -66,6 +68,7 @@ interface ChatMessageItemProps {
 
 const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
   ({ message, showThinking, isCopied, isAdded, onAddWhole, onCopy }) => {
+    const tr = useT();
     return (
       <div
         className={`flex flex-col ${
@@ -91,7 +94,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
                 fallback={() => <p className="whitespace-pre-wrap">{message.content}</p>}
               >
                 <RichMarkdown
-                  content={message.content || (showThinking ? '생각 중...' : '')}
+                  content={message.content || (showThinking ? tr.chatThinking : '')}
                   sourcePositions={Boolean(message.content)}
                 />
               </ErrorBoundary>
@@ -109,12 +112,12 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
               {isAdded ? (
                 <>
                   <Check className="h-3 w-3 text-emerald-400" />
-                  노트에 추가됨
+                  {tr.addedToNote}
                 </>
               ) : (
                 <>
                   <FilePlus2 className="h-3 w-3" />
-                  노트에 추가
+                  {tr.addToNote}
                 </>
               )}
             </button>
@@ -126,12 +129,12 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
               {isCopied ? (
                 <>
                   <Check className="h-3 w-3 text-emerald-400" />
-                  복사됨
+                  {tr.copied}
                 </>
               ) : (
                 <>
                   <Copy className="h-3 w-3" />
-                  복사
+                  {tr.copy}
                 </>
               )}
             </button>
@@ -157,6 +160,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     onAppendToNote,
     onOpenSettings,
   }) => {
+    const tr = useT();
     // The list always travels with the note it belongs to, so a list shown for
     // one more commit after a note switch is never saved under the new note.
     const [chat, setChat] = useState<OwnedChat>(() => ({
@@ -319,7 +323,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         id: `u-${Date.now()}`,
         role: 'user',
         content: text,
-        timestamp: new Date().toLocaleTimeString('ko-KR', {
+        timestamp: new Date().toLocaleTimeString(dateLocale(), {
           hour: '2-digit',
           minute: '2-digit',
         }),
@@ -329,7 +333,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         id: assistantId,
         role: 'assistant',
         content: '',
-        timestamp: new Date().toLocaleTimeString('ko-KR', {
+        timestamp: new Date().toLocaleTimeString(dateLocale(), {
           hour: '2-digit',
           minute: '2-digit',
         }),
@@ -393,7 +397,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
               const notice: ChatMessage = {
                 id: `e-${Date.now()}`,
                 role: 'assistant',
-                content: `> ⚠️ **오류**: ${err}`,
+                content: t().chatErrorNotice(err),
                 timestamp: target?.timestamp || '',
                 isError: true,
               };
@@ -495,11 +499,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         <div className="flex items-center justify-between border-b border-slate-800 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            <span className="text-xs font-semibold text-slate-100">AI 채팅</span>
+            <span className="text-xs font-semibold text-slate-100">{tr.chatTitle}</span>
             <button
               type="button"
               onClick={onOpenSettings}
-              title="클릭하여 AI 모델 / API 키 변경"
+              title={tr.chatChangeModelTitle}
               className="inline-flex max-w-[160px] items-center gap-1 truncate rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-indigo-300 hover:border-indigo-500"
             >
               <Settings2 className="h-3 w-3 shrink-0" />
@@ -511,7 +515,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
             type="button"
             onClick={() => setMessages([])}
             disabled={messages.length === 0 || isStreaming}
-            title="대화 내용 비우기"
+            title={tr.chatClear}
             className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-300 disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -536,9 +540,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
               className="rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-0"
             />
             <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
-            <span>현재 노트 내용 참고</span>
+            <span>{tr.chatUseNote}</span>
           </label>
-          <span className="text-[10px] text-slate-500">드래그로 부분 삽입 가능</span>
+          <span className="text-[10px] text-slate-500">{tr.chatDragHint}</span>
         </div>
 
         {/* Web search switch */}
@@ -548,7 +552,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
             role="switch"
             aria-checked={webSearch.on}
             onClick={webSearch.toggle}
-            title={webSearch.blockReason ?? '답변을 쓰기 전에 웹에서 검색합니다'}
+            title={webSearch.blockReason ?? tr.webSearchTitle}
             className={`flex items-center gap-2 ${
               webSearch.unsupported ? 'text-slate-600' : 'text-slate-400'
             }`}
@@ -564,7 +568,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                 }`}
               />
             </span>
-            <span>🌐 웹 검색</span>
+            <span>{tr.webSearchLabel}</span>
           </button>
         </div>
 
@@ -580,12 +584,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           {messages.length === 0 ? (
             <div className="mt-10 space-y-3 text-center">
               <p className="text-xs font-medium text-slate-300">
-                공부할 주제를 자유롭게 질문해 보세요
+                {tr.chatEmptyTitle}
               </p>
               <p className="text-[11px] leading-relaxed text-slate-500">
-                답변 전체를 <strong className="text-slate-300">[노트에 추가]</strong>하거나,
+                {tr.chatHintPre}<strong className="text-slate-300">{tr.addToNoteBracket}</strong>{tr.chatHintPost}
                 <br />
-                원하는 문단만 드래그해서 마크다운 노트에 옮길 수 있습니다.
+                {tr.chatHint2}
               </p>
             </div>
           ) : (
@@ -629,7 +633,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
               className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/50 bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xl transition hover:bg-emerald-500"
             >
               <FilePlus2 className="h-3.5 w-3.5" />
-              선택 영역 노트에 추가
+              {tr.addSelectionToNote}
             </button>
           </div>
         )}
@@ -647,14 +651,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                   handleSend();
                 }
               }}
-              placeholder="AI에게 질문하기 (Enter 전송, Shift+Enter 줄바꿈)"
+              placeholder={tr.chatInputPh}
               className="max-h-36 flex-1 resize-none bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
             />
             {isStreaming ? (
               <button
                 type="button"
                 onClick={handleStop}
-                title="생성 중지"
+                title={tr.chatStop}
                 className="rounded-lg bg-rose-600 p-2 text-white hover:bg-rose-500"
               >
                 <StopCircle className="h-4 w-4" />
@@ -664,7 +668,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                 type="button"
                 onClick={handleSend}
                 disabled={!input.trim()}
-                title="전송"
+                title={tr.chatSend}
                 className="rounded-lg bg-indigo-600 p-2 text-white transition hover:bg-indigo-500 disabled:opacity-40"
               >
                 <Send className="h-4 w-4" />

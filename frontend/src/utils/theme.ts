@@ -1,35 +1,39 @@
+import type { ko } from '../i18n/ko.ts';
+
+type ThemeTextKey = Extract<keyof typeof ko, `theme${string}`>;
+
 export type ThemeId = 'default-dark' | 'warm-dark' | 'everforest' | 'warm-paper';
 
 interface ThemeOption {
   id: ThemeId;
-  label: string;
-  description: string;
+  labelKey: ThemeTextKey;
+  descKey: ThemeTextKey;
   swatches: [string, string, string, string]; // [bg, panel, text, accent]
 }
 
 export const THEME_OPTIONS: ThemeOption[] = [
   {
     id: 'warm-paper',
-    label: '웜 페이퍼 (세피아)',
-    description: '낮·밝은 실내 최고 추천 (종이책 톤)',
+    labelKey: 'themeWarmPaperLabel',
+    descKey: 'themeWarmPaperDesc',
     swatches: ['#F5F1E8', '#EBE5D8', '#2E2B26', '#3B6E5C'],
   },
   {
     id: 'warm-dark',
-    label: '웜 다크 (차콜)',
-    description: '밤·어두운 방 추천 (따뜻한 저대비)',
+    labelKey: 'themeWarmDarkLabel',
+    descKey: 'themeWarmDarkDesc',
     swatches: ['#1C1B19', '#242320', '#D8D3C8', '#B57B45'],
   },
   {
     id: 'everforest',
-    label: '에버포레스트',
-    description: '장시간 공부·코딩용 저채도 세이지 그린',
+    labelKey: 'themeEverforestLabel',
+    descKey: 'themeEverforestDesc',
     swatches: ['#232A2E', '#2D353B', '#D3C6AA', '#7F9E64'],
   },
   {
     id: 'default-dark',
-    label: '기본 다크',
-    description: '선명한 슬레이트 & 인디고',
+    labelKey: 'themeDefaultDarkLabel',
+    descKey: 'themeDefaultDarkDesc',
     swatches: ['#020617', '#0F172A', '#F1F5F9', '#4F46E5'],
   },
 ];

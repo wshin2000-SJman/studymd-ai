@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { t } from '../src/i18n/index.ts';
 import {
-  CHAT_EVICTED_TOAST,
-  CHAT_FULL_TOAST,
   chatStorageKey,
   loadChatHistory,
   migrateChatHistory,
@@ -104,7 +103,7 @@ test('full toast shows once per session, eviction toast each time', () => {
   reportChatSave('full', toast);
   reportChatSave('evicted', toast);
   reportChatSave('ok', toast);
-  assert.deepEqual(shown, [CHAT_FULL_TOAST, CHAT_EVICTED_TOAST]);
+  assert.deepEqual(shown, [t().chatFullToast, t().chatEvictedToast]);
 });
 
 test('migrate and folder removal', () => {

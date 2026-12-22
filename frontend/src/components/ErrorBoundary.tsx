@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { t } from '../i18n/index.ts';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -29,7 +30,7 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      errorMessage: error?.message || '알 수 없는 렌더링 오류가 발생했습니다.',
+      errorMessage: error?.message || t().unknownRenderError,
       error,
     };
   }
@@ -61,11 +62,11 @@ export class ErrorBoundary extends React.Component<
               <AlertTriangle className="h-5 w-5" />
             </div>
             <h3 className="text-sm font-semibold text-slate-100">
-              {this.props.title || '화면을 렌더링하는 중 문제가 발생했습니다'}
+              {this.props.title || t().renderErrorTitle}
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
               {this.props.description ||
-                '잘못된 마크다운 또는 HTML 구문으로 인해 미리보기가 중단되었을 수 있습니다.'}
+                t().renderErrorDesc}
             </p>
             {this.state.errorMessage && (
               <pre className="mt-3 max-h-24 overflow-auto rounded-lg border border-slate-800 bg-slate-950/80 p-2 text-left font-mono text-[11px] text-rose-300">
@@ -78,7 +79,7 @@ export class ErrorBoundary extends React.Component<
               className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              다시 시도
+              {t().retry}
             </button>
           </div>
         </div>
@@ -93,13 +94,13 @@ export class ErrorBoundary extends React.Component<
 export function panelFallback(reset: () => void): React.ReactNode {
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center">
-      <p className="text-xs text-slate-400">이 부분을 표시하지 못했습니다.</p>
+      <p className="text-xs text-slate-400">{t().panelFailed}</p>
       <button
         type="button"
         onClick={reset}
         className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition hover:bg-indigo-500"
       >
-        다시 시도
+        {t().retry}
       </button>
     </div>
   );
