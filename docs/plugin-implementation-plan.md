@@ -72,6 +72,11 @@ My Tiny Library의 핵심 강점은 **초경량 단독 실행(약 5.56 MB)**, **
 - **`RichMarkdown` 성능 유지 (`CLAUDE.md` 규칙)**:
   - `RichMarkdown`은 큰 노트에서 타이핑마다 다시 그리지 않도록 `sameRender`로 메모이제이션되어 있음.
   - 위키링크 클릭 콜백은 `ref`로 읽어 `sameRender`를 깨지 않게 하고, 기능이 OFF일 때는 위키링크 파싱을 건너뛴다.
+- **미리보기 확장 지점 (`remarkWikiLink`)** — PR #21 검토 5번:
+  - 위키링크는 `remarkDropSpot`과 같은 방식의 **remark 변환 플러그인**(`utils/remarkWikiLink.ts`)으로 만들고, 기능을 켰을 때만 동적 `import()`로 불러온다(KaTeX·highlight.js의 `markdownExtrasNeeded`와 같은 지연 로딩).
+  - `RichMarkdown`의 `remarkPlugins` 배열은 **기능 ON/OFF 두 가지 고정 배열**(모듈 상수)만 쓴다. 렌더마다 새 배열을 만들지 않으므로 `sameRender` 비교가 깨지지 않으며, 비교 항목에 기능 스위치 값 하나만 추가한다.
+  - 변환은 mdast의 `text` 노드에서만 `[[...]]`를 찾는다. 코드 블록·인라인 코드·링크 안의 `[[...]]`와 각주 `[^1]`은 건드리지 않는다.
+  - 에디터 쪽 `[[` 자동완성은 CodeMirror `autocompletion` 확장을 같은 스위치로 켜고 끈다.
 - **경량 링크 스캔 API**:
   - `GET /api/notes/links`: 외부 크레이트 없이 기존 노트 스캔 로직을 재사용해 각 `.md`의 `[[...]]` 대상 목록만 JSON으로 반환.
 
@@ -89,6 +94,7 @@ My Tiny Library의 핵심 강점은 **초경량 단독 실행(약 5.56 MB)**, **
      - 로컬 LLM(Ollama) 사용자 및 커스텀 목소리(Whisper 서버, Kokoro, XTTS, GPT-SoVITS 등) 튜닝 사용자 모두 본체 용량 증가 없이 연동.
 3. **대화 전체 자동 기록 (단순·안전 설계)**:
    - 음성 대화를 시작하면 전용 폴더(기본값: 한국어 `음성대화/`, 영어 `VoiceLogs/`, 설정에서 변경 가능)에 **`YYYY-MM-DD_HHmm_음성대화.md`**(영어 `YYYY-MM-DD_HHmm_VoiceChat.md`) 새 노트를 자동 생성.
+   - 기본 폴더 이름은 **처음 음성 대화를 시작할 때의 화면 언어**로 정해 `settings.json`에 저장한다. 나중에 화면 언어를 바꿔도 폴더는 바뀌지 않으므로 기록이 두 폴더로 나뉘지 않는다(PR #21 검토 7번).
    - *"현재 노트에 이어쓰기"* 기능은 제공하지 않음(기존 노트 덮어쓰기/충돌 원천 차단, 편집은 사용자가 나중에 직접 진행).
    - 매 턴(사용자 발화 인식 완료 → AI 응답 완료)마다 타임스탬프와 함께 즉시 `.md`에 누적 저장(기존 `notes_root_for_write` 및 `base_mtime` 보호 준수):
      ```markdown
@@ -161,6 +167,7 @@ Gemini·OpenAI·Anthropic·Ollama의 tool calling 스트리밍 형식이 서로 
 - **설치·보안·안정성 (`rust-server/src/plugins.rs` + `mcp.rs`)**:
   - 설정창 `[플러그인]` 탭에서 공식 목록 조회(탭을 열 때만 GitHub 접속, 화면에 명시) → **원클릭 설치 · 켜기/끄기 · 업데이트 · 삭제**.
   - **서명 검증**: 다운로드한 패키지는 앱에 내장된 **ed25519 공개키**로 서명 검증 통과 시에만 압축 해제 및 설치.
+  - **본체 크기 관리 (PR #21 검토 2번)**: 이 단계에서 처음으로 압축 해제(`zip`, 기본 기능 끄고 deflate만)와 서명 검증(`minisign-verify` 또는 `ed25519-dalek`) 크레이트가 본체에 들어간다. 크레이트를 고를 때 후보별 실행 파일 증가분을 실제 빌드로 재어 PR 본문에 기록하고, 더 작은 쪽을 택한다.
   - **Windows 파일 잠김 방지**: 업데이트/삭제 시 실행 중인 사이드카 프로세스를 먼저 정상 종료(타임아웃 시 강제 종료)한 뒤 교체하며, 여전히 잠겨 있으면 쉬운 안내 메시지를 표시.
   - **MCP 브릿지 (`mcp.rs`)**: `stdio`(로컬 프로세스) 및 `Streamable HTTP` MCP 서버 연결 + 앱 종료(idle watchdog 포함) 시 모든 자식 프로세스 일괄 정리 + 사용자가 외부 MCP 서버를 직접 추가할 수 있는 설정 UI.
 
