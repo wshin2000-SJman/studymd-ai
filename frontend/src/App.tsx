@@ -28,7 +28,12 @@ import {
   listNotesInfo,
   renameNote,
   saveNote,
+  listPlugins,
+  getPluginConfig,
+  setPluginConfig,
 } from './api/client';
+import { createHost } from './plugins/host';
+import { loadPlugins, type PluginModule } from './plugins/loader';
 import { Sidebar } from './components/Sidebar';
 import { NoteWorkspace, retryEditorLoad } from './components/NoteWorkspace';
 import { ChatPanel } from './components/ChatPanel';
@@ -56,7 +61,7 @@ import { useNoteLinks } from './utils/useNoteLinks';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
 import { useT, useLang } from './i18n/useT';
-import { setLang, t } from './i18n/index';
+import { getLang, setLang, t } from './i18n/index';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
@@ -171,6 +176,8 @@ export default function App() {
   const notesTruncatedRef = useRef(false);
 
   activeNotePathRef.current = activeNotePath;
+  const activeNoteNameRef = useRef(activeNoteName);
+  activeNoteNameRef.current = activeNoteName;
   setLastNote(activeNotePath, content);
   saveErrorCountRef.current = saveErrorCount;
 
@@ -197,6 +204,49 @@ export default function App() {
       toastTimerRef.current = null;
     }, message.length > 40 ? 4500 : 2400);
   }, []);
+
+  // Plugins: two stable elements they draw into, then load the enabled ones once per page
+  // (the ref also stops React StrictMode's second dev-mode run). No unload: turning one off needs a reload.
+  const [pluginSlots] = useState(() => ({
+    topBar: document.createElement('div'),
+    overlay: document.createElement('div'),
+  }));
+  const attachOverlay = useCallback(
+    (el: HTMLDivElement | null) => {
+      if (el) el.appendChild(pluginSlots.overlay);
+    },
+    [pluginSlots]
+  );
+  const pluginsStartedRef = useRef(false);
+  useEffect(() => {
+    pluginSlots.topBar.className = 'flex shrink-0 items-center gap-1';
+    if (pluginsStartedRef.current) return;
+    pluginsStartedRef.current = true;
+    listPlugins()
+      .then((res) =>
+        loadPlugins(
+          res.plugins,
+          (url) => import(/* @vite-ignore */ url) as Promise<PluginModule>,
+          (p) =>
+            createHost(p.id, {
+              appVersion: res.app_version,
+              slots: pluginSlots,
+              notify: showToast,
+              currentNote: () => {
+                const path = activeNotePathRef.current;
+                return path ? { path, name: activeNoteNameRef.current } : null;
+              },
+              getConfig: getPluginConfig,
+              setConfig: setPluginConfig,
+            }),
+          (p, err) => {
+            console.error(`plugin ${p.id}`, err);
+            showToast(t().pluginLoadFailed(p.name[getLang()] || p.id));
+          }
+        )
+      )
+      .catch(() => {});
+  }, [pluginSlots, showToast]);
 
   /** Stores settings fetched from the server; tells the user once if the server had to reset a corrupt file. */
   const applyLoadedSettings = useCallback(
@@ -1210,6 +1260,7 @@ export default function App() {
               backlinksTruncated={noteLinks.truncated}
               onOpenBacklink={handleOpenBacklink}
               onOpenGraph={handleOpenGraph}
+              pluginSlot={pluginSlots.topBar}
               onReloadLinks={noteLinks.reload}
             />
           </ErrorBoundary>
@@ -1422,6 +1473,9 @@ export default function App() {
           {toast}
         </div>
       )}
+
+      {/* Plugins' overlay layer (their own fixed-position elements) */}
+      <div ref={attachOverlay} />
     </div>
   );
 }

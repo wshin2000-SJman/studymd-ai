@@ -146,6 +146,7 @@ export const en: typeof ko = {
   backlinksTruncated: 'Too many notes or links: only some were checked.',
   graphButton: 'Graph',
   graphButtonTitle: 'Map of all note links',
+  pluginLoadFailed: (name: string) => `Could not load the '${name}' plugin.`,
   graphTitle: 'Note links',
   graphSearchPlaceholder: 'Find a note by name',
   graphTooMany: (shown: number, total: number) => `Showing the ${shown} most linked of ${total} notes.`,

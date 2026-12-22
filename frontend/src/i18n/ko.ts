@@ -144,6 +144,7 @@ export const ko = {
   backlinksTruncated: '노트나 링크가 너무 많아 일부만 살펴봤습니다.',
   graphButton: '그래프',
   graphButtonTitle: '전체 노트 연결 지도',
+  pluginLoadFailed: (name: string) => `'${name}' 플러그인을 불러오지 못했습니다.`,
   graphTitle: '노트 연결 지도',
   graphSearchPlaceholder: '노트 이름으로 찾기',
   graphTooMany: (shown: number, total: number) => `노트 ${total}개 중 링크가 많은 ${shown}개만 그렸습니다.`,
