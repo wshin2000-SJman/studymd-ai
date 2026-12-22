@@ -116,6 +116,16 @@ export function backlinksFor(path: string, all: readonly NoteLinks[], notePaths:
   return out.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
 }
 
+/** How many different notes are in a backlinks list (the list has one row per line). */
+export function backlinkNoteCount(list: readonly Backlink[]): number {
+  return new Set(list.map((b) => b.path)).size;
+}
+
+/** Same notes and same links give the same key, so a refetch with nothing new keeps the drawn layout. */
+export function graphKey(graph: LinkGraph): string {
+  return `${graph.nodes.join('\n')}\u0000${graph.edges.map(([a, b]) => `${a},${b}`).join(' ')}`;
+}
+
 /** Every note is a node; edges are undirected and deduplicated, without self links or missing targets. */
 export function buildLinkGraph(all: readonly NoteLinks[], notePaths: readonly string[]): LinkGraph {
   const index = new Map<string, number>();

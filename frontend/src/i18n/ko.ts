@@ -141,7 +141,7 @@ export const ko = {
   wikiCreateConfirm: (name: string) => `'${name}' 노트가 아직 없습니다. 새로 만들까요?`,
   backlinksButtonTitle: (n: number) => `이 노트를 가리키는 노트 ${n}개`,
   backlinksEmpty: '이 노트를 가리키는 노트가 아직 없습니다.',
-  backlinksTruncated: '노트가 너무 많아 일부만 살펴봤습니다.',
+  backlinksTruncated: '노트나 링크가 너무 많아 일부만 살펴봤습니다.',
   graphButton: '그래프',
   graphButtonTitle: '전체 노트 연결 지도',
   graphTitle: '노트 연결 지도',

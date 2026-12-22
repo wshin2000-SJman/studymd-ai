@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  backlinkNoteCount,
   backlinksFor,
   buildLinkGraph,
+  graphKey,
   limitGraph,
   newNotePathFor,
   parseWikiTarget,
@@ -85,4 +87,23 @@ test('limitGraph', () => {
   };
   assert.deepEqual(limitGraph(graph, 2), { nodes: ['a.md', 'b.md'], edges: [[0, 1]], total: 5 });
   assert.deepEqual(limitGraph(graph, 10), { ...graph, total: 5 });
+});
+
+test('backlink count is per note, not per line', () => {
+  const all: NoteLinks[] = [
+    { path: 'a.md', links: [{ target: 'b', line: 2, snippet: '' }, { target: 'b', line: 5, snippet: '' }] },
+    { path: 'c.md', links: [{ target: 'b', line: 1, snippet: '' }] },
+  ];
+  const list = backlinksFor('b.md', all, ['a.md', 'b.md', 'c.md']);
+  assert.equal(list.length, 3);
+  assert.equal(backlinkNoteCount(list), 2);
+});
+
+test('graphKey: same notes and links give the same key', () => {
+  const paths = ['a.md', 'b.md'];
+  const one = buildLinkGraph([{ path: 'a.md', links: [{ target: 'b', line: 1, snippet: 'x' }] }], paths);
+  const again = buildLinkGraph([{ path: 'a.md', links: [{ target: 'b', line: 9, snippet: 'y' }] }], [...paths]);
+  const other = buildLinkGraph([], paths);
+  assert.equal(graphKey(one), graphKey(again));
+  assert.notEqual(graphKey(one), graphKey(other));
 });

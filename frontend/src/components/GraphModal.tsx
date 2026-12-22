@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Network, X } from 'lucide-react';
 import { useT } from '../i18n/useT';
-import { buildLinkGraph, limitGraph } from '../utils/wikiLink';
-import { layoutGraph, type LayoutResult } from '../utils/forceLayout';
+import { buildLinkGraph, graphKey, limitGraph } from '../utils/wikiLink';
+import { createLayout, type LayoutRun } from '../utils/forceLayout';
 import type { NoteLinks } from '../types';
 
 /** Most nodes drawn; above this, the most linked notes are kept (see limitGraph). */
@@ -35,21 +35,39 @@ function textColor(): string {
 /** Map of every note and its [[links]], on a 2D canvas: wheel zooms, drag pans, click opens. */
 const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, onOpenNote, onClose }) => {
   const tr = useT();
-  const graph = useMemo(() => limitGraph(buildLinkGraph(links, notePaths), MAX_NODES), [links, notePaths]);
-  const [layout, setLayout] = useState<LayoutResult | null>(null);
+  const built = useMemo(() => limitGraph(buildLinkGraph(links, notePaths), MAX_NODES), [links, notePaths]);
+  // A refetch (opening the graph asks for fresh links) with nothing new keeps the same graph object,
+  // so the layout is not run again and the user's zoom stays.
+  const key = graphKey(built);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const graph = useMemo(() => built, [key]);
+  const [layout, setLayout] = useState<LayoutRun | null>(null);
   const [query, setQuery] = useState('');
   const [hover, setHover] = useState<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const view = useRef({ scale: 1, tx: 0, ty: 0 });
+  /** The user zoomed or moved: stop fitting the view to the growing layout. */
+  const userMoved = useRef(false);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const [, redraw] = useState(0);
 
-  // Layout after the first paint, so the modal opens at once even for a big library.
+  // Lay out in slices of about 12 ms per frame, so a big library never freezes the page;
+  // the picture settles while it is drawn.
   useEffect(() => {
-    setLayout(null);
-    const id = window.setTimeout(() => setLayout(layoutGraph(graph.nodes.length, graph.edges, { seed: 1 })), 0);
-    return () => window.clearTimeout(id);
+    const run = createLayout(graph.nodes.length, graph.edges, { seed: 1 });
+    userMoved.current = false;
+    setLayout(run);
+    let frame = 0;
+    const tick = () => {
+      const until = performance.now() + 12;
+      let finished = run.step(1);
+      while (!finished && performance.now() < until) finished = run.step(1);
+      redraw((n) => n + 1);
+      if (!finished) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
   }, [graph]);
 
   const colorIndex = useMemo(() => {
@@ -67,10 +85,10 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
     return new Set(graph.nodes.flatMap((p, i) => (nameOf(p).normalize('NFC').toLowerCase().includes(q) ? [i] : [])));
   }, [graph, query]);
 
-  // Fit the whole graph in the canvas once it is laid out.
-  useEffect(() => {
+  // Fit the whole graph in the canvas while it is laid out, until the user zooms or moves.
+  const fit = () => {
     const box = boxRef.current;
-    if (!layout || !box || graph.nodes.length === 0) return;
+    if (!layout || !box || graph.nodes.length === 0 || userMoved.current) return;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (let i = 0; i < graph.nodes.length; i++) {
       minX = Math.min(minX, layout.x[i]);
@@ -82,8 +100,7 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
     const h = box.clientHeight;
     const scale = Math.min(w / (maxX - minX + 80), h / (maxY - minY + 80), 2);
     view.current = { scale, tx: w / 2 - ((minX + maxX) / 2) * scale, ty: h / 2 - ((minY + maxY) / 2) * scale };
-    redraw((n) => n + 1);
-  }, [layout, graph]);
+  };
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -139,13 +156,15 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
   }, [layout, graph, matches, hover, currentPath, colorIndex]);
 
   useEffect(() => {
+    fit();
     draw();
   });
 
   useEffect(() => {
     const onResize = () => draw();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      // Not while a Korean syllable is being composed in the search box.
+      if (e.key === 'Escape' && !e.isComposing) onClose();
     };
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKey);
@@ -177,7 +196,11 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onMouseDown={onClose}>
+      {/* aria-modal: the note behind skips its own shortcuts (Ctrl+E/F/H) while this is open. */}
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr.graphTitle}
         className="flex h-[85vh] w-[92vw] max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl"
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -217,6 +240,7 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
               v.tx = mx - ((mx - v.tx) * next) / v.scale;
               v.ty = my - ((my - v.ty) * next) / v.scale;
               v.scale = next;
+              userMoved.current = true;
               draw();
             }}
             onMouseDown={(e) => {
@@ -227,7 +251,7 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
               if (d) {
                 const ddx = e.clientX - d.x;
                 const ddy = e.clientY - d.y;
-                if (Math.abs(ddx) + Math.abs(ddy) > 3) d.moved = true;
+                if (Math.abs(ddx) + Math.abs(ddy) > 3) d.moved = userMoved.current = true;
                 if (d.moved) {
                   view.current.tx += ddx;
                   view.current.ty += ddy;

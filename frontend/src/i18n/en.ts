@@ -143,7 +143,7 @@ export const en: typeof ko = {
   wikiCreateConfirm: (name: string) => `There's no note '${name}' yet. Create it?`,
   backlinksButtonTitle: (n: number) => `${n} note${n === 1 ? '' : 's'} link here`,
   backlinksEmpty: 'No notes link here yet.',
-  backlinksTruncated: 'Too many notes: only some were checked.',
+  backlinksTruncated: 'Too many notes or links: only some were checked.',
   graphButton: 'Graph',
   graphButtonTitle: 'Map of all note links',
   graphTitle: 'Note links',

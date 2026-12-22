@@ -27,13 +27,38 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+/** Default iterations: big graphs settle with fewer and each one costs more. */
+const defaultIterations = (n: number) => (n > 1000 ? 120 : 300);
+
+/** A layout run in slices, so the page can draw between them (GraphModal steps it per frame). */
+export interface LayoutRun {
+  x: Float32Array;
+  y: Float32Array;
+  /** Iterations this run will do. */
+  total: number;
+  /** Iterations done so far. */
+  done: number;
+  /** Runs up to `count` more iterations; true once all are done. */
+  step(count: number): boolean;
+}
+
 export function layoutGraph(
   nodeCount: number,
   edges: readonly [number, number][],
   opts: { iterations?: number; seed?: number } = {}
 ): LayoutResult {
+  const run = createLayout(nodeCount, edges, opts);
+  run.step(run.total);
+  return { x: run.x, y: run.y, iterations: run.done };
+}
+
+export function createLayout(
+  nodeCount: number,
+  edges: readonly [number, number][],
+  opts: { iterations?: number; seed?: number } = {}
+): LayoutRun {
   const n = nodeCount;
-  const iterations = Math.max(0, Math.floor(opts.iterations ?? 300));
+  const iterations = n < 2 ? 0 : Math.max(0, Math.floor(opts.iterations ?? defaultIterations(n)));
   const rand = mulberry32(opts.seed ?? 1);
   const x = new Float32Array(n);
   const y = new Float32Array(n);
@@ -44,8 +69,6 @@ export function layoutGraph(
     x[i] = Math.cos(angle) * r;
     y[i] = Math.sin(angle) * r;
   }
-  if (n < 2) return { x, y, iterations: 0 };
-
   const dx = new Float32Array(n);
   const dy = new Float32Array(n);
   const useGrid = n > GRID_ABOVE;
@@ -69,7 +92,7 @@ export function layoutGraph(
     dy[j] -= ey * f;
   };
 
-  for (let it = 0; it < iterations; it++) {
+  const iterate = (it: number) => {
     dx.fill(0);
     dy.fill(0);
 
@@ -121,6 +144,18 @@ export function layoutGraph(
         y[i] += dy[i] * step;
       }
     }
-  }
-  return { x, y, iterations };
+  };
+
+  const run: LayoutRun = {
+    x,
+    y,
+    total: iterations,
+    done: 0,
+    step(count: number) {
+      const end = Math.min(iterations, run.done + Math.max(0, Math.floor(count)));
+      while (run.done < end) iterate(run.done++);
+      return run.done >= iterations;
+    },
+  };
+  return run;
 }

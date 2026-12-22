@@ -15,6 +15,11 @@ use crate::notes::{get_notes_root, scan_markdown_files, MAX_NOTE_BYTES};
 use crate::AppState;
 
 const SNIPPET_CHARS: usize = 140;
+/// Links kept per note: a generated index note with a link on every line must not make the
+/// response (fetched again after every save) tens of megabytes.
+pub(crate) const MAX_LINKS_PER_NOTE: usize = 1000;
+/// Links in one response, all notes together.
+const MAX_LINKS_TOTAL: usize = 200_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WikiLinkRef {
@@ -122,7 +127,8 @@ fn blank_inline_code(line: &str) -> String {
     out
 }
 
-/// Every `[[target]]` / `[[target|shown]]` outside code fences and inline code.
+/// Every `[[target]]` / `[[target|shown]]` outside code fences and inline code, a target once per
+/// line. Stops after `MAX_LINKS_PER_NOTE + 1`, so the caller can tell the note was cut.
 pub fn extract_wiki_links(text: &str) -> Vec<WikiLinkRef> {
     let text = text.trim_start_matches('\u{feff}');
     let mut out = Vec::new();
@@ -142,6 +148,7 @@ pub fn extract_wiki_links(text: &str) -> Vec<WikiLinkRef> {
             continue;
         }
         let clean = blank_inline_code(line);
+        let mut on_line: HashSet<&str> = HashSet::new();
         let mut from = 0;
         while let Some(p) = clean[from..].find("[[").map(|p| p + from) {
             let inner_start = p + 2;
@@ -155,7 +162,7 @@ pub fn extract_wiki_links(text: &str) -> Vec<WikiLinkRef> {
             }
             from = q + 2;
             let target = inner.split('|').next().unwrap_or("").trim();
-            if target.is_empty() {
+            if target.is_empty() || !on_line.insert(target) {
                 continue;
             }
             out.push(WikiLinkRef {
@@ -163,14 +170,24 @@ pub fn extract_wiki_links(text: &str) -> Vec<WikiLinkRef> {
                 line: idx + 1,
                 snippet: line.trim().chars().take(SNIPPET_CHARS).collect(),
             });
+            if out.len() > MAX_LINKS_PER_NOTE {
+                return out;
+            }
         }
     }
     out
 }
 
 /// Links of every note under `root`, read again only when a file's mtime or size changed.
+/// `truncated` is also set when a note had more than `MAX_LINKS_PER_NOTE` links or the response
+/// reached `MAX_LINKS_TOTAL`.
 pub fn collect_links(root: &Path, cache: &LinksCache) -> NoteLinksResponse {
-    let (notes, truncated) = scan_markdown_files(root);
+    collect_links_up_to(root, cache, MAX_LINKS_TOTAL)
+}
+
+fn collect_links_up_to(root: &Path, cache: &LinksCache, max_total: usize) -> NoteLinksResponse {
+    let (notes, mut truncated) = scan_markdown_files(root);
+    let mut total = 0usize;
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for note in &notes {
@@ -199,9 +216,14 @@ pub fn collect_links(root: &Path, cache: &LinksCache) -> NoteLinksResponse {
                 links
             }
         };
-        if !links.is_empty() {
-            result.push(NoteLinks { path: note.path.clone(), links: links.as_ref().clone() });
+        if links.is_empty() || total >= max_total {
+            truncated |= !links.is_empty();
+            continue;
         }
+        let keep = links.len().min(MAX_LINKS_PER_NOTE).min(max_total - total);
+        truncated |= keep < links.len();
+        total += keep;
+        result.push(NoteLinks { path: note.path.clone(), links: links[..keep].to_vec() });
     }
     if let Ok(mut g) = cache.write() {
         g.retain(|k, _| seen.contains(k));
@@ -302,6 +324,31 @@ mod tests {
         let third = collect_links(&root, &cache);
         assert_eq!(third.notes.len(), 1);
         assert_eq!(cache.read().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_target_on_a_line_counts_once() {
+        assert_eq!(targets("[[a]] and [[a|A]] and [[b]]\n[[a]]"), ["a", "b", "a"]);
+    }
+
+    #[test]
+    fn caps_links_per_note_and_in_total() {
+        let root = temp_root("caps");
+        let many: String = (0..MAX_LINKS_PER_NOTE + 500).map(|i| format!("[[n{i}]]\n")).collect();
+        fs::write(root.join("big.md"), &many).unwrap();
+        fs::write(root.join("small.md"), "[[x]]\n[[y]]").unwrap();
+        let cache = LinksCache::default();
+
+        let all = collect_links(&root, &cache);
+        let big = all.notes.iter().find(|n| n.path == "big.md").unwrap();
+        assert_eq!(big.links.len(), MAX_LINKS_PER_NOTE);
+        assert!(all.truncated);
+
+        let few = collect_links_up_to(&root, &cache, MAX_LINKS_PER_NOTE + 1);
+        let total: usize = few.notes.iter().map(|n| n.links.len()).sum();
+        assert!(total <= MAX_LINKS_PER_NOTE + 1);
+        assert!(few.truncated);
         let _ = fs::remove_dir_all(&root);
     }
 }
