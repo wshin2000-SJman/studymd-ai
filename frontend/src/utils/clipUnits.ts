@@ -37,8 +37,10 @@ export function collectClipUnits(root: Element): ClipUnit[] {
     if (start === null || end === null || end < start) continue;
     let unitEnd = end;
     if (el.tagName === 'LI') {
-      const nested = el.querySelector(':scope > ul[data-src-start], :scope > ol[data-src-start]');
-      unitEnd = ownEnd(start, end, nested ? num(nested, 'data-src-start') : null);
+      // Child blocks picked on their own (nested lists, code blocks, tables, quotes, details) are
+      // cut off the item, so a block shown as "out" never comes along with its item.
+      const children = el.querySelectorAll(':scope > [data-src-start]:not(p)');
+      unitEnd = ownEnd(start, end, Array.from(children, (c) => num(c, 'data-src-start')));
     }
     units.push({ el, start, end: unitEnd });
   }
