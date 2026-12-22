@@ -1,0 +1,96 @@
+name: Plugin release
+
+# Tag `plugin-<id>-v<version>` (e.g. plugin-mtl-hello-v0.1.0) publishes plugins/<id> as a zip
+# and adds it to plugins-index.json on the fixed release `plugins-index`, which the app reads.
+# Neither release is marked "latest", so the app's own latest release stays the app.
+on:
+  push:
+    tags:
+      - 'plugin-*-v*'
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22.24.0'
+
+jobs:
+  publish:
+    name: Pack and publish the plugin
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Test the packing scripts
+        run: node --test "scripts/plugins/*.test.mjs"
+
+      - name: Read id and version from the tag
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^plugin-([a-z0-9-]+)-v([0-9]+(\.[0-9]+)*)$ ]]; then
+            echo "::error::Tag $TAG is not plugin-<id>-v<version>"; exit 1
+          fi
+          id="${BASH_REMATCH[1]}"; version="${BASH_REMATCH[2]}"
+          manifest="plugins/$id/manifest.json"
+          [ -f "$manifest" ] || { echo "::error::$manifest not found"; exit 1; }
+          m_id=$(node -p "require('./$manifest').id")
+          m_version=$(node -p "require('./$manifest').version")
+          if [ "$m_id" != "$id" ] || [ "$m_version" != "$version" ]; then
+            echo "::error::Tag says $id $version but $manifest says $m_id $m_version"; exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Pack
+        env:
+          PLUGIN_ID: ${{ steps.tag.outputs.id }}
+        run: |
+          set -euo pipefail
+          node scripts/plugins/pack-plugin.mjs "plugins/$PLUGIN_ID" out > out-pack.json
+          cat out-pack.json
+
+      - name: Create the plugin release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          file=$(node -p "require('./out-pack.json').file")
+          gh release create "$TAG" "out/$file" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "Plugin package. Install it from the app: Settings → Plugins." --latest=false
+
+      - name: Update plugins-index.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view plugins-index --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create plugins-index --repo "$GITHUB_REPOSITORY" --title "Plugin index" \
+              --notes "The list of official plugins the app reads. Updated by the plugin release workflow." --latest=false
+          fi
+          rm -f plugins-index.json
+          gh release download plugins-index --repo "$GITHUB_REPOSITORY" --pattern plugins-index.json || true
+          [ -f plugins-index.json ] || echo '{"plugins":[]}' > plugins-index.json
+          node -e "
+            const p = require('./out-pack.json');
+            const entry = { ...p.entry, url: 'https://github.com/' + process.env.GITHUB_REPOSITORY + '/releases/download/' + process.env.TAG + '/' + p.file };
+            require('fs').writeFileSync('entry.json', JSON.stringify(entry));
+          "
+          node scripts/plugins/update-index.mjs plugins-index.json entry.json
+          cat plugins-index.json
+          gh release upload plugins-index plugins-index.json --repo "$GITHUB_REPOSITORY" --clobber
