@@ -330,6 +330,355 @@ pub(crate) fn read_manifest(plugins_dir: &Path, id: &str) -> Option<Manifest> {
     serde_json::from_slice(&raw).ok()
 }
 
+// ---------------------------------------------------------------------------
+// Network and HTTP handlers
+// ---------------------------------------------------------------------------
+
+pub(crate) const INDEX_URL: &str =
+    "https://github.com/wshin2000-SJman/studymd-ai/releases/download/plugins-index/plugins-index.json";
+const MAX_INDEX_BYTES: u64 = 1024 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 60 * 1024 * 1024;
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Debug builds only: `MTL_PLUGIN_INDEX_URL` points at a local test index.
+fn index_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(u) = std::env::var("MTL_PLUGIN_INDEX_URL") {
+        if !u.trim().is_empty() {
+            return u.trim().to_string();
+        }
+    }
+    INDEX_URL.to_string()
+}
+
+/// Loopback `http://` is accepted only in debug builds (local test server).
+fn allow_loopback_http() -> bool {
+    cfg!(debug_assertions)
+}
+
+pub(crate) fn download_url_ok(url: &str, allow_loopback_http: bool) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    match u.scheme() {
+        "https" => u.host_str().is_some(),
+        "http" => allow_loopback_http && matches!(u.host_str(), Some("127.0.0.1") | Some("localhost")),
+        _ => false,
+    }
+}
+
+/// HTTP client for the catalog and packages: follows at most 5 redirects, and only to https.
+pub(crate) fn build_client() -> reqwest::Result<reqwest::Client> {
+    let allow = allow_loopback_http();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if download_url_ok(attempt.url().as_str(), allow) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+}
+
+pub(crate) fn catalog_from_response(status: u16, bytes: &[u8]) -> Result<Vec<CatalogEntry>, PluginError> {
+    if status == 404 {
+        return Ok(vec![]);
+    }
+    if !(200..300).contains(&status) {
+        return Err(PluginError::Network(format!("HTTP {status}")));
+    }
+    parse_catalog(bytes)
+}
+
+async fn read_capped(mut resp: reqwest::Response, max: u64) -> Result<Vec<u8>, PluginError> {
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(PluginError::TooBig);
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| PluginError::Network(e.to_string()))? {
+        out.extend_from_slice(&chunk);
+        if out.len() as u64 > max {
+            return Err(PluginError::TooBig);
+        }
+    }
+    Ok(out)
+}
+
+async fn download_capped(client: &reqwest::Client, url: &str, max: u64) -> Result<Vec<u8>, PluginError> {
+    let resp = client.get(url).send().await.map_err(|e| PluginError::Network(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(PluginError::Network(format!("HTTP {}", resp.status().as_u16())));
+    }
+    read_capped(resp, max).await
+}
+
+async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<CatalogEntry>, PluginError> {
+    let url = index_url();
+    if !download_url_ok(&url, allow_loopback_http()) {
+        return Err(PluginError::Network(format!("bad index url {url}")));
+    }
+    let resp = client.get(&url).send().await.map_err(|e| PluginError::Network(e.to_string()))?;
+    let status = resp.status().as_u16();
+    let bytes = if resp.status().is_success() { read_capped(resp, MAX_INDEX_BYTES).await? } else { Vec::new() };
+    catalog_from_response(status, &bytes)
+}
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use std::sync::Arc;
+
+use crate::AppState;
+
+fn plugins_root(state: &AppState) -> PathBuf {
+    state.config.data_dir.join("plugins")
+}
+
+fn err_resp(e: PluginError) -> Response {
+    let status = match e {
+        PluginError::BadId | PluginError::BadPackage(_) | PluginError::Mismatch | PluginError::NeedsAppUpdate => {
+            StatusCode::BAD_REQUEST
+        }
+        PluginError::NotFound => StatusCode::NOT_FOUND,
+        PluginError::TooBig => StatusCode::PAYLOAD_TOO_LARGE,
+        PluginError::Network(_) => StatusCode::BAD_GATEWAY,
+        PluginError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(serde_json::json!({ "detail": e.message() }))).into_response()
+}
+
+/// Runs blocking file work off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, PluginError> + Send + 'static,
+) -> Result<T, PluginError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| PluginError::Io(e.to_string()))?
+}
+
+#[derive(Serialize)]
+struct ListedPlugin {
+    id: String,
+    name: LocalText,
+    version: String,
+    enabled: bool,
+    kind: String,
+    entry: String,
+}
+
+/// Installed plugins whose manifest can be read.
+fn listed(dir: &Path) -> Vec<ListedPlugin> {
+    read_installed(dir)
+        .into_iter()
+        .filter_map(|e| {
+            let m = read_manifest(dir, &e.id)?;
+            Some(ListedPlugin {
+                id: e.id,
+                name: m.name,
+                version: m.version,
+                enabled: e.enabled,
+                kind: m.kind,
+                entry: m.web.map(|w| w.entry).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn is_installed(dir: &Path, id: &str) -> bool {
+    read_installed(dir).iter().any(|e| e.id == id)
+}
+
+pub async fn list_plugins(State(state): State<Arc<AppState>>) -> Response {
+    let dir = plugins_root(&state);
+    match blocking(move || Ok(listed(&dir))).await {
+        Ok(list) => Json(serde_json::json!({ "app_version": env!("CARGO_PKG_VERSION"), "plugins": list })).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+pub async fn get_catalog(State(state): State<Arc<AppState>>) -> Response {
+    let entries = match fetch_catalog(&state.plugin_client).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(e),
+    };
+    let dir = plugins_root(&state);
+    let installed = match blocking(move || Ok(read_installed(&dir))).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(e),
+    };
+    let plugins: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|c| {
+            let inst = installed.iter().find(|i| i.id == c.id).map(|i| i.version.clone());
+            let update_available = inst.as_deref().is_some_and(|v| version_cmp(&c.version, v) == Ordering::Greater);
+            serde_json::json!({
+                "id": c.id,
+                "name": c.name,
+                "description": c.description,
+                "version": c.version,
+                "min_app_version": c.min_app_version,
+                "installed_version": inst,
+                "update_available": update_available,
+                "compatible": is_compatible(&c.min_app_version),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "plugins": plugins })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct InstallBody {
+    id: String,
+}
+
+pub async fn install(State(state): State<Arc<AppState>>, Json(body): Json<InstallBody>) -> Response {
+    if !id_ok(&body.id) {
+        return err_resp(PluginError::BadId);
+    }
+    let _guard = state.plugin_lock.lock().await;
+    let result = async {
+        let catalog = fetch_catalog(&state.plugin_client).await?;
+        let entry = catalog.into_iter().find(|c| c.id == body.id).ok_or(PluginError::NotFound)?;
+        if !is_compatible(&entry.min_app_version) {
+            return Err(PluginError::NeedsAppUpdate);
+        }
+        if !download_url_ok(&entry.url, allow_loopback_http()) {
+            return Err(PluginError::Network(format!("bad package url {}", entry.url)));
+        }
+        if entry.size > MAX_PACKAGE_BYTES {
+            return Err(PluginError::TooBig);
+        }
+        let bytes = download_capped(&state.plugin_client, &entry.url, MAX_PACKAGE_BYTES).await?;
+        let dir = plugins_root(&state);
+        let id = entry.id.clone();
+        blocking(move || {
+            check_package(&bytes, &entry)?;
+            install_package(&dir, &entry, &bytes)?;
+            listed(&dir).into_iter().find(|p| p.id == id).ok_or(PluginError::NotFound)
+        })
+        .await
+    }
+    .await;
+    match result {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct EnabledBody {
+    enabled: bool,
+}
+
+pub async fn set_enabled_route(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<EnabledBody>,
+) -> Response {
+    let _guard = state.plugin_lock.lock().await;
+    let dir = plugins_root(&state);
+    match blocking(move || set_enabled(&dir, &id, body.enabled)).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+pub async fn remove_route(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
+    let _guard = state.plugin_lock.lock().await;
+    let dir = plugins_root(&state);
+    match blocking(move || remove_plugin(&dir, &id)).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+pub async fn get_config(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
+    let dir = plugins_root(&state);
+    let result = blocking(move || {
+        if !id_ok(&id) {
+            return Err(PluginError::BadId);
+        }
+        if !is_installed(&dir, &id) {
+            return Err(PluginError::NotFound);
+        }
+        Ok(fs::read(dir.join(&id).join("config.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .unwrap_or(serde_json::Value::Null))
+    })
+    .await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+pub async fn put_config(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if body.len() > MAX_CONFIG_BYTES {
+        return err_resp(PluginError::TooBig);
+    }
+    if serde_json::from_slice::<serde_json::Value>(&body).is_err() {
+        return err_resp(PluginError::BadPackage("config is not JSON".into()));
+    }
+    let dir = plugins_root(&state);
+    let result = blocking(move || {
+        if !id_ok(&id) {
+            return Err(PluginError::BadId);
+        }
+        if !is_installed(&dir, &id) {
+            return Err(PluginError::NotFound);
+        }
+        atomic_write_bytes(&dir.join(&id).join("config.json"), &body, false)?;
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+/// A file of an installed, enabled plugin, from `<id>/pkg/` only.
+pub async fn serve_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, rel)): AxumPath<(String, String)>,
+) -> Response {
+    let dir = plugins_root(&state);
+    let found = blocking(move || {
+        if !id_ok(&id) || !relative_inside(&rel) {
+            return Err(PluginError::NotFound);
+        }
+        if !read_installed(&dir).iter().any(|e| e.id == id && e.enabled) {
+            return Err(PluginError::NotFound);
+        }
+        let pkg = fs::canonicalize(dir.join(&id).join("pkg")).map_err(|_| PluginError::NotFound)?;
+        let target = fs::canonicalize(pkg.join(&rel)).map_err(|_| PluginError::NotFound)?;
+        if !target.starts_with(&pkg) || !target.is_file() {
+            return Err(PluginError::NotFound);
+        }
+        let bytes = fs::read(&target).map_err(|_| PluginError::NotFound)?;
+        Ok((bytes, rel))
+    })
+    .await;
+    match found {
+        Ok((bytes, rel)) => (
+            [
+                (header::CONTENT_TYPE, crate::content_type_for(&rel)),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => err_resp(PluginError::NotFound),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -374,6 +723,27 @@ pub(crate) mod tests {
 
     pub(crate) fn good_package(id: &str, version: &str) -> Vec<u8> {
         make_zip(&[("manifest.json", &manifest_json(id, version)), ("web/index.js", "export function activate() {}")])
+    }
+
+    #[test]
+    fn catalog_404_is_empty() {
+        assert_eq!(catalog_from_response(404, b""), Ok(vec![]));
+        assert!(matches!(catalog_from_response(500, b""), Err(PluginError::Network(_))));
+        assert!(matches!(catalog_from_response(200, b"nope"), Err(PluginError::BadPackage(_))));
+        let ok = br#"{"plugins":[{"id":"a","name":{"ko":"a","en":"a"},"version":"1","url":"https://x","size":1,"sha256":"00"}]}"#;
+        assert_eq!(catalog_from_response(200, ok).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn download_url_rules() {
+        assert!(download_url_ok("https://x/a.zip", false));
+        assert!(!download_url_ok("http://x/a.zip", false));
+        assert!(!download_url_ok("http://127.0.0.1:9/x", false));
+        assert!(download_url_ok("http://127.0.0.1:9/x", true));
+        assert!(download_url_ok("http://localhost:9/x", true));
+        assert!(!download_url_ok("http://example.com/x", true));
+        assert!(!download_url_ok("file:///x", true));
+        assert!(!download_url_ok("not a url", true));
     }
 
     #[test]
