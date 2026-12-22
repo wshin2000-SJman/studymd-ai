@@ -1,9 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ImageOff } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkBreaks from 'remark-breaks';
-import remarkMath from 'remark-math';
+import type { Pluggable } from 'unified';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import {
@@ -20,8 +18,7 @@ import { extractToc, isRemoteUrl, markdownExtrasNeeded, remoteHost } from '../ut
 import type { TocItem } from '../types';
 import { t } from '../i18n/index.ts';
 import { useLang, useT } from '../i18n/useT.ts';
-import remarkHighlight from '../utils/remarkHighlight';
-import remarkDropSpot from '../utils/remarkDropSpot';
+import { remarkPluginsFor } from '../utils/remarkPlugins';
 import { DropSpotMark } from './DropSpotMark';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
@@ -61,6 +58,7 @@ const SANITIZE_SCHEMA = {
       'dataFootnoteRef',
       'dataFootnoteBackref',
       'ariaDescribedBy',
+      'dataWikiTarget',
     ],
     section: ['dataFootnotes', SAFE_CLASS_NAME],
   },
@@ -69,14 +67,16 @@ const SANITIZE_SCHEMA = {
 type RehypePlugins = NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']>;
 type RehypePlugin = RehypePlugins[number];
 
-// Disable single-tilde strikethrough so Korean number ranges like "5~10분 ... 20~30분" never turn into <del>.
-const REMARK_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
-  [remarkGfm, { singleTilde: false }],
-  remarkBreaks,
-  remarkMath,
-  remarkHighlight,
-  remarkDropSpot,
-];
+// Wikilinks ([[note]]) load only when Settings › Extra features › links is on.
+let wikiPlugin: Pluggable | null = null;
+let wikiLoading: Promise<void> | null = null;
+
+function loadWiki(): Promise<void> {
+  wikiLoading ??= import('../utils/remarkWikiLink').then((m) => {
+    wikiPlugin = m.default;
+  });
+  return wikiLoading;
+}
 // IMPORTANT: rehypeSanitize runs right after rehypeRaw (before rehypeKatex & rehypeHighlight)
 // so untrusted raw HTML is stripped while KaTeX math and syntax highlighting render cleanly.
 const BASE_REHYPE_PLUGINS: RehypePlugins = [rehypeRaw, [rehypeSanitize, SANITIZE_SCHEMA]];
@@ -249,6 +249,10 @@ interface RichMarkdownProps {
   onToggleCheckbox?: (line: number) => void;
   /** Return true when the footnote was found and shown. */
   onFootnoteClick?: (fnKey: string) => boolean;
+  /** Turns [[note]] into links (Settings › Extra features). */
+  wikiLinks?: boolean;
+  /** Called with the link's target text (before `|`). Read through a ref; changing it never redraws. */
+  onWikiLinkClick?: (target: string) => void;
 }
 
 /** Scrolls to an in-page anchor (#id) inside the nearest Markdown container. */
@@ -289,12 +293,23 @@ function sameRender(prev: RichMarkdownProps, next: RichMarkdownProps): boolean {
     prev.enableHeadingIds === next.enableHeadingIds &&
     prev.sourcePositions === next.sourcePositions &&
     prev.onToggleCheckbox === next.onToggleCheckbox &&
-    prev.onFootnoteClick === next.onFootnoteClick
+    prev.onFootnoteClick === next.onFootnoteClick &&
+    Boolean(prev.wikiLinks) === Boolean(next.wikiLinks)
   );
 }
 
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
-  ({ content, toc, tocSource, enableHeadingIds = false, sourcePositions = false, onToggleCheckbox, onFootnoteClick }) => {
+  ({
+    content,
+    toc,
+    tocSource,
+    enableHeadingIds = false,
+    sourcePositions = false,
+    onToggleCheckbox,
+    onFootnoteClick,
+    wikiLinks = false,
+    onWikiLinkClick,
+  }) => {
     const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
     // Bumped when an add-on finishes loading, so the note renders again with it.
     const [extrasLoaded, setExtrasLoaded] = useState(0);
@@ -314,10 +329,15 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           codeLoading = null;
         });
       }
+      if (wikiLinks && !wikiPlugin) {
+        loadWiki().then(done, () => {
+          wikiLoading = null;
+        });
+      }
       return () => {
         alive = false;
       };
-    }, [needs.math, needs.code, content]);
+    }, [needs.math, needs.code, content, wikiLinks]);
 
     const rehypePlugins = useMemo<RehypePlugins>(() => {
       const list = [...BASE_REHYPE_PLUGINS];
@@ -348,8 +368,11 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     onToggleRef.current = onToggleCheckbox;
     const onFootnoteRef = useRef(onFootnoteClick);
     onFootnoteRef.current = onFootnoteClick;
+    const onWikiRef = useRef(onWikiLinkClick);
+    onWikiRef.current = onWikiLinkClick;
     const canToggle = Boolean(onToggleCheckbox);
     const canFootnote = Boolean(onFootnoteClick);
+    const canWiki = wikiLinks && Boolean(onWikiLinkClick);
 
     // The link/image labels read the current language when the components are built, so rebuild on a language change.
     const lang = useLang();
@@ -534,6 +557,31 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           return <input type={type} checked={checked} {...props} />;
         },
         a: ({ node: _node, href, children, ...props }) => {
+          const wikiTarget = (props as Record<string, unknown>)['data-wiki-target'];
+          if (typeof wikiTarget === 'string') {
+            if (!canWiki) return <span>{children}</span>;
+            const open = () => onWikiRef.current?.(wikiTarget);
+            return (
+              <a
+                role="link"
+                tabIndex={0}
+                data-wiki-target={wikiTarget}
+                title={t().wikiLinkTitle(wikiTarget)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  open();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    open();
+                  }
+                }}
+              >
+                {children}
+              </a>
+            );
+          }
           const isFnRef =
             Boolean(href) &&
             ((href!.startsWith('#') && href!.includes('fn-')) ||
@@ -580,10 +628,10 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           );
         },
       };
-    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, lang]);
+    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, lang]);
 
     return (
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins} components={components}>
+      <ReactMarkdown remarkPlugins={remarkPluginsFor(wikiLinks ? wikiPlugin : null)} rehypePlugins={rehypePlugins} components={components}>
         {content}
       </ReactMarkdown>
     );

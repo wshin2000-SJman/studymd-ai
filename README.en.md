@@ -116,7 +116,15 @@ The Releases page includes **`SHA256SUMS.txt`**, which lists a unique value (SHA
 - The search box's **[Name / Text]** toggle lets you search the text of every `.md` note in the folder, and clicking a result jumps straight to that line.
 - The live **outline** in the left tab parses `#` to `######` headings in real time so you can jump with a click.
 
-### 5. 13-level library growth rank (My Tiny Library Rank)
+### 5. Links, backlinks & graph (off by default)
+Turn it on in **API key / Settings → Extra features**. Until then nothing new appears on screen.
+- Write `[[note name]]` or `[[note name|shown text]]` in a note and the preview turns it into a link to that note. Type `[[` in the editor to pick a note name.
+- Clicking a note that doesn't exist asks whether to create it, in the same folder as the current note.
+- The 🔗 number in the note's top bar counts the notes that link here. Click it for the list; pick one to jump to the line with the link.
+- The **Graph** button shows every note and link on one map. Wheel to zoom, drag to move, search by name, click a dot to open that note.
+- When several folders hold a note with the same name, the one in the same folder wins. Write `[[folder/name]]` for another folder and `[[/name]]` for the top folder.
+
+### 6. 13-level library growth rank (My Tiny Library Rank)
 As you accumulate knowledge by writing notes and adding footnotes (character `+1 pt` · note `+300 pt` · footnote `+150 pt`), your library rank at the top grows. Click the rank badge at the top to see your progress to the next rank and your statistics.
 
 | Lv | Rank | Points needed | Lv | Rank | Points needed |

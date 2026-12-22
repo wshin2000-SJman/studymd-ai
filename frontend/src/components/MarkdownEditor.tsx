@@ -46,6 +46,9 @@ import { getLang, t as tr, type Lang } from '../i18n/index.ts';
 import { useLang } from '../i18n/useT.ts';
 import { dropSpotExtension } from './dropSpotWidget.ts';
 import { DROP_SPOT_MARK, placeDropSpotChanges } from '../utils/dropSpot.ts';
+import { wikiLinkCompletion } from './wikiLinkCompletion.ts';
+
+const NO_PATHS: readonly string[] = [];
 
 export interface CursorStatus {
   line: number;
@@ -84,6 +87,12 @@ interface MarkdownEditorProps {
   onCursorChange?: (status: CursorStatus) => void;
   onScrollFraction?: (fraction: number) => void;
   onPasteImage?: (file: File) => Promise<void>;
+  /** `[[` autocomplete of note names (Settings › Extra features › links). */
+  wikiLinks?: boolean;
+  /** Every note path; read on each completion, so a new list never reconfigures the editor. */
+  notePaths?: readonly string[];
+  /** The open note, left out of the completion and used for same-folder order. */
+  currentPath?: string | null;
 }
 
 const markdownHighlightStyle = HighlightStyle.define([
@@ -321,11 +330,29 @@ function runFormat(
 }
 
 export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorProps>(
-  ({ value, onChange, onFocus, onCursorChange, onScrollFraction, onPasteImage }, ref) => {
+  (
+    {
+      value,
+      onChange,
+      onFocus,
+      onCursorChange,
+      onScrollFraction,
+      onPasteImage,
+      wikiLinks = false,
+      notePaths = NO_PATHS,
+      currentPath = null,
+    },
+    ref
+  ) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const phrasesCompartmentRef = useRef(new Compartment());
     const placeholderCompartmentRef = useRef(new Compartment());
     const dropSpotCompartmentRef = useRef(new Compartment());
+    const wikiCompartmentRef = useRef(new Compartment());
+    const wikiSourceRef = useRef({ notePaths, fromPath: currentPath });
+    wikiSourceRef.current = { notePaths, fromPath: currentPath };
+    const wikiExtension = (on: boolean) => (on ? wikiLinkCompletion(() => wikiSourceRef.current) : []);
+    const wikiOnRef = useRef(wikiLinks);
     const lang = useLang();
     const viewRef = useRef<EditorView | null>(null);
     const onChangeRef = useRef(onChange);
@@ -475,6 +502,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           editorTheme,
           placeholderCompartmentRef.current.of(cmPlaceholder(tr().editorPlaceholder)),
           dropSpotCompartmentRef.current.of(dropSpotExtension()),
+          wikiCompartmentRef.current.of(wikiExtension(wikiOnRef.current)),
           customShortcuts,
           keymap.of([
             ...closeBracketsKeymap,
@@ -539,6 +567,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         ],
       });
     }, [lang]);
+
+    // Only the switch reconfigures; the note list is read through wikiSourceRef.
+    useEffect(() => {
+      if (wikiOnRef.current === wikiLinks) return;
+      wikiOnRef.current = wikiLinks;
+      viewRef.current?.dispatch({ effects: wikiCompartmentRef.current.reconfigure(wikiExtension(wikiLinks)) });
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [wikiLinks]);
 
     useEffect(() => {
       syncExternalValue();

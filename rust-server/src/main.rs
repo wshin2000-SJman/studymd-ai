@@ -4,6 +4,7 @@
 
 mod config;
 mod i18n;
+mod links;
 mod llm;
 mod notes;
 
@@ -74,6 +75,7 @@ p{margin:0;color:#5c4f42}
 pub struct AppState {
     pub config: ConfigManager,
     pub stats_cache: Arc<StatsCache>,
+    pub links_cache: Arc<links::LinksCache>,
     pub http_client: reqwest::Client,
     pub session_token: String,
     pub launch_secret: String,
@@ -689,6 +691,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/chat/followup/stream", post(llm::followup_stream))
         .route("/api/notes", get(notes::list_notes).post(notes::create_note))
         .route("/api/notes/stats", get(notes::get_library_stats))
+        .route("/api/notes/links", get(links::get_note_links))
         .route("/api/notes/search", get(notes::search_notes))
         .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder))
         .route("/api/notes/folders/*path", delete(notes::delete_folder))
@@ -819,6 +822,7 @@ async fn main() {
     let state = Arc::new(AppState {
         config,
         stats_cache: Arc::new(RwLock::new(HashMap::new())),
+        links_cache: Arc::new(RwLock::new(HashMap::new())),
         http_client,
         session_token: generate_token(),
         launch_secret: launch_secret.clone(),
@@ -1004,6 +1008,7 @@ mod tests {
         Arc::new(AppState {
             config: ConfigManager::for_test(&t.0),
             stats_cache: Arc::new(RwLock::new(HashMap::new())),
+            links_cache: Arc::new(RwLock::new(HashMap::new())),
             http_client: reqwest::Client::new(),
             session_token: TOKEN.into(),
             launch_secret: SECRET.into(),

@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
-import { X, KeyRound, Save, CheckCircle2, FolderOpen, RefreshCw, Palette } from 'lucide-react';
+import { X, KeyRound, Save, CheckCircle2, FolderOpen, RefreshCw, Palette, Puzzle } from 'lucide-react';
+import { getLinksFeature, setLinksFeature } from '../utils/linksFeature';
 import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
@@ -84,6 +85,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     initialBasesRef.current.custom.trim().replace(/\/+$/, '');
   const [notesDir, setNotesDir] = useState(settings.notes_dir);
   const [systemPrompt, setSystemPrompt] = useState(settings.system_prompt);
+  const [linksOn, setLinksOn] = useState(getLinksFeature);
   const [saving, setSaving] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
   const [liveModels, setLiveModels] = useState<string[]>([]);
@@ -192,6 +194,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         system_prompt: systemPrompt,
       });
       applyTheme(theme, true);
+      if (linksOn !== getLinksFeature()) setLinksFeature(linksOn);
       onSaved(updated);
       onClose();
     } catch (err) {
@@ -267,6 +270,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })}
             </div>
+          </div>
+          {/* Extra features (off by default; applied on save) */}
+          <div>
+            <label className="mb-2 flex items-center gap-1.5 font-medium text-slate-300">
+              <Puzzle className="h-3.5 w-3.5 text-indigo-400" />
+              {tr.settingsExtrasTitle}
+            </label>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2">
+              <input
+                type="checkbox"
+                checked={linksOn}
+                onChange={(e) => setLinksOn(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-indigo-500"
+              />
+              <span className="min-w-0">
+                <span className="block font-medium text-slate-200">{tr.settingsLinksLabel}</span>
+                <span className="block text-[10px] text-slate-400">{tr.settingsLinksDesc}</span>
+              </span>
+            </label>
           </div>
           {/* Local notes directory */}
           <div>

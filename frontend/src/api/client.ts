@@ -3,6 +3,7 @@ import type {
   AppSettings,
   LibraryStats,
   NoteContent,
+  NoteLinks,
   NoteSummary,
   SearchMatch,
 } from '../types';
@@ -162,6 +163,11 @@ export async function listNotesInfo(): Promise<{ notes: NoteSummary[]; truncated
 
 export async function getLibraryStats(): Promise<LibraryStats> {
   return apiJson<LibraryStats>('/api/notes/stats');
+}
+
+/** Every note's `[[...]]` targets (only notes that have links). */
+export async function getNoteLinks(signal?: AbortSignal): Promise<{ notes: NoteLinks[]; truncated: boolean }> {
+  return apiJson<{ notes: NoteLinks[]; truncated: boolean }>('/api/notes/links', { signal });
 }
 
 export async function searchNotes(query: string): Promise<SearchMatch[]> {

@@ -16,3 +16,4 @@
 - 미리보기 `RichMarkdown`은 props가 같으면 다시 그리지 않는다(`sameRender`). 여기에 넘기는 콜백이 글자마다 새로 만들어지면 큰 노트 분할 보기에서 키마다 전체를 다시 그린다(547 KB에서 0.12초). 콜백 안에서 바뀌는 값은 ref로 읽는다.
 - 넣을 자리 표시 줄은 `<!-- mtl-drop-spot -->` 이고, 넣기는 모두 `utils/dropSpot.ts`의 `insertAtDropSpot`/`applyDropSpotAnswer`로 한다. AI에게 보낼 노트 글은 `stripDropSpots`를 거친다. 노트 전체를 훑는 검사를 키 입력마다 돌리지 않는다(550 KB 노트).
 - 새 화면 문구는 frontend/src/i18n/ko.ts·en.ts 에, 새 서버 사용자용 문구는 i18n::tr / tr! 로 넣는다. 한국어 문구를 비교하거나 고쳐 쓰지 않는다.
+- 위키링크(`[[...]]`) 해석 규칙(대소문자·NFC·`.md`·`#`·같은 폴더 우선·`/이름`=맨 위 폴더)은 `frontend/src/utils/wikiLink.ts` 한 곳에만 있다. 서버 `links.rs`는 원본 대상 글자만 모아 준다. 링크·백링크·그래프는 설정의 "추가 기능" 스위치(localStorage `studymd_links_feature`)가 켜졌을 때만 불러온다.
