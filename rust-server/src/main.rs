@@ -5,6 +5,7 @@
 mod config;
 mod i18n;
 mod links;
+mod plugins;
 mod llm;
 mod notes;
 
