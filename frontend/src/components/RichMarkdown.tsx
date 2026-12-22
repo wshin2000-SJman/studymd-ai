@@ -21,6 +21,8 @@ import type { TocItem } from '../types';
 import { t } from '../i18n/index.ts';
 import { useLang, useT } from '../i18n/useT.ts';
 import remarkHighlight from '../utils/remarkHighlight';
+import remarkDropSpot from '../utils/remarkDropSpot';
+import { DropSpotMark } from './DropSpotMark';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
 // borrow app styles (e.g. "fixed inset-0") to draw over the screen.
@@ -50,7 +52,7 @@ const SANITIZE_SCHEMA = {
     details: ['open'],
     code: [SAFE_CLASS_NAME],
     span: [...(defaultSchema.attributes?.span || []), SAFE_CLASS_NAME],
-    div: [...(defaultSchema.attributes?.div || []), SAFE_CLASS_NAME],
+    div: [...(defaultSchema.attributes?.div || []), [...SAFE_CLASS_NAME, 'mtl-drop-spot']],
     ul: [...(defaultSchema.attributes?.ul || []), SAFE_CLASS_NAME],
     ol: [...(defaultSchema.attributes?.ol || []), SAFE_CLASS_NAME],
     li: [SAFE_CLASS_NAME],
@@ -73,6 +75,7 @@ const REMARK_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['re
   remarkBreaks,
   remarkMath,
   remarkHighlight,
+  remarkDropSpot,
 ];
 // IMPORTANT: rehypeSanitize runs right after rehypeRaw (before rehypeKatex & rehypeHighlight)
 // so untrusted raw HTML is stripped while KaTeX math and syntax highlighting render cleanly.
@@ -380,6 +383,12 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
         h4: heading('h4'),
         h5: heading('h5'),
         h6: heading('h6'),
+        div: ({ node: _node, children, ...props }) =>
+          typeof props.className === 'string' && props.className.split(/\s+/).includes('mtl-drop-spot') ? (
+            <DropSpotMark />
+          ) : (
+            <div {...props}>{children}</div>
+          ),
         p: ({ node, children, ...props }) => (
           <p {...src(node)} {...props}>
             {children}

@@ -322,4 +322,9 @@ export const ko = {
   askAboutThis: '이 내용 추가 질문',
   wsFootnote: (key: string) => `주석 [^${key}]`,
   saving: '저장 중...',
+  dropSpotName: '넣을 자리',
+  dropSpotBubble: '여기 넣을게요!',
+  dropSpotPlace: '넣을 자리',
+  dropSpotPlaceTitle: '커서 위치에 "넣을 자리"를 표시해요. 스크랩이 여기에 들어가요',
+  dropSpotRemove: '넣을 자리 지우기',
 };

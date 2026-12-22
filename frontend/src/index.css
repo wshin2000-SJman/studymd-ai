@@ -261,3 +261,56 @@
 [data-theme='warm-paper'] .hljs-property {
   color: #be123c;
 }
+
+/* Drop spot ("넣을 자리") — shared by the editor widget and the preview. */
+.mtl-drop-spot {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  margin: 6px 0 2px 10px;
+  height: 40px;
+  user-select: none;
+}
+.mtl-drop-spot__face {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  overflow: hidden;
+  border-radius: 50% 50% 8px 8px;
+  border: 2px solid rgb(var(--c-accent-400));
+}
+.mtl-drop-spot__face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 15%;
+}
+.mtl-drop-spot__bubble {
+  margin-bottom: 14px;
+  padding: 4px 10px;
+  border-radius: 12px 12px 12px 2px;
+  background: rgb(var(--c-accent-400));
+  color: rgb(var(--c-accent-950));
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mtl-drop-spot__line {
+  flex: 1;
+  height: 2px;
+  margin-bottom: 6px;
+  background: rgb(var(--c-accent-400) / 0.55);
+}
+.mtl-drop-spot__remove {
+  margin-bottom: 2px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: rgb(var(--c-accent-400));
+  opacity: 0;
+  cursor: pointer;
+}
+.mtl-drop-spot:hover .mtl-drop-spot__remove,
+.mtl-drop-spot__remove:focus-visible {
+  opacity: 1;
+}

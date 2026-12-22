@@ -324,4 +324,9 @@ export const en: typeof ko = {
   askAboutThis: 'Ask about this',
   wsFootnote: (key: string) => `Footnote [^${key}]`,
   saving: 'Saving...',
+  dropSpotName: 'Drop spot',
+  dropSpotBubble: "I'll put it here!",
+  dropSpotPlace: 'Drop spot',
+  dropSpotPlaceTitle: 'Mark a "drop spot" at the cursor. Clips will go here',
+  dropSpotRemove: 'Remove drop spot',
 };

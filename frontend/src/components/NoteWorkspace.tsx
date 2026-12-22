@@ -42,6 +42,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import type { CursorStatus, MarkdownEditorHandle } from './MarkdownEditor';
 import { RichMarkdown } from './RichMarkdown';
+import logo from '../assets/logo-192.png';
 import type { FollowUpSelection, TocItem } from '../types';
 import { t } from '../i18n/index.ts';
 import { useT } from '../i18n/useT.ts';
@@ -876,6 +877,22 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Sigma className="h-3.5 w-3.5" />
+              </button>
+              <span className="mx-1 h-3.5 w-px bg-slate-800" />
+              <button
+                type="button"
+                onClick={() => editorRef.current?.placeDropSpot()}
+                title={tr.dropSpotPlaceTitle}
+                className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
+              >
+                <img
+                  src={logo}
+                  alt=""
+                  draggable={false}
+                  className="h-4 w-4 rounded-full object-cover"
+                  style={{ objectPosition: '50% 15%' }}
+                />
+                {tr.dropSpotPlace}
               </button>
 
               {/* Visual Table Picker */}

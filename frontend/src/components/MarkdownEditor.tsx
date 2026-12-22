@@ -44,6 +44,8 @@ import {
 import { tags as t } from '@lezer/highlight';
 import { getLang, t as tr, type Lang } from '../i18n/index.ts';
 import { useLang } from '../i18n/useT.ts';
+import { dropSpotExtension } from './dropSpotWidget.ts';
+import { findDropSpot, placeDropSpotChanges } from '../utils/dropSpot.ts';
 
 export interface CursorStatus {
   line: number;
@@ -63,6 +65,8 @@ export interface MarkdownEditorHandle {
   getSelectedText: () => string;
   /** Current selection (trimmed) with its exact offsets in the document. */
   getSelectionRange: () => { from: number; to: number; text: string } | null;
+  /** Put the drop spot at the cursor (moves it if one already exists). One undo step. */
+  placeDropSpot: () => void;
   openSearch: () => void;
   /** Opens the find & replace panel with the replace field focused. */
   openReplace: () => void;
@@ -321,6 +325,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     const containerRef = useRef<HTMLDivElement | null>(null);
     const phrasesCompartmentRef = useRef(new Compartment());
     const placeholderCompartmentRef = useRef(new Compartment());
+    const dropSpotCompartmentRef = useRef(new Compartment());
     const lang = useLang();
     const viewRef = useRef<EditorView | null>(null);
     const onChangeRef = useRef(onChange);
@@ -469,6 +474,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           phrasesCompartmentRef.current.of(searchPhrases(getLang())),
           editorTheme,
           placeholderCompartmentRef.current.of(cmPlaceholder(tr().editorPlaceholder)),
+          dropSpotCompartmentRef.current.of(dropSpotExtension()),
           customShortcuts,
           keymap.of([
             ...closeBracketsKeymap,
@@ -529,6 +535,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         effects: [
           phrasesCompartmentRef.current.reconfigure(searchPhrases(lang)),
           placeholderCompartmentRef.current.reconfigure(cmPlaceholder(tr().editorPlaceholder)),
+          dropSpotCompartmentRef.current.reconfigure(dropSpotExtension()),
         ],
       });
     }, [lang]);
@@ -588,6 +595,21 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           const lead = raw.length - raw.trimStart().length;
           const from = sel.from + lead;
           return { from, to: from + text.length, text };
+        },
+        placeDropSpot: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          const changes = placeDropSpotChanges(view.state.doc.toString(), view.state.selection.main.head);
+          const next = view.state.update({ changes, userEvent: 'input' });
+          const spot = findDropSpot(next.newDoc.toString());
+          view.dispatch(
+            view.state.update({
+              changes,
+              userEvent: 'input',
+              effects: spot ? EditorView.scrollIntoView(spot.from, { y: 'nearest', yMargin: 40 }) : undefined,
+            })
+          );
+          view.focus();
         },
         openSearch: () => {
           const view = viewRef.current;
