@@ -11,3 +11,9 @@ export function clipSource(md: string, start: number, end: number): string {
   if (!Number.isFinite(min) || min === 0) return lines.join('\n');
   return lines.map((l) => (l.trim() ? l.slice(min) : '')).join('\n');
 }
+
+/** Where a list item's own text ends: before its first nested list, if it has one. */
+export function ownEnd(start: number, end: number, nestedListStart: number | null | undefined): number {
+  if (typeof nestedListStart !== 'number' || nestedListStart <= start || nestedListStart >= end) return end;
+  return nestedListStart;
+}

@@ -1008,6 +1008,7 @@ export default function App() {
   }, [applyLoadedSettings, settings, showToast]);
 
   const getNoteContent = useCallback(() => stripDropSpots(contentRef.current), []);
+  const getHasDropSpot = useCallback(() => hasDropSpot(contentRef.current), []);
 
   const activeModel = settings?.model || 'gemini/gemini-2.5-flash';
 
@@ -1158,6 +1159,7 @@ export default function App() {
             noteTitle={activeNoteName}
             getNoteContent={getNoteContent}
             onAppendToNote={handleAppendToNote}
+            getHasDropSpot={getHasDropSpot}
             onOpenSettings={handleOpenSettings}
           />
           </ErrorBoundary>
