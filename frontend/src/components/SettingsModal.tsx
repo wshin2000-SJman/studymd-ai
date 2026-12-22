@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { X, KeyRound, Save, CheckCircle2, FolderOpen, RefreshCw, Palette, Puzzle } from 'lucide-react';
 import { getLinksFeature, setLinksFeature } from '../utils/linksFeature';
+import { PluginsSection } from './PluginsSection';
 import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
@@ -290,6 +291,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
             </label>
           </div>
+          {/* Plugins (applied at once, not on save) */}
+          <PluginsSection />
           {/* Local notes directory */}
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">
