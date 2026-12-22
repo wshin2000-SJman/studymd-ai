@@ -65,7 +65,9 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   const tr = useT();
   const quickPrompts = [tr.followUpQuick1, tr.followUpQuick2, tr.followUpQuick3, tr.followUpQuick4];
   const [question, setQuestion] = useState(() => t().followUpDefaultQuestion);
-  const [insertMode, setInsertMode] = useState<InsertMode>(() => (hasDropSpot ? 'drop_spot' : 'below_details'));
+  const [chosenMode, setInsertMode] = useState<InsertMode>(() => (hasDropSpot ? 'drop_spot' : 'below_details'));
+  // The spot may be removed while the dialog is open: then fall back to the normal default.
+  const insertMode: InsertMode = chosenMode === 'drop_spot' && !hasDropSpot ? 'below_details' : chosenMode;
   const [answer, setAnswer] = useState('');
   /** The question the current answer belongs to (the input may have been edited since). */
   const [askedQuestion, setAskedQuestion] = useState('');
@@ -106,6 +108,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
         surrounding_context: surroundingContext,
         question: q,
         note_title: noteTitle,
+        // 'drop_spot' also sends 'below': the server knows only footnote/below.
         insert_mode: insertMode === 'footnote' ? 'footnote' : 'below',
         web_search: webSearch.on,
       },

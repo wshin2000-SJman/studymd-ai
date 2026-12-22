@@ -125,6 +125,7 @@ export default function App() {
   const deferredContent = useDeferredValue(content);
   // Same array while the headings don't change, so the sidebar and preview don't redraw.
   const tocRef = useRef<TocItem[] | null>(null);
+  const noteHasDropSpot = useMemo(() => hasDropSpot(content), [content]);
   const toc = useMemo(() => {
     tocRef.current = stableToc(tocRef.current, extractToc(deferredContent));
     return tocRef.current;
@@ -896,7 +897,13 @@ export default function App() {
         updateContent(dropped.markdown);
         setFollowUpSelection(null);
         const savedAt = await handleSaveNote(dropped.markdown);
-        showToast(savedAt === 'saved' ? t().droppedSaved : t().droppedUnsaved);
+        const msgs = t();
+        const ok = savedAt === 'saved';
+        showToast(
+          dropped.usedSpot
+            ? ok ? msgs.droppedSaved : msgs.droppedUnsaved
+            : ok ? msgs.followUpEndDone : msgs.followUpEndUnsaved
+        );
         return;
       }
       let result = applyFollowUpToMarkdown(
@@ -1197,8 +1204,8 @@ export default function App() {
         <Suspense fallback={null}>
           <FollowUpModal
             selectedText={followUpSelection.text}
-            surroundingContext={findSurroundingContext(stripDropSpots(content), followUpSelection)}
-            hasDropSpot={hasDropSpot(content)}
+            surroundingContext={stripDropSpots(findSurroundingContext(content, followUpSelection))}
+            hasDropSpot={noteHasDropSpot}
             noteTitle={activeNoteName}
             activeModel={activeModel}
             settings={settings ?? FALLBACK_SETTINGS}
