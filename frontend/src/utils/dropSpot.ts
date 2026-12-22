@@ -20,7 +20,7 @@ function eol(md: string): string {
   return md.includes('\r\n') ? '\r\n' : '\n';
 }
 
-function isMarkerLine(line: string): boolean {
+export function isMarkerLine(line: string): boolean {
   return MARK_LINE_RE.test(line);
 }
 

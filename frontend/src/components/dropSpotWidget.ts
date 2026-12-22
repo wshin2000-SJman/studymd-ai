@@ -3,9 +3,8 @@ import { Decoration, EditorView, WidgetType, type DecorationSet } from '@codemir
 import { ensureSyntaxTree } from '@codemirror/language';
 import logo from '../assets/logo-192.png';
 import { getLang, t, type Lang } from '../i18n/index.ts';
-import { removeDropSpotChanges } from '../utils/dropSpot.ts';
+import { isMarkerLine, removeDropSpotChanges } from '../utils/dropSpot.ts';
 
-const MARK_LINE_RE = /^\s*<!-- mtl-drop-spot -->\s*$/;
 const FENCE_LINE_RE = /^\s*(```|~~~)/;
 
 class DropSpotWidget extends WidgetType {
@@ -66,7 +65,7 @@ function build(state: EditorState): DecorationSet {
   const widget = new DropSpotWidget(getLang());
   for (let ln = 1; ln <= doc.lines; ln++) {
     const line = doc.line(ln);
-    if (!line.text.includes('mtl-drop-spot') || !MARK_LINE_RE.test(line.text)) continue;
+    if (!line.text.includes('mtl-drop-spot') || !isMarkerLine(line.text)) continue;
     if (insideCode(state, line.from)) continue;
     // Only the first marker outside a code fence counts.
     return Decoration.set([Decoration.replace({ widget, block: true }).range(line.from, line.to)]);
