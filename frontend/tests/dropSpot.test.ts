@@ -1,0 +1,97 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyChanges,
+  findDropSpot,
+  hasDropSpot,
+  insertAtDropSpot,
+  placeDropSpotChanges,
+  removeDropSpotChanges,
+  stripDropSpots,
+} from '../src/utils/dropSpot.ts';
+
+const M = '<!-- mtl-drop-spot -->';
+
+test('findDropSpot: finds marker line offsets', () => {
+  assert.deepEqual(findDropSpot(`a\n${M}\nb`), { from: 2, to: 24 });
+  assert.equal(hasDropSpot(`a\n${M}\nb`), true);
+  assert.equal(hasDropSpot('a\nb'), false);
+});
+
+test('findDropSpot: surrounding spaces allowed', () => {
+  assert.deepEqual(findDropSpot(`a\n  ${M}  \nb`), { from: 2, to: 28 });
+});
+
+test('findDropSpot: ignores fenced marker, first one wins', () => {
+  assert.equal(findDropSpot('```\n' + M + '\n```'), null);
+  assert.equal(hasDropSpot('```\n' + M + '\n```'), false);
+  assert.deepEqual(findDropSpot(`${M}\n${M}`), { from: 0, to: 22 });
+  assert.deepEqual(findDropSpot('```\n' + M + '\n```\n' + M), { from: 31, to: 53 });
+});
+
+test('insertAtDropSpot: puts snippets above the marker in order', () => {
+  const a = insertAtDropSpot(`# T\n\n${M}\n`, 'Part 1');
+  assert.deepEqual(a, { markdown: `# T\n\nPart 1\n\n${M}\n`, usedSpot: true });
+  const b = insertAtDropSpot(a.markdown, 'Part 2');
+  assert.equal(b.markdown, `# T\n\nPart 1\n\nPart 2\n\n${M}\n`);
+});
+
+test('insertAtDropSpot: marker under a list line', () => {
+  assert.equal(insertAtDropSpot(`- a\n${M}`, 'x').markdown, `- a\n\nx\n\n${M}`);
+});
+
+test('insertAtDropSpot: marker at the very top', () => {
+  assert.equal(insertAtDropSpot(`${M}\nrest`, ' x ').markdown, `x\n\n${M}\nrest`);
+});
+
+test('insertAtDropSpot: without marker appends like before', () => {
+  assert.deepEqual(insertAtDropSpot('abc  \n', ' x '), { markdown: 'abc\n\nx\n', usedSpot: false });
+  assert.deepEqual(insertAtDropSpot('', 'x'), { markdown: 'x\n', usedSpot: false });
+});
+
+test('insertAtDropSpot: CRLF note', () => {
+  assert.equal(
+    insertAtDropSpot(`a\r\n${M}\r\n`, 'x').markdown,
+    `a\r\n\r\nx\r\n\r\n${M}\r\n`,
+  );
+});
+
+test('placeDropSpotChanges: after the cursor line', () => {
+  assert.equal(applyChanges('l1\nl2\nl3', placeDropSpotChanges('l1\nl2\nl3', 4)), `l1\nl2\n${M}\nl3`);
+});
+
+test('placeDropSpotChanges: old marker is removed', () => {
+  const md = `l1\nl2\nl3\n${M}`;
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 4)), `l1\nl2\n${M}\nl3`);
+  const md2 = `${M}\nl1\nl2\n`;
+  assert.equal(applyChanges(md2, placeDropSpotChanges(md2, md2.length - 2)), `l1\nl2\n${M}\n`);
+});
+
+test('placeDropSpotChanges: cursor on last line without newline', () => {
+  const md = 'l1\nl2';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 5)), `l1\nl2\n${M}`);
+});
+
+test('placeDropSpotChanges: cursor inside a fence goes after the closing fence', () => {
+  const md = 'a\n```\ncode\n```\nb';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 8)), `a\n\`\`\`\ncode\n\`\`\`\n${M}\nb`);
+});
+
+test('placeDropSpotChanges: fenced marker is left alone', () => {
+  const md = '```\n' + M + '\n```\nx';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, md.length)), md + `\n${M}`);
+});
+
+test('removeDropSpotChanges: removes line and break, keeps fenced marker', () => {
+  assert.equal(applyChanges(`a\n${M}\nb`, removeDropSpotChanges(`a\n${M}\nb`)), 'a\nb');
+  assert.equal(applyChanges(`a\n${M}`, removeDropSpotChanges(`a\n${M}`)), 'a');
+  const f = '```\n' + M + '\n```';
+  assert.equal(applyChanges(f, removeDropSpotChanges(f)), f);
+  assert.deepEqual(removeDropSpotChanges('abc'), []);
+});
+
+test('stripDropSpots: removes every unfenced marker', () => {
+  assert.equal(stripDropSpots(`a\n${M}\nb\n${M}\n`), 'a\nb\n');
+  const f = '```\n' + M + '\n```\n' + M;
+  assert.equal(stripDropSpots(f), '```\n' + M + '\n```\n'.slice(0, -1));
+});

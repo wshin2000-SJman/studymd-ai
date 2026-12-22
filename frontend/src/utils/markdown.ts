@@ -288,7 +288,7 @@ export function findFootnote(
   return null;
 }
 
-function getNextFootnoteNumber(markdown: string): number {
+export function getNextFootnoteNumber(markdown: string): number {
   const regex = /\[\^(\d+)\]/g;
   let maxNum = 0;
   let match: RegExpExecArray | null;
