@@ -873,12 +873,8 @@ export default function App() {
     [handleSelectNote]
   );
 
-  const handleAppendToNote = useCallback(
+  const appendAndSave = useCallback(
     async (snippet: string) => {
-      if (!activeNotePathRef.current) {
-        showToast(t().selectNoteFirst);
-        return;
-      }
       const { markdown: next, usedSpot } = insertAtDropSpot(contentRef.current, snippet);
       updateContent(next);
       const result = await handleSaveNote(next);
@@ -890,6 +886,19 @@ export default function App() {
       );
     },
     [handleSaveNote, showToast, updateContent]
+  );
+
+  /** False (with a notice) when no note is open; otherwise inserts and saves in the background. */
+  const handleAppendToNote = useCallback(
+    (snippet: string): boolean => {
+      if (!activeNotePathRef.current) {
+        showToast(t().selectNoteFirst);
+        return false;
+      }
+      void appendAndSave(snippet);
+      return true;
+    },
+    [appendAndSave, showToast]
   );
 
   const handleApplyFollowUp = useCallback(

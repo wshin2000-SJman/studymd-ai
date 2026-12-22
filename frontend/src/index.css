@@ -332,7 +332,7 @@
   color: rgb(var(--c-accent-950));
 }
 [data-clip-mode] {
-  padding-left: 26px;
+  padding-left: 44px;
 }
 [data-clip-mode] [data-clip-unit] {
   position: relative;
@@ -346,7 +346,7 @@
 [data-clip-mode] [data-clip-unit]::before {
   content: '';
   position: absolute;
-  left: calc(var(--clip-x, 0px) + 4px);
+  left: calc(var(--clip-x, 0px) + 13px);
   top: 4px;
   width: 14px;
   height: 14px;
@@ -373,20 +373,25 @@
 [data-clip-mode] [data-clip='out'] [data-clip='out'] {
   opacity: 1;
 }
-/* "시작" / "끝" tag over the pin spot. */
+/* "시작" / "끝" tag in the gutter, over the pin spot and clear of the text. */
 [data-clip-mode] [data-clip-tag]::after {
   content: attr(data-clip-tag);
   position: absolute;
   left: calc(var(--clip-x, 0px) + 1px);
   top: 2px;
   z-index: 2;
-  padding: 0 6px;
-  border-radius: 10px;
+  box-sizing: border-box;
+  max-width: 40px;
+  overflow: hidden;
+  padding: 0 4px;
+  border-radius: 8px;
+  text-align: center;
+  text-overflow: clip;
   background: rgb(var(--c-accent-400));
   color: rgb(var(--c-accent-950));
   font-size: 10px;
   font-weight: 700;
   line-height: 17px;
-  white-space: nowrap;
+  white-space: pre;
   pointer-events: none;
 }

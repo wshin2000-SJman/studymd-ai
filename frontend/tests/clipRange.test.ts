@@ -22,9 +22,11 @@ test('clipSource: code block keeps fences and relative indent', () => {
 
 test('ownEnd: list item stops before its nested list', () => {
   const md = '- a\n  - b\n- c\n';
-  // item "a" spans 0..10, its nested list starts at 6
-  assert.equal(ownEnd(0, 10, 6), 6);
-  assert.equal(clipSource(md, 0, ownEnd(0, 10, 6)), '- a');
+  // item "a" spans 0..9 ("- a\n  - b"), its nested list starts at 6
+  assert.equal(md.slice(0, 9), '- a\n  - b');
+  assert.equal(md.slice(6, 9), '- b');
+  assert.equal(ownEnd(0, 9, 6), 6);
+  assert.equal(clipSource(md, 0, ownEnd(0, 9, 6)), '- a');
 });
 
 test('ownEnd: no nested list or out-of-range start keeps the end', () => {

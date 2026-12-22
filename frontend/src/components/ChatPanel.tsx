@@ -39,7 +39,8 @@ interface ChatPanelProps {
   noteTitle: string;
   /** The open note's latest text, read only when a question is sent. */
   getNoteContent: () => string;
-  onAppendToNote: (markdownSnippet: string) => void;
+  /** Inserts at the drop spot (or note end); false when no note is open. */
+  onAppendToNote: (markdownSnippet: string) => boolean;
   /** Whether the open note has a drop spot; read only when "Clip part" starts. */
   getHasDropSpot: () => boolean;
   onOpenSettings: () => void;
@@ -115,6 +116,8 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
     const tr = useT();
     const bodyRef = useRef<HTMLDivElement | null>(null);
     const unitsRef = useRef<ClipUnit[]>([]);
+    /** Index of each unit's nearest enclosing unit (-1 for none). */
+    const parentsRef = useRef<number[]>([]);
     const picking = clip !== null;
 
     // Mode on: mark every pickable unit (index, focus, role, label, pin column position).
@@ -133,7 +136,25 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         el.setAttribute('aria-label', `${tr.clipUnitLabel(i + 1)}: ${text}`);
         el.style.setProperty('--clip-x', `${Math.round(left - el.getBoundingClientRect().left)}px`);
       });
+      parentsRef.current = units.map(({ el }) => {
+        const host = el.parentElement?.closest('[data-clip-unit]');
+        return host && root.contains(host) ? Number(host.getAttribute('data-clip-unit')) : -1;
+      });
+      // Tab moves from unit to unit: links and buttons inside units step aside while picking.
+      const muted: { el: HTMLElement; prev: string | null }[] = [];
+      root
+        .querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, summary, [tabindex]')
+        .forEach((el) => {
+          if (el.hasAttribute('data-clip-unit')) return;
+          muted.push({ el, prev: el.getAttribute('tabindex') });
+          el.setAttribute('tabindex', '-1');
+        });
       return () => {
+        for (const { el, prev } of muted) {
+          if (prev === null) el.removeAttribute('tabindex');
+          else el.setAttribute('tabindex', prev);
+        }
+        parentsRef.current = [];
         root.removeAttribute('data-clip-mode');
         for (const { el } of units) {
           for (const name of ['data-clip-unit', 'tabindex', 'role', 'aria-label', 'data-clip', 'data-clip-tag']) {
@@ -151,15 +172,23 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
       const units = unitsRef.current;
       const range = clipRange(clip);
       const inRange = (i: number) => range !== null && i >= range[0] && i <= range[1];
+      // Units holding a picked sub-unit: not dimmed (opacity would dim the picked part too).
+      const holdsPick = new Set<number>();
+      if (range) {
+        const parents = parentsRef.current;
+        for (let j = range[0]; j <= range[1]; j++) {
+          for (let p = parents[j] ?? -1; p >= 0 && !holdsPick.has(p); p = parents[p] ?? -1) holdsPick.add(p);
+        }
+      }
       units.forEach(({ el }, i) => {
         if (!range) el.removeAttribute('data-clip');
         else if (inRange(i)) el.setAttribute('data-clip', 'in');
-        // An item holding picked sub-items is not dimmed (opacity would dim them too).
-        else if (units.some((u, j) => inRange(j) && el.contains(u.el))) el.removeAttribute('data-clip');
+        else if (holdsPick.has(i)) el.removeAttribute('data-clip');
         else el.setAttribute('data-clip', 'out');
         const first = range ? i === range[0] : i === clip.start;
         const last = clip.end !== null && range !== null && i === range[1];
-        const tag = [first ? tr.clipStartTag : '', last ? tr.clipEndTag : ''].filter(Boolean).join(' · ');
+        // Both on one unit: stacked on two lines so the tag stays inside the gutter.
+        const tag = [first ? tr.clipStartTag : '', last ? tr.clipEndTag : ''].filter(Boolean).join('\n');
         if (tag) el.setAttribute('data-clip-tag', tag);
         else el.removeAttribute('data-clip-tag');
       });
@@ -670,8 +699,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
               : c
           ),
         put: (snippet) => {
-          setClip(null);
-          onAppendRef.current(snippet);
+          // No note open: keep the pick so it is not lost after the notice.
+          if (onAppendRef.current(snippet)) setClip(null);
         },
         cancel: () => setClip(null),
       }),
