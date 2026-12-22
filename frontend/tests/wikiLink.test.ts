@@ -17,6 +17,8 @@ test('resolve: path form', () => {
   assert.equal(resolveWikiTarget('f/b', null, paths), 'f/b.md');
   assert.equal(resolveWikiTarget('/f/b.md', null, paths), 'f/b.md');
   assert.equal(resolveWikiTarget('g/b', null, paths), null);
+  // a leading "/" means the notes root, even without a folder
+  assert.equal(resolveWikiTarget('/b', 'f/a.md', paths), 'b.md');
 });
 
 test('resolve: same folder first, then shallowest', () => {
@@ -48,6 +50,7 @@ test('newNotePathFor', () => {
   assert.equal(newNotePathFor('f/n', 'x/a.md'), 'f/n');
   assert.equal(newNotePathFor('n', null), 'n');
   assert.equal(newNotePathFor('n.md#H', 'a.md'), 'n');
+  assert.equal(newNotePathFor('/n', 'x/a.md'), 'n');
 });
 
 test('backlinks: self and duplicates', () => {

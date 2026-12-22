@@ -3,7 +3,7 @@ import type { NoteLinks } from '../types.ts';
 /**
  * The only place that decides which note a `[[...]]` means. The server only lists raw targets.
  * Rules: case-insensitive, Unicode NFC on both sides, a trailing `.md` and a `#heading` ignored.
- * A target with `/` is a path from the notes root; a bare name picks the note with that file name,
+ * A target with `/` (or starting with `/`) is a path from the notes root; a bare name picks the note with that file name,
  * same folder as the current note first, then the fewest folder levels, then path order.
  * Every function returns paths exactly as given in `notePaths`.
  */
@@ -77,7 +77,8 @@ export function resolveWikiTarget(target: string, fromPath: string | null, noteP
   const key = keyOf(target);
   if (!key) return null;
   const r = resolverFor(notePaths);
-  if (key.includes('/')) return r.byPath.get(key) ?? null;
+  // A folder in the target, or a leading "/" (the notes root), means a path.
+  if (key.includes('/') || /^\s*[/\\]/.test(target)) return r.byPath.get(key) ?? null;
   const found = r.byName.get(key);
   if (!found) return null;
   if (found.length === 1) return found[0];
@@ -91,8 +92,9 @@ export function resolveWikiTarget(target: string, fromPath: string | null, noteP
 
 /** Where a link to a missing note creates it (without `.md`): the given path, else the current note's folder. */
 export function newNotePathFor(target: string, fromPath: string | null): string {
-  const t = target.split('#')[0].trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\.md$/i, '');
-  if (t.includes('/')) return t;
+  const raw = target.split('#')[0].trim().replace(/\\/g, '/');
+  const t = raw.replace(/^\/+/, '').replace(/\.md$/i, '');
+  if (t.includes('/') || raw.startsWith('/')) return t;
   const dir = fromPath === null ? '' : dirOf(fromPath);
   return dir ? `${dir}/${t}` : t;
 }

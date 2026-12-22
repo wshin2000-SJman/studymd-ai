@@ -79,6 +79,8 @@ interface NoteWorkspaceProps {
   wikiLinks?: boolean;
   /** Opens (or offers to create) the note a [[link]] in the preview points to. */
   onOpenWikiLink?: (target: string) => void;
+  /** Every note path, for the editor's `[[` autocomplete. */
+  notePaths?: readonly string[];
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
@@ -101,6 +103,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onNotify,
   wikiLinks = false,
   onOpenWikiLink,
+  notePaths,
 }) => {
   const tr = useT();
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
@@ -1002,6 +1005,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   onCursorChange={setCursorStatus}
                   onScrollFraction={handleEditorScrollFraction}
                   onPasteImage={handleImageUpload}
+                  wikiLinks={wikiLinks}
+                  notePaths={notePaths}
+                  currentPath={notePath}
                 />
               </Suspense>
             </div>

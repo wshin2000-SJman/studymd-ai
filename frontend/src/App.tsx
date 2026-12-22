@@ -867,13 +867,14 @@ export default function App() {
     [refreshNotes, renameOrMove, showToast]
   );
 
-  const notesRef = useRef(notes);
-  notesRef.current = notes;
+  const notePaths = useMemo(() => notes.map((n) => n.path), [notes]);
+  const notePathsRef = useRef(notePaths);
+  notePathsRef.current = notePaths;
   /** A [[link]] in the preview: open the note it means, or offer to create it. */
   const handleOpenWikiLink = useCallback(
     (target: string) => {
       const from = activeNotePathRef.current;
-      const path = resolveWikiTarget(target, from, notesRef.current.map((n) => n.path));
+      const path = resolveWikiTarget(target, from, notePathsRef.current);
       if (path) {
         void handleSelectNote(path);
         return;
@@ -1170,6 +1171,7 @@ export default function App() {
               onNotify={showToast}
               wikiLinks={linksOn}
               onOpenWikiLink={handleOpenWikiLink}
+              notePaths={notePaths}
             />
           </ErrorBoundary>
         </div>
