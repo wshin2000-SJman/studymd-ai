@@ -267,7 +267,8 @@
   display: flex;
   align-items: flex-end;
   gap: 6px;
-  margin: 6px 0 2px 10px;
+  padding: 6px 0 2px 10px;
+  box-sizing: content-box;
   height: 40px;
   user-select: none;
 }
@@ -284,6 +285,7 @@
   height: 100%;
   object-fit: cover;
   object-position: 50% 15%;
+  margin: 0;
 }
 .mtl-drop-spot__bubble {
   margin-bottom: 14px;

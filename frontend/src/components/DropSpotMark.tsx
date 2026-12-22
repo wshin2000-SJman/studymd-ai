@@ -5,7 +5,7 @@ import { useT } from '../i18n/useT.ts';
 export function DropSpotMark() {
   const tr = useT();
   return (
-    <div className="mtl-drop-spot" contentEditable={false}>
+    <div className="mtl-drop-spot not-prose" contentEditable={false}>
       <span className="mtl-drop-spot__face">
         <img src={logo} alt="" draggable={false} />
       </span>

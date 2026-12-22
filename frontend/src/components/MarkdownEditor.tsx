@@ -45,7 +45,7 @@ import { tags as t } from '@lezer/highlight';
 import { getLang, t as tr, type Lang } from '../i18n/index.ts';
 import { useLang } from '../i18n/useT.ts';
 import { dropSpotExtension } from './dropSpotWidget.ts';
-import { findDropSpot, placeDropSpotChanges } from '../utils/dropSpot.ts';
+import { DROP_SPOT_MARK, placeDropSpotChanges } from '../utils/dropSpot.ts';
 
 export interface CursorStatus {
   line: number;
@@ -600,15 +600,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           const view = viewRef.current;
           if (!view) return;
           const changes = placeDropSpotChanges(view.state.doc.toString(), view.state.selection.main.head);
-          const next = view.state.update({ changes, userEvent: 'input' });
-          const spot = findDropSpot(next.newDoc.toString());
-          view.dispatch(
-            view.state.update({
-              changes,
-              userEvent: 'input',
-              effects: spot ? EditorView.scrollIntoView(spot.from, { y: 'nearest', yMargin: 40 }) : undefined,
-            })
-          );
+          // The marker sits inside one of the inserts; map its start into the new document.
+          const set = view.state.changes(changes);
+          const ins = changes.find((c) => c.insert.includes(DROP_SPOT_MARK));
+          const at = ins ? set.mapPos(ins.from, -1) + ins.insert.indexOf(DROP_SPOT_MARK) : null;
+          view.dispatch({
+            changes: set,
+            userEvent: 'input',
+            effects: at === null ? undefined : EditorView.scrollIntoView(at, { y: 'nearest', yMargin: 40 }),
+          });
           view.focus();
         },
         openSearch: () => {
