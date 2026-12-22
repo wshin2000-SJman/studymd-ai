@@ -17,6 +17,7 @@ import { selectionToMarkdown } from '../utils/selectionSource';
 import { clipSource } from '../utils/clipRange';
 import { collectClipUnits, type ClipUnit } from '../utils/clipUnits';
 import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
+import { INCLUDE_NOTE_KEY, loadIncludeNote } from '../utils/chatPrefs';
 import type { AppSettings, ChatMessage } from '../types';
 import { dateLocale, t } from '../i18n/index.ts';
 import { useT } from '../i18n/useT.ts';
@@ -55,15 +56,6 @@ interface ClipState {
   atSpot: boolean;
 }
 
-const INCLUDE_NOTE_KEY = 'studymd_chat_include_note';
-
-function loadIncludeNote(): boolean {
-  try {
-    return localStorage.getItem(INCLUDE_NOTE_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
 
 /** Messages worth sending back to the AI: no empty answers, no error notices. */
 function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant'; content: string }[] {
