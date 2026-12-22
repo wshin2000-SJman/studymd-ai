@@ -14,3 +14,4 @@
 - 웹 검색 스위치는 실제 설정이 다 불러와진 뒤(`settingsLoaded`)에 판단한다. 그 전에 판단하면 저장해 둔 선택이 지워진다.
 - settings.json을 못 읽는 동안 읽기는 마지막으로 읽은 설정(`config.load()`), 노트를 만들거나 바꾸는 API는 `try_load`로 503(`SETTINGS_BUSY_MSG`)을 낸다. 새 쓰기 API를 만들면 `notes_root_for_write`를 쓴다.
 - 미리보기 `RichMarkdown`은 props가 같으면 다시 그리지 않는다(`sameRender`). 여기에 넘기는 콜백이 글자마다 새로 만들어지면 큰 노트 분할 보기에서 키마다 전체를 다시 그린다(547 KB에서 0.12초). 콜백 안에서 바뀌는 값은 ref로 읽는다.
+- 새 화면 문구는 frontend/src/i18n/ko.ts·en.ts 에, 새 서버 사용자용 문구는 i18n::tr / tr! 로 넣는다. 한국어 문구를 비교하거나 고쳐 쓰지 않는다.
