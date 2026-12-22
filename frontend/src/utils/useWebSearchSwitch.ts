@@ -73,7 +73,7 @@ export function useWebSearchSwitch(
       return;
     }
     if (blockReason !== null) {
-      onToast(webSearchBlockMessage(block));
+      onToast(blockReason);
       return;
     }
     const next = !on;
