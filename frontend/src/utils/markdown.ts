@@ -65,7 +65,7 @@ function leadChar(line: string): number {
  * is at least as long as the opening one, backtick fences can't have a
  * backtick in the info string, an unclosed fence runs to the end.
  */
-function computeFenceIds(lines: string[]): number[] {
+export function computeFenceIds(lines: string[]): number[] {
   const ids: number[] = new Array(lines.length).fill(-1);
   let blockId = -1;
   let open: { char: string; len: number } | null = null;
@@ -288,7 +288,7 @@ export function findFootnote(
   return null;
 }
 
-function getNextFootnoteNumber(markdown: string): number {
+export function getNextFootnoteNumber(markdown: string): number {
   const regex = /\[\^(\d+)\]/g;
   let maxNum = 0;
   let match: RegExpExecArray | null;
@@ -696,7 +696,7 @@ function oneLine(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-function appendFootnoteDefinitions(markdown: string, defs: string[]): string {
+export function appendFootnoteDefinitions(markdown: string, defs: string[]): string {
   if (defs.length === 0) return markdown;
   const eol = detectEol(markdown);
   const trimmed = markdown.replace(/\s+$/, '');

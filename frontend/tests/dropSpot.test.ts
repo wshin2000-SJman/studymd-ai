@@ -1,0 +1,296 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyChanges,
+  applyDropSpotAnswer,
+  findDropSpot,
+  hasDropSpot,
+  insertAtDropSpot,
+  placeDropSpotChanges,
+  removeDropSpotChanges,
+  stripDropSpots,
+  tidySnippet,
+} from '../src/utils/dropSpot.ts';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+
+const M = '<!-- mtl-drop-spot -->';
+
+interface Node {
+  type: string;
+  value?: string;
+  children?: Node[];
+}
+/** Parses like the preview does (GFM + math) and returns the root's children. */
+const blocks = (md: string): Node[] =>
+  (unified().use(remarkParse).use(remarkGfm).use(remarkMath).parse(md) as unknown as Node).children ?? [];
+const place = (md: string, cursorAt: string, offset = 0): string =>
+  applyChanges(md, placeDropSpotChanges(md, md.indexOf(cursorAt) + offset));
+/** The marker stands as its own top-level block, and the note's other text is unchanged. */
+function assertOwnBlock(before: string, after: string): void {
+  assert.equal(stripDropSpots(after), before);
+  assert.ok(blocks(after).some((b) => b.type === 'html' && b.value === M), 'marker is a top-level html block');
+}
+
+test('findDropSpot: finds marker line offsets', () => {
+  assert.deepEqual(findDropSpot(`a\n${M}\nb`), { from: 2, to: 24 });
+  assert.equal(hasDropSpot(`a\n${M}\nb`), true);
+  assert.equal(hasDropSpot('a\nb'), false);
+});
+
+test('findDropSpot: surrounding spaces allowed', () => {
+  assert.deepEqual(findDropSpot(`a\n  ${M}  \nb`), { from: 2, to: 28 });
+});
+
+test('findDropSpot: ignores fenced marker, first one wins', () => {
+  assert.equal(findDropSpot('```\n' + M + '\n```'), null);
+  assert.equal(hasDropSpot('```\n' + M + '\n```'), false);
+  assert.deepEqual(findDropSpot(`${M}\n${M}`), { from: 0, to: 22 });
+  assert.deepEqual(findDropSpot('```\n' + M + '\n```\n' + M), { from: 31, to: 53 });
+});
+
+test('insertAtDropSpot: puts snippets above the marker in order', () => {
+  const a = insertAtDropSpot(`# T\n\n${M}\n`, 'Part 1');
+  assert.deepEqual(a, { markdown: `# T\n\nPart 1\n\n${M}\n`, usedSpot: true });
+  const b = insertAtDropSpot(a.markdown, 'Part 2');
+  assert.equal(b.markdown, `# T\n\nPart 1\n\nPart 2\n\n${M}\n`);
+});
+
+test('insertAtDropSpot: marker under a list line', () => {
+  assert.equal(insertAtDropSpot(`- a\n${M}`, 'x').markdown, `- a\n\nx\n\n${M}`);
+});
+
+test('insertAtDropSpot: marker at the very top', () => {
+  assert.equal(insertAtDropSpot(`${M}\nrest`, ' x ').markdown, `x\n\n${M}\nrest`);
+});
+
+test('insertAtDropSpot: without marker appends like before', () => {
+  assert.deepEqual(insertAtDropSpot('abc  \n', ' x '), { markdown: 'abc\n\nx\n', usedSpot: false });
+  assert.deepEqual(insertAtDropSpot('', 'x'), { markdown: 'x\n', usedSpot: false });
+});
+
+test('insertAtDropSpot: CRLF note', () => {
+  assert.equal(
+    insertAtDropSpot(`a\r\n${M}\r\n`, 'x').markdown,
+    `a\r\n\r\nx\r\n\r\n${M}\r\n`,
+  );
+});
+
+test('placeDropSpotChanges: after the cursor line', () => {
+  assert.equal(applyChanges('l1\nl2\nl3', placeDropSpotChanges('l1\nl2\nl3', 4)), `l1\nl2\n${M}\nl3`);
+});
+
+test('placeDropSpotChanges: old marker is removed', () => {
+  const md = `l1\nl2\nl3\n${M}`;
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 4)), `l1\nl2\n${M}\nl3`);
+  const md2 = `${M}\nl1\nl2\n`;
+  assert.equal(applyChanges(md2, placeDropSpotChanges(md2, md2.length - 2)), `l1\nl2\n${M}\n`);
+});
+
+test('placeDropSpotChanges: cursor on last line without newline', () => {
+  const md = 'l1\nl2';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 5)), `l1\nl2\n${M}`);
+});
+
+test('placeDropSpotChanges: cursor inside a fence goes after the closing fence', () => {
+  const md = 'a\n```\ncode\n```\nb';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 8)), `a\n\`\`\`\ncode\n\`\`\`\n${M}\nb`);
+});
+
+test('placeDropSpotChanges: fenced marker is left alone', () => {
+  const md = '```\n' + M + '\n```\nx';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, md.length)), md + `\n${M}`);
+});
+
+test('removeDropSpotChanges: removes line and break, keeps fenced marker', () => {
+  assert.equal(applyChanges(`a\n${M}\nb`, removeDropSpotChanges(`a\n${M}\nb`)), 'a\nb');
+  assert.equal(applyChanges(`a\n${M}`, removeDropSpotChanges(`a\n${M}`)), 'a');
+  const f = '```\n' + M + '\n```';
+  assert.equal(applyChanges(f, removeDropSpotChanges(f)), f);
+  assert.deepEqual(removeDropSpotChanges('abc'), []);
+});
+
+test('stripDropSpots: removes every unfenced marker', () => {
+  assert.equal(stripDropSpots(`a\n${M}\nb\n${M}\n`), 'a\nb\n');
+  const f = '```\n' + M + '\n```\n' + M;
+  assert.equal(stripDropSpots(f), '```\n' + M + '\n```\n'.slice(0, -1));
+});
+
+test('CRLF: no marker appends with CRLF', () => {
+  assert.equal(insertAtDropSpot('a\r\n', 'x').markdown, 'a\r\n\r\nx\r\n');
+});
+
+test('CRLF: place, remove, strip', () => {
+  const md = 'l1\r\nl2\r\nl3';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 4)), `l1\r\nl2\r\n${M}\r\nl3`);
+  const md2 = `l1\r\n${M}\r\nl2\r\n`;
+  assert.equal(applyChanges(md2, removeDropSpotChanges(md2)), 'l1\r\nl2\r\n');
+  assert.equal(stripDropSpots(md2), 'l1\r\nl2\r\n');
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 9)), `l1\r\nl2\r\nl3\r\n${M}`);
+});
+
+test('mixed endings: findDropSpot and place offsets', () => {
+  const md = `a\r\nb\n${M}\nc`;
+  assert.deepEqual(findDropSpot(md), { from: 5, to: 27 });
+  const m2 = 'a\r\nb\nc\r\nd';
+  assert.equal(applyChanges(m2, placeDropSpotChanges(m2, 5)), `a\r\nb\nc\r\n${M}\r\nd`);
+});
+
+test('placeDropSpotChanges: adjacent fenced blocks use the first block end', () => {
+  const md = '```\na\n```\n```\nb\n```\n';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 5)), `\`\`\`\na\n\`\`\`\n${M}\n\`\`\`\nb\n\`\`\`\n`);
+});
+
+test('applyDropSpotAnswer renumbers footnotes, defs go to note end, body above the marker', () => {
+  const md = `Intro[^1]\n\n${M}\n\nTail\n\n[^1]: old\n`;
+  const out = applyDropSpotAnswer(md, 'Answer[^1]\n\n[^1]: why');
+  assert.ok(out.markdown.includes(`Answer[^2]\n\n${M}`));
+  assert.ok(out.markdown.trimEnd().endsWith('[^2]: why'));
+  assert.ok(out.markdown.indexOf('[^1]: old') < out.markdown.indexOf('[^2]: why'));
+  assert.equal(out.usedSpot, true);
+});
+
+test('applyDropSpotAnswer without footnotes is a plain insert', () => {
+  const out = applyDropSpotAnswer(`A\n\n${M}\n`, 'Hello');
+  assert.equal(out.markdown, `A\n\nHello\n\n${M}\n`);
+});
+
+test('findDropSpot: 4+ leading spaces is code, not a marker', () => {
+  assert.equal(findDropSpot(`a\n    ${M}\nb`), null);
+  assert.notEqual(findDropSpot(`a\n   ${M}\nb`), null);
+});
+
+test('insertAtDropSpot: CRLF note with multi-line snippet uses CRLF only', () => {
+  const r = insertAtDropSpot(`a\r\n\r\n${M}\r\nz`, 'x\ny\n\nw');
+  assert.equal(r.markdown, `a\r\n\r\nx\r\ny\r\n\r\nw\r\n\r\n${M}\r\nz`);
+  assert.ok(!/(^|[^\r])\n/.test(r.markdown));
+});
+
+test('insertAtDropSpot: line before the marker keeps its trailing spaces', () => {
+  const r = insertAtDropSpot(`keep  \n${M}\n`, 'x');
+  assert.ok(r.markdown.startsWith('keep  \n\nx\n\n'));
+});
+
+test('insertAtDropSpot/applyDropSpotAnswer: marker inside snippet is stripped', () => {
+  const r = insertAtDropSpot(`a\n\n${M}\n`, `x\n${M}\ny`);
+  assert.equal(r.markdown.split(M).length - 1, 1);
+  const r2 = applyDropSpotAnswer(`a\n\n${M}\n`, `q\n${M}\nz`);
+  assert.equal(r2.markdown.split(M).length - 1, 1);
+  const r3 = insertAtDropSpot(`a`, `x\n${M}`);
+  assert.ok(!r3.markdown.includes(M));
+});
+
+/* ---- the marker never splits a block (PR #20 review) ---- */
+
+test('place: in a table the marker goes below the whole table, rows unchanged', () => {
+  const md = '| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nafter';
+  const out = place(md, '| A');
+  assert.equal(out, `| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n${M}\n\nafter`);
+  assertOwnBlock(md, out);
+  const table = blocks(out).find((b) => b.type === 'table');
+  assert.equal(table?.children?.length, 3);
+  // a clip dropped there keeps the table whole too
+  const clipped = insertAtDropSpot(out, 'x').markdown;
+  assert.equal(blocks(clipped).find((b) => b.type === 'table')?.children?.length, 3);
+});
+
+test('place: in a nested list the marker goes below the whole list', () => {
+  const md = '- a\n  - b\n  - c\n- d\n\ntext';
+  const out = place(md, '- b');
+  assert.equal(out, `- a\n  - b\n  - c\n- d\n${M}\n\ntext`);
+  assertOwnBlock(md, out);
+  const list = blocks(out).find((b) => b.type === 'list');
+  assert.equal(list?.children?.length, 2);
+  assert.equal(list?.children?.[0].children?.find((c) => c.type === 'list')?.children?.length, 2);
+});
+
+test('place: a loose list and a lazy line stay in the list', () => {
+  const loose = '- a\n\n- b\n\npara';
+  const out = place(loose, '- a');
+  assert.equal(out, `- a\n\n- b\n${M}\n\npara`);
+  assertOwnBlock(loose, out);
+  const lazy = '- a\nlazy\n\nz';
+  const out2 = place(lazy, 'lazy');
+  assert.equal(out2, `- a\nlazy\n${M}\n\nz`);
+  assertOwnBlock(lazy, out2);
+});
+
+test('place: a list-looking line inside code above is not a list', () => {
+  const md = '```\n- x\n```\npara\nmore';
+  assert.equal(place(md, 'para'), `\`\`\`\n- x\n\`\`\`\npara\n${M}\nmore`);
+  const nested = '- a\n  ```\n  code\n  ```\n  tail\n\nz';
+  assert.equal(place(nested, 'tail'), `- a\n  \`\`\`\n  code\n  \`\`\`\n  tail\n${M}\n\nz`);
+  assertOwnBlock(nested, place(nested, 'tail'));
+});
+
+test('place: a $$ block with blank lines inside is kept whole', () => {
+  const md = '$$\na\n\nb\n$$\nnext';
+  const out = place(md, 'a');
+  assert.equal(out, `$$\na\n\nb\n$$\n${M}\nnext`);
+  assertOwnBlock(md, out);
+  assert.equal(blocks(out).filter((b) => b.type === 'math').length, 1);
+});
+
+test('place: an unclosed fence or $$ gets the marker above it, pressing again does not pile up', () => {
+  const md = 'text\n```js\ncode';
+  let out = place(md, 'code', 4);
+  assert.equal(out, `text\n${M}\n\`\`\`js\ncode`);
+  assertOwnBlock(md, out);
+  for (let i = 0; i < 2; i++) out = applyChanges(out, placeDropSpotChanges(out, out.length));
+  assert.equal(out.split(M).length - 1, 1);
+  assert.equal(stripDropSpots(out), md);
+  const math = 'x\n$$\na';
+  const out2 = place(math, 'a', 1);
+  assert.equal(out2, `x\n${M}\n$$\na`);
+});
+
+test('place: plain paragraph lines and headings get the marker right below', () => {
+  const md = 'para\n## H\nmore';
+  assert.equal(place(md, 'para'), `para\n${M}\n## H\nmore`);
+  assert.equal(place(md, '## H'), `para\n## H\n${M}\nmore`);
+  assertOwnBlock(md, place(md, 'para'));
+});
+
+test('place: a setext heading, a quote and an HTML block are kept whole', () => {
+  const setext = 'Title\n===\nx';
+  assert.equal(place(setext, 'Title'), `Title\n===\n${M}\nx`);
+  assertOwnBlock(setext, place(setext, 'Title'));
+  const quote = '> a\n> b\n\nc';
+  assert.equal(place(quote, '> a'), `> a\n> b\n${M}\n\nc`);
+  assertOwnBlock(quote, place(quote, '> a'));
+  const html = '<details>\n<summary>s</summary>\ninner\n</details>\n\nafter';
+  // an HTML block swallows a line right below it, so the marker goes after the blank line
+  assert.equal(place(html, 'inner'), `<details>\n<summary>s</summary>\ninner\n</details>\n\n${M}\nafter`);
+  assertOwnBlock(html, place(html, 'inner'));
+  const htmlAtEnd = '<details>\ninner\n</details>';
+  const out = place(htmlAtEnd, 'inner');
+  assert.equal(out, `<details>\ninner\n</details>\n\n${M}`);
+  assert.ok(blocks(out).some((b) => b.type === 'html' && b.value === M));
+});
+
+/* ---- a snippet cut off mid-block is closed before it lands ---- */
+
+test('tidySnippet: an open fence or $$ at the end is closed with the same fence', () => {
+  assert.equal(tidySnippet('```python\nprint(1)'), '```python\nprint(1)\n```');
+  assert.equal(tidySnippet('~~~~\ncode'), '~~~~\ncode\n~~~~');
+  assert.equal(tidySnippet('  ```\na'), '```\na\n```');
+  assert.equal(tidySnippet('$$\nx = 1'), '$$\nx = 1\n$$');
+  assert.equal(tidySnippet('```\na\n```'), '```\na\n```');
+  assert.equal(tidySnippet('$$\nx\n$$\n\ntext'), '$$\nx\n$$\n\ntext');
+  assert.equal(tidySnippet('inline $$x$$ ok'), 'inline $$x$$ ok');
+});
+
+test('insertAtDropSpot: a cut-off code answer does not swallow the note below', () => {
+  const md = `a\n\n${M}\n\nb`;
+  const out = insertAtDropSpot(md, '```python\nprint(1)').markdown;
+  assert.equal(out, `a\n\n\`\`\`python\nprint(1)\n\`\`\`\n\n${M}\n\nb`);
+  assert.ok(findDropSpot(out));
+  assert.equal(blocks(out).at(-1)?.type, 'paragraph');
+});
+
+test('tidySnippet: a snippet starting on a nested item keeps its levels', () => {
+  assert.equal(tidySnippet('\n    - a1\n    - a2\n- B\n'), '- a1\n- a2\n- B');
+  assert.equal(tidySnippet('  - a1\n    - deep'), '- a1\n  - deep');
+});

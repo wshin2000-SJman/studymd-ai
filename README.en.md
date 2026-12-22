@@ -85,8 +85,10 @@ The Releases page includes **`SHA256SUMS.txt`**, which lists a unique value (SHA
 ## Key features
 
 ### 1. AI chat → insert selected Markdown into your note
-- **Add everything**: the **[Add to note]** button under an AI answer appends the whole answer to the current note.
-- **Add an excerpt**: **drag just the sentence or paragraph you want** in an AI answer, and the **[Add selection to note]** button that appears moves only that part over cleanly.
+- **Clip all**: the **[Clip all]** button under an AI answer adds the whole answer at the drop spot (or the end of the note).
+- **Clip selection**: **drag just the sentence or paragraph you want** in an AI answer, and the **[Clip selection]** button that appears moves only that part over cleanly.
+- **Clip part**: press **[Clip part]** under an answer, then click the first and last line; only the lines between (headings, paragraphs, list items, tables, code blocks) are moved. Keyboard: Tab and Enter; Esc cancels.
+- **Drop spot**: the **[Drop spot]** button in the editor toolbar puts a librarian marker (`<!-- mtl-drop-spot -->`, invisible in other Markdown apps) on the line below the cursor; clips then stack just above it in order. Without a marker, clips go to the end of the note.
 - **Use the current note**: turn on **[Use the current note as context]** at the top of the chat, and the AI answers with an understanding of the note you are looking at.
 
 ### 2. Ask a follow-up while reading a note → insert below or as a footnote

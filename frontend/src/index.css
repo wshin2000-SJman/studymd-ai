@@ -261,3 +261,137 @@
 [data-theme='warm-paper'] .hljs-property {
   color: #be123c;
 }
+
+/* Drop spot ("넣을 자리") — shared by the editor widget and the preview. */
+.mtl-drop-spot {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px 0 2px 10px;
+  box-sizing: content-box;
+  height: 40px;
+  user-select: none;
+}
+.mtl-drop-spot__face {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  overflow: hidden;
+  border-radius: 50% 50% 8px 8px;
+  border: 2px solid rgb(var(--c-accent-400));
+}
+.mtl-drop-spot__face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 15%;
+  margin: 0;
+}
+.mtl-drop-spot__bubble {
+  margin-bottom: 14px;
+  padding: 4px 10px;
+  border-radius: 12px 12px 12px 2px;
+  background: rgb(var(--c-accent-400));
+  color: rgb(var(--c-accent-950));
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mtl-drop-spot__line {
+  flex: 1;
+  height: 2px;
+  margin-bottom: 6px;
+  background: rgb(var(--c-accent-400) / 0.55);
+}
+.mtl-drop-spot__remove {
+  margin-bottom: 2px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: rgb(var(--c-accent-400));
+  opacity: 0;
+  cursor: pointer;
+}
+.mtl-drop-spot:hover .mtl-drop-spot__remove,
+.mtl-drop-spot__remove:focus-visible {
+  opacity: 1;
+}
+
+/* Clip part ("부분 스크랩") — picking line blocks in an AI answer. */
+.mtl-clip-guide {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgb(var(--c-accent-400) / 0.4);
+  background: rgb(var(--c-accent-400) / 0.15);
+  color: rgb(var(--c-accent-300));
+  font-size: 11px;
+}
+.mtl-clip-put {
+  background: rgb(var(--c-accent-400));
+  color: rgb(var(--c-accent-950));
+}
+[data-clip-mode] {
+  padding-left: 44px;
+}
+[data-clip-mode] [data-clip-unit] {
+  position: relative;
+  overflow: visible !important;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s, opacity 0.12s;
+}
+/* The empty pin spot, in one column at the answer's left edge. */
+[data-clip-mode] [data-clip-unit]::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--clip-x, 0px) + 13px);
+  top: 4px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px dashed rgb(var(--c-accent-400) / 0.55);
+  pointer-events: none;
+}
+[data-clip-mode] [data-clip-unit]:hover:not(:has([data-clip-unit]:hover)) {
+  outline: 1px dashed rgb(var(--c-accent-400) / 0.6);
+}
+[data-clip-mode] [data-clip-unit]:focus-visible {
+  outline: 2px solid rgb(var(--c-accent-400));
+  outline-offset: 1px;
+}
+[data-clip-mode] [data-clip='in'] {
+  background-color: rgb(var(--c-accent-400) / 0.16);
+}
+[data-clip-mode] [data-clip='in'] [data-clip='in'] {
+  background-color: transparent;
+}
+[data-clip-mode] [data-clip='out'] {
+  opacity: 0.35;
+}
+[data-clip-mode] [data-clip='out'] [data-clip='out'] {
+  opacity: 1;
+}
+/* "시작" / "끝" tag in the gutter, over the pin spot and clear of the text. */
+[data-clip-mode] [data-clip-tag]::after {
+  content: attr(data-clip-tag);
+  position: absolute;
+  left: calc(var(--clip-x, 0px) + 1px);
+  top: 2px;
+  z-index: 2;
+  box-sizing: border-box;
+  max-width: 40px;
+  overflow: hidden;
+  padding: 0 4px;
+  border-radius: 8px;
+  text-align: center;
+  text-overflow: clip;
+  background: rgb(var(--c-accent-400));
+  color: rgb(var(--c-accent-950));
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  white-space: pre;
+  pointer-events: none;
+}
