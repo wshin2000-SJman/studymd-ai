@@ -1217,7 +1217,7 @@ export default function App() {
         >
         <Suspense fallback={null}>
           <FollowUpModal
-            selectedText={followUpSelection.text}
+            selectedText={stripDropSpots(followUpSelection.text)}
             surroundingContext={stripDropSpots(findSurroundingContext(content, followUpSelection))}
             hasDropSpot={noteHasDropSpot}
             noteTitle={activeNoteName}

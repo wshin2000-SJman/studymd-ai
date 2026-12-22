@@ -135,3 +135,28 @@ test('applyDropSpotAnswer without footnotes is a plain insert', () => {
   const out = applyDropSpotAnswer(`A\n\n${M}\n`, 'Hello');
   assert.equal(out.markdown, `A\n\nHello\n\n${M}\n`);
 });
+
+test('findDropSpot: 4+ leading spaces is code, not a marker', () => {
+  assert.equal(findDropSpot(`a\n    ${M}\nb`), null);
+  assert.notEqual(findDropSpot(`a\n   ${M}\nb`), null);
+});
+
+test('insertAtDropSpot: CRLF note with multi-line snippet uses CRLF only', () => {
+  const r = insertAtDropSpot(`a\r\n\r\n${M}\r\nz`, 'x\ny\n\nw');
+  assert.equal(r.markdown, `a\r\n\r\nx\r\ny\r\n\r\nw\r\n\r\n${M}\r\nz`);
+  assert.ok(!/(^|[^\r])\n/.test(r.markdown));
+});
+
+test('insertAtDropSpot: line before the marker keeps its trailing spaces', () => {
+  const r = insertAtDropSpot(`keep  \n${M}\n`, 'x');
+  assert.ok(r.markdown.startsWith('keep  \n\nx\n\n'));
+});
+
+test('insertAtDropSpot/applyDropSpotAnswer: marker inside snippet is stripped', () => {
+  const r = insertAtDropSpot(`a\n\n${M}\n`, `x\n${M}\ny`);
+  assert.equal(r.markdown.split(M).length - 1, 1);
+  const r2 = applyDropSpotAnswer(`a\n\n${M}\n`, `q\n${M}\nz`);
+  assert.equal(r2.markdown.split(M).length - 1, 1);
+  const r3 = insertAtDropSpot(`a`, `x\n${M}`);
+  assert.ok(!r3.markdown.includes(M));
+});

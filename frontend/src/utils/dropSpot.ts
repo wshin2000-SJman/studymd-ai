@@ -14,7 +14,7 @@ export interface TextChange {
   insert: string;
 }
 
-const MARK_LINE_RE = /^\s*<!-- mtl-drop-spot -->\s*$/;
+const MARK_LINE_RE = /^ {0,3}<!-- mtl-drop-spot -->\s*$/;
 
 function eol(md: string): string {
   return md.includes('\r\n') ? '\r\n' : '\n';
@@ -118,21 +118,23 @@ export function removeDropSpotChanges(md: string): TextChange[] {
  *  without a drop spot, appends exactly like today's handleAppendToNote. */
 export function insertAtDropSpot(md: string, snippet: string): { markdown: string; usedSpot: boolean } {
   const nl = eol(md);
-  const text = snippet.trim();
+  const text = stripDropSpots(snippet).trim();
   const spot = findDropSpot(md);
   if (!spot) {
     const base = md.replace(/\s+$/, '');
     return { markdown: base ? `${base}${nl}${nl}${text}${nl}` : `${text}${nl}`, usedSpot: false };
   }
-  const before = md.slice(0, spot.from).replace(/\s+$/, '');
+  // Only blank lines around the spot are trimmed; the line before keeps its own trailing spaces.
+  const body = text.replace(/\r?\n/g, nl);
+  const before = md.slice(0, spot.from).replace(/(?:\r?\n[ \t]*)+$/, '');
   const rest = md.slice(spot.from);
   const head = before ? `${before}${nl}${nl}` : '';
-  return { markdown: `${head}${text}${nl}${nl}${rest}`, usedSpot: true };
+  return { markdown: `${head}${body}${nl}${nl}${rest}`, usedSpot: true };
 }
 
 /** A follow-up answer dropped at the spot as-is: footnotes renumbered after the note's own, definitions at the note end. */
 export function applyDropSpotAnswer(md: string, answer: string): { markdown: string; usedSpot: boolean } {
-  const { body, definitions } = renumberAnswerFootnotes(answer.trim(), getNextFootnoteNumber(md));
+  const { body, definitions } = renumberAnswerFootnotes(stripDropSpots(answer).trim(), getNextFootnoteNumber(md));
   const res = insertAtDropSpot(md, body);
   return { markdown: appendFootnoteDefinitions(res.markdown, definitions), usedSpot: res.usedSpot };
 }

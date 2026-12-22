@@ -523,7 +523,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
     useEffect(() => {
       if (!clipping) return;
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') setClip(null);
+        if (e.key !== 'Escape' || e.defaultPrevented) return;
+        const target = e.target as Element | null;
+        if (target?.closest?.('[aria-modal="true"], .cm-editor')) return;
+        if (document.querySelector('[aria-modal="true"]')) return;
+        setClip(null);
       };
       document.addEventListener('keydown', onKey);
       return () => document.removeEventListener('keydown', onKey);
@@ -666,7 +670,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
 
     const handleAddWhole = useCallback(
       (id: string, content: string) => {
-        onAppendToNote(content);
+        if (!onAppendToNote(content)) return;
         setAddedId(id);
         setTimeout(() => setAddedId((prev) => (prev === id ? null : prev)), 1500);
       },
@@ -699,7 +703,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
               : c
           ),
         put: (snippet) => {
-          // No note open: keep the pick so it is not lost after the notice.
+          // With no note open, putting shows "pick a note first" and the pick stays.
           if (onAppendRef.current(snippet)) setClip(null);
         },
         cancel: () => setClip(null),

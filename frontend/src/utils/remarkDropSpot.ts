@@ -7,7 +7,7 @@ interface MdNode {
   data?: Record<string, unknown>;
 }
 
-const BLOCK_CONTAINERS = new Set(['root', 'listItem', 'blockquote']);
+const BLOCK_CONTAINERS = new Set(['root', 'listItem']);
 
 /**
  * Turns the first lone `<!-- mtl-drop-spot -->` block-level html node into a div the preview

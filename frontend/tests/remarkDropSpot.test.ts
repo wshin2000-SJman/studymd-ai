@@ -25,13 +25,13 @@ test('inline html in a paragraph is not converted', () => {
   assert.equal(out[1].type, 'mtlDropSpot');
 });
 
-test('marker inside a list item or blockquote converts; fenced code stays code', () => {
+test('marker inside a list item converts; blockquote and fenced code stays code', () => {
   const out = run([
     { type: 'code', value: '<!-- mtl-drop-spot -->' },
     { type: 'blockquote', children: [{ ...mark }] },
   ]);
   assert.equal(out[0].type, 'code');
-  assert.equal((out[1] as { children: { type: string }[] }).children[0].type, 'mtlDropSpot');
+  assert.equal((out[1] as { children: { type: string }[] }).children[0].type, 'html');
   const list = run([{ type: 'list', children: [{ type: 'listItem', children: [{ ...mark }] }] }]);
   const item = (list[0] as unknown as { children: { children: { type: string }[] }[] }).children[0];
   assert.equal(item.children[0].type, 'mtlDropSpot');
