@@ -50,6 +50,7 @@ function joinSegs(segs: Seg[], nl: string): string {
 
 /** First marker line outside code fences: offsets of the line (without its line break). */
 export function findDropSpot(md: string): { from: number; to: number } | null {
+  if (!md.includes('mtl-drop-spot')) return null;
   const segs = segments(md);
   const mask = computeFenceMask(md);
   for (let i = 0; i < segs.length; i++) {
@@ -69,6 +70,7 @@ function withoutMarkers(md: string): Seg[] {
 
 /** Every marker line removed (fenced ones kept). For text sent to the AI. */
 export function stripDropSpots(md: string): string {
+  if (!md.includes('mtl-drop-spot')) return md;
   return joinSegs(withoutMarkers(md), eol(md));
 }
 

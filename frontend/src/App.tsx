@@ -125,7 +125,10 @@ export default function App() {
   const deferredContent = useDeferredValue(content);
   // Same array while the headings don't change, so the sidebar and preview don't redraw.
   const tocRef = useRef<TocItem[] | null>(null);
-  const noteHasDropSpot = useMemo(() => hasDropSpot(content), [content]);
+  const noteHasDropSpot = useMemo(
+    () => (followUpSelection ? hasDropSpot(content) : false),
+    [followUpSelection, content]
+  );
   const toc = useMemo(() => {
     tocRef.current = stableToc(tocRef.current, extractToc(deferredContent));
     return tocRef.current;
