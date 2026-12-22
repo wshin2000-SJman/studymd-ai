@@ -2,8 +2,10 @@
 //!
 //! The language is one process-wide value (not task-local) so that errors created inside
 //! `spawn_blocking` or the chat stream task still follow the language of the latest request.
-//! `lang_middleware` sets it from the `X-MTL-Lang` header on every request; a missing or
-//! unknown value means Korean.
+//! `lang_middleware` sets it from the `X-MTL-Lang` header when the header is present (unknown
+//! value means Korean). A request WITHOUT the header leaves the value unchanged (heartbeat,
+//! `<img>` and lazy chunk requests carry no header and must not flip a running stream); the
+//! initial value is Korean.
 //!
 //! Usage in other modules: call the macro by path, `crate::tr!(ko, en, args...)`, which returns a
 //! `String`. Both texts must be string literals; inline captures work (`crate::tr!("실패: {e}",
@@ -31,6 +33,11 @@ pub fn lang_from_header(v: Option<&str>) -> Lang {
         Some(s) if s.trim().eq_ignore_ascii_case("en") => Lang::En,
         _ => Lang::Ko,
     }
+}
+
+/// Header present -> the language to switch to (unknown value = Ko); header missing -> keep current.
+pub fn lang_update(header: Option<&str>) -> Option<Lang> {
+    header.map(|s| lang_from_header(Some(s)))
 }
 
 pub fn current() -> Lang {
@@ -76,12 +83,10 @@ macro_rules! both {
 }
 
 pub async fn lang_middleware(req: Request, next: Next) -> Response {
-    let l = lang_from_header(
-        req.headers()
-            .get(LANG_HEADER)
-            .and_then(|v| v.to_str().ok()),
-    );
-    set_current(l);
+    let hv = req.headers().get(LANG_HEADER);
+    if let Some(l) = lang_update(hv.map(|v| v.to_str().unwrap_or(""))) {
+        set_current(l);
+    }
     next.run(req).await
 }
 
@@ -113,6 +118,22 @@ mod tests {
         assert_eq!(lang_from_header(Some("ko")), Lang::Ko);
         assert_eq!(lang_from_header(None), Lang::Ko);
         assert_eq!(lang_from_header(Some("fr")), Lang::Ko);
+    }
+
+    #[test]
+    fn missing_header_keeps_current_language() {
+        assert_eq!(lang_update(None), None);
+        assert_eq!(lang_update(Some("en")), Some(Lang::En));
+        assert_eq!(lang_update(Some("ko")), Some(Lang::Ko));
+        assert_eq!(lang_update(Some("xx")), Some(Lang::Ko));
+    }
+
+    #[test]
+    fn system_prompt_placeholders_match_frontend() {
+        let ko = include_str!("../../frontend/src/i18n/ko.ts");
+        let en = include_str!("../../frontend/src/i18n/en.ts");
+        assert!(ko.contains(DEFAULT_SYSTEM_PROMPT_KO), "ko.ts defaultSystemPrompt drifted");
+        assert!(en.contains(DEFAULT_SYSTEM_PROMPT_EN), "en.ts defaultSystemPrompt drifted");
     }
 
     #[test]

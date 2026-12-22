@@ -5,8 +5,9 @@ export type Lang = 'ko' | 'en';
 
 const STORAGE_KEY = 'studymd_language';
 
-export function detectLang(saved: string | null, navLang: string | undefined): Lang {
+export function detectLang(saved: string | null, navLang: string | undefined, existingUser = false): Lang {
   if (saved === 'ko' || saved === 'en') return saved;
+  if (existingUser) return 'ko'; // upgraded from the Korean-only version: keep Korean
   if (!navLang) return 'ko';
   return navLang.toLowerCase().startsWith('ko') ? 'ko' : 'en';
 }
@@ -20,7 +21,24 @@ function initialLang(): Lang {
   } catch {
     // ignore storage errors
   }
-  return detectLang(saved, typeof navigator !== 'undefined' ? navigator.language : undefined);
+  let existingUser = false;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('studymd_') && k !== STORAGE_KEY) existingUser = true;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  const l = detectLang(saved, typeof navigator !== 'undefined' ? navigator.language : undefined, existingUser);
+  if (existingUser && saved !== 'ko' && saved !== 'en') {
+    try {
+      localStorage.setItem(STORAGE_KEY, l);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return l;
 }
 
 function applyDocLang(l: Lang): void {

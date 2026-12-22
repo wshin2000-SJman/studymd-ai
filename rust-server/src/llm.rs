@@ -539,16 +539,22 @@ pub(crate) fn retry_delay(status: u16, attempt: u32) -> Option<Duration> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchHint {
+    Denied,
+    Off,
+}
+
 /// Extra guidance for 400/402/403/429 when web search was on.
-pub(crate) fn search_error_hint(status: u16, body_detail: &str, web_search: bool) -> Option<&'static str> {
+pub(crate) fn search_error_hint(status: u16, body_detail: &str, web_search: bool) -> Option<SearchHint> {
     if !web_search || !matches!(status, 400 | 402 | 403 | 429) {
         return None;
     }
     let d = body_detail.to_lowercase();
     if ["search", "grounding", "tool"].iter().any(|k| d.contains(k)) {
-        Some(search_denied_msg())
+        Some(SearchHint::Denied)
     } else if matches!(status, 403 | 429) {
-        Some(search_off_hint())
+        Some(SearchHint::Off)
     } else {
         None
     }
@@ -564,7 +570,7 @@ fn final_error_message(
     web_search: bool,
 ) -> String {
     let hint = search_error_hint(status, detail.unwrap_or(""), web_search);
-    let mut msg = if hint == Some(search_denied_msg()) { search_denied_msg().to_string() } else { base_msg };
+    let mut msg = if hint == Some(SearchHint::Denied) { search_denied_msg().to_string() } else { base_msg };
     if (500..=599).contains(&status) && free && provider == "gemini" {
         msg.push('\n');
         msg.push_str(free_503_hint());
@@ -572,7 +578,7 @@ fn final_error_message(
     if let Some(d) = detail {
         msg.push_str(&crate::tr!("\n(AI 서버 메시지: {d})", "\n(AI server message: {d})"));
     }
-    if hint == Some(search_off_hint()) {
+    if hint == Some(SearchHint::Off) {
         msg.push_str(search_off_hint());
     }
     msg
@@ -1776,14 +1782,14 @@ mod tests {
 
     #[test]
     fn search_error_hint_rules() {
-        assert_eq!(search_error_hint(400, "web search not enabled", true), Some(search_denied_msg()));
-        assert_eq!(search_error_hint(402, "web search plugin needs credits", true), Some(search_denied_msg()));
+        assert_eq!(search_error_hint(400, "web search not enabled", true), Some(SearchHint::Denied));
+        assert_eq!(search_error_hint(402, "web search plugin needs credits", true), Some(SearchHint::Denied));
         assert_eq!(search_error_hint(400, "bad request", true), None);
         assert_eq!(search_error_hint(402, "no credits", true), None);
         assert_eq!(search_error_hint(400, "web search not enabled", false), None);
-        assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(search_denied_msg()));
-        assert_eq!(search_error_hint(429, "Tool use quota", true), Some(search_denied_msg()));
-        assert_eq!(search_error_hint(429, "quota exceeded", true), Some(search_off_hint()));
+        assert_eq!(search_error_hint(403, "Search grounding is not supported", true), Some(SearchHint::Denied));
+        assert_eq!(search_error_hint(429, "Tool use quota", true), Some(SearchHint::Denied));
+        assert_eq!(search_error_hint(429, "quota exceeded", true), Some(SearchHint::Off));
         assert_eq!(search_error_hint(429, "quota exceeded", false), None);
         assert_eq!(search_error_hint(500, "search", true), None);
     }

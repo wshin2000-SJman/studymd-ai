@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { webSearchAutoOff, webSearchBlock, webSearchBlockMessage } from './aiAccess';
+import { effectiveProvider, webSearchAutoOff, webSearchBlock, webSearchBlockMessage } from './aiAccess';
 import type { AppSettings } from '../types';
 import { t } from '../i18n/index.ts';
 import { useLang } from '../i18n/useT.ts';
@@ -40,16 +40,16 @@ export function useWebSearchSwitch(
 
   useEffect(() => {
     if (settingsLoaded && block === null) lastToastedRef.current = null;
-    // De-dupe on the block code (+ provider label), never on the translated text.
-    const blockKey = block === null ? null : block.code === 'unsupported' ? `unsupported:${block.label}` : 'free';
+    // De-dupe on the block code (+ provider id), never on the translated text.
+    const blockKey = block === null ? null : block.code === 'unsupported' ? `unsupported:${effectiveProvider(model, settings.provider)}` : 'free';
     const { turnOff, toast } = webSearchAutoOff(on, blockKey, lastToastedRef.current, settingsLoaded);
     if (turnOff) {
       setOn(false);
       saveWebSearch(false);
     }
-    if (toast && blockReason !== null) {
+    if (toast && block !== null) {
       lastToastedRef.current = toast;
-      onToast(blockReason);
+      onToast(webSearchBlockMessage(block));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings, model, settingsLoaded]);
@@ -73,7 +73,7 @@ export function useWebSearchSwitch(
       return;
     }
     if (blockReason !== null) {
-      onToast(blockReason);
+      onToast(webSearchBlockMessage(block));
       return;
     }
     const next = !on;

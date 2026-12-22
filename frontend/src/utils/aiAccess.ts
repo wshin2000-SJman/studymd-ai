@@ -97,13 +97,13 @@ export function hasPaidOnlyInfo(settings: AppSettings, provider: string): boolea
   return (settings.paid_only_models ?? []).some((x) => x.toLowerCase().startsWith(prefix));
 }
 
-/** (Does nothing until the real settings are loaded.) When the web-search switch is on but the model/settings now block it: turn it off, and toast the reason unless it was just shown. */
+/** (Does nothing until the real settings are loaded.) When the web-search switch is on but the model/settings now block it: turn it off, and return the block key to toast (null when it was just shown; `key` is a code, never translated text) unless it was just shown. */
 export function webSearchAutoOff(
   on: boolean,
-  reason: string | null,
+  key: string | null,
   lastToasted: string | null,
   loaded = true
 ): { turnOff: boolean; toast: string | null } {
-  if (!loaded || !on || reason === null) return { turnOff: false, toast: null };
-  return { turnOff: true, toast: reason === lastToasted ? null : reason };
+  if (!loaded || !on || key === null) return { turnOff: false, toast: null };
+  return { turnOff: true, toast: key === lastToasted ? null : key };
 }

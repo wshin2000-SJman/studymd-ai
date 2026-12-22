@@ -751,8 +751,12 @@ async fn main() {
     if let Some(prev) = &previous {
         if !prev.launch_secret.is_empty() && instance_alive(prev.port).await {
             println!(
-                "My Tiny Library가 이미 실행 중입니다 (http://127.0.0.1:{}). 기존 창을 엽니다.",
-                prev.port
+                "{}",
+                both!(
+                    "My Tiny Library가 이미 실행 중입니다 (http://127.0.0.1:{}). 기존 창을 엽니다.",
+                    "My Tiny Library is already running (http://127.0.0.1:{}). Opening the existing window.",
+                    prev.port
+                )
             );
             if !no_browser {
                 launch_app_window(&format!(

@@ -11,6 +11,8 @@ test('detectLang picks saved, then browser, then ko without a browser', () => {
   assert.equal(detectLang(null, 'en-US'), 'en');
   assert.equal(detectLang('xx', 'fr'), 'en');
   assert.equal(detectLang(null, undefined), 'ko');
+  assert.equal(detectLang(null, 'en-US', true), 'ko');
+  assert.equal(detectLang('en', 'ko-KR', true), 'en');
 });
 
 test('node default language is ko and setLang switches the dictionary', () => {
