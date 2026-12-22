@@ -335,7 +335,28 @@ jobs:
           body: |
             ## 📚 My Tiny Library ${{ github.ref_name }}
 
-            외부 의존성(Python / Node.js) 설치 없이 **단독 실행**되는 초경량 로컬 AI 학습 노트 & 마크다운 지식 관리 앱입니다.
+            A tiny local AI study-notes and Markdown knowledge app that **runs on its own**, with nothing else to install (no Python, no Node.js). The app switches between English and Korean.
+
+            ### 📦 Downloads
+            | Platform | File | Notes |
+            | :--- | :--- | :--- |
+            | **Windows (installer, recommended)** | `MyTinyLibrary-Setup-*.exe` | Setup wizard in English, Korean and Japanese; adds shortcuts and can be removed from Control Panel |
+            | **Windows (portable)** | `MyTinyLibrary.exe` | Single file, runs without installing |
+            | **macOS (Apple Silicon M1–M4)** | `MyTinyLibrary-*-macos-apple-silicon.dmg` | Open the `.dmg` and drag the app into `Applications` |
+            | **macOS (Intel Mac)** | `MyTinyLibrary-*-macos-intel.dmg` | Open the `.dmg` and drag the app into `Applications` |
+
+            ### 🔒 Check your download (recommended)
+            This app is not code-signed on Windows and not notarized by Apple. Before running it, check that your file's value matches the one in `SHA256SUMS.txt`.
+            - Windows (PowerShell): `Get-FileHash .\MyTinyLibrary-Setup-*.exe -Algorithm SHA256`
+            - macOS (Terminal): `shasum -a 256 ~/Downloads/MyTinyLibrary-*.dmg`
+
+            > **First launch on macOS**: because the app is not notarized, macOS shows a warning the first time. After checking the file value as above, `right-click → Open`, or run `xattr -cr "/Applications/My Tiny Library.app"` in Terminal and then open it.
+
+            ---
+
+            ## 📚 My Tiny Library ${{ github.ref_name }} (한국어)
+
+            외부 의존성(Python / Node.js) 설치 없이 **단독 실행**되는 초경량 로컬 AI 학습 노트 & 마크다운 지식 관리 앱입니다. 앱 화면은 한국어와 영어로 바꿀 수 있습니다.
 
             ### 📦 다운로드 안내
             | 플랫폼 | 파일 | 안내 |
