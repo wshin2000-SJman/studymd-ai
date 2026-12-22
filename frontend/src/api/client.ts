@@ -1,3 +1,4 @@
+import { getLang } from '../i18n/index.ts';
 import type {
   AppSettings,
   LibraryStats,
@@ -67,6 +68,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   if (token) {
     headers.set('X-StudyMD-Token', token);
   }
+  headers.set('X-MTL-Lang', getLang());
   let res = await fetch(path, { ...init, headers });
 
   // Auto-recover once on 401 (e.g., local backend restarted with a fresh session token)
@@ -76,6 +78,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
     if (freshToken) {
       const retryHeaders = new Headers(init.headers);
       retryHeaders.set('X-StudyMD-Token', freshToken);
+      retryHeaders.set('X-MTL-Lang', getLang());
       res = await fetch(path, { ...init, headers: retryHeaders });
     }
   }

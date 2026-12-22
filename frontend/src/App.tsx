@@ -51,6 +51,8 @@ import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
+import { useT, useLang } from './i18n/useT';
+import { setLang } from './i18n/index';
 import logo192 from './assets/logo-192.png';
 import type {
   AppSettings,
@@ -86,6 +88,8 @@ type ConflictChoice = 'overwrite' | 'reload' | 'cancel';
 type SaveOptions = { force?: boolean; manual?: boolean };
 
 export default function App() {
+  const lang = useLang();
+  const tr = useT();
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [notesTruncated, setNotesTruncated] = useState(false);
@@ -1018,6 +1022,17 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <LibraryRankBadge stats={libraryStats} />
+          <button
+            type="button"
+            onClick={() => setLang(lang === 'ko' ? 'en' : 'ko')}
+            title={tr.langToggleTitle}
+            aria-label={tr.langToggleTitle}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-400 transition hover:border-indigo-500 hover:text-white"
+          >
+            <span className={lang === 'ko' ? 'font-bold text-indigo-400' : ''}>한</span>
+            <span>/</span>
+            <span className={lang === 'en' ? 'font-bold text-indigo-400' : ''}>EN</span>
+          </button>
           <button
             type="button"
             onClick={handleOpenSettings}
