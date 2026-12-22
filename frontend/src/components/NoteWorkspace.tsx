@@ -34,7 +34,10 @@ import {
   ChevronUp,
   ChevronDown,
   Replace,
+  Network,
 } from 'lucide-react';
+import { BacklinksPopover } from './BacklinksPopover';
+import type { Backlink } from '../utils/wikiLink';
 import { uploadNoteAsset } from '../api/client';
 import { countTextStats, extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
 import { selectionToSourceRange } from '../utils/selectionSource';
@@ -81,6 +84,13 @@ interface NoteWorkspaceProps {
   onOpenWikiLink?: (target: string) => void;
   /** Every note path, for the editor's `[[` autocomplete. */
   notePaths?: readonly string[];
+  /** Notes linking to this one; null when the links feature is off (no top-bar buttons). */
+  backlinks?: Backlink[] | null;
+  backlinksTruncated?: boolean;
+  onOpenBacklink?: (link: Backlink) => void;
+  onOpenGraph?: () => void;
+  /** Fetch the links again (the popover was opened). */
+  onReloadLinks?: () => void;
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
@@ -104,6 +114,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   wikiLinks = false,
   onOpenWikiLink,
   notePaths,
+  backlinks = null,
+  backlinksTruncated = false,
+  onOpenBacklink,
+  onOpenGraph,
+  onReloadLinks,
 }) => {
   const tr = useT();
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
@@ -567,6 +582,27 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           {isSaving && <span className="text-[11px] text-indigo-400">{tr.saving}</span>}
           {saveProblem && !isSaving && isDirty && (
             <span className="text-[11px] text-rose-400">{saveProblem}</span>
+          )}
+          {backlinks && notePath && (
+            <ErrorBoundary fallback={() => null} resetKey={notePath}>
+              <div className="flex shrink-0 items-center gap-1">
+                <BacklinksPopover
+                  backlinks={backlinks}
+                  truncated={backlinksTruncated}
+                  onOpen={(b) => onOpenBacklink?.(b)}
+                  onOpenPopover={() => onReloadLinks?.()}
+                />
+                <button
+                  type="button"
+                  onClick={() => onOpenGraph?.()}
+                  title={tr.graphButtonTitle}
+                  className="flex items-center gap-1 rounded-md border border-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300 hover:border-slate-600 hover:text-slate-100"
+                >
+                  <Network className="h-3.5 w-3.5" />
+                  {tr.graphButton}
+                </button>
+              </div>
+            </ErrorBoundary>
           )}
         </div>
 

@@ -51,7 +51,8 @@ import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import { useLinksFeature } from './utils/linksFeature';
-import { newNotePathFor, parseWikiTarget, resolveWikiTarget } from './utils/wikiLink';
+import { backlinksFor, newNotePathFor, parseWikiTarget, resolveWikiTarget, type Backlink } from './utils/wikiLink';
+import { useNoteLinks } from './utils/useNoteLinks';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
 import { useT, useLang } from './i18n/useT';
@@ -74,6 +75,7 @@ const FollowUpModal = lazyWithRetry(() =>
 const SettingsModal = lazyWithRetry(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 );
+const GraphModal = lazyWithRetry(() => import('./components/GraphModal'));
 
 /** Shown when settings can't be loaded, so the settings window still opens. */
 const FALLBACK_SETTINGS: AppSettings = {
@@ -229,11 +231,23 @@ export default function App() {
   );
 
   /** `text` is now on disk: the note is clean if the editor still shows it. */
+  // Bumped 1.5 s after a save finishes, so backlink counts pick up new [[links]] (one fetch per pause).
+  const [savedTick, setSavedTick] = useState(0);
+  const savedTickTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (savedTickTimerRef.current !== null) window.clearTimeout(savedTickTimerRef.current);
+  }, []);
+
   const markSaved = useCallback(
     (text: string) => {
       clearDirtyCheck();
       savedTextRef.current = text;
       setIsDirty(contentRef.current !== text);
+      if (savedTickTimerRef.current !== null) window.clearTimeout(savedTickTimerRef.current);
+      savedTickTimerRef.current = window.setTimeout(() => {
+        savedTickTimerRef.current = null;
+        setSavedTick((n) => n + 1);
+      }, 1500);
     },
     [clearDirtyCheck]
   );
@@ -895,6 +909,26 @@ export default function App() {
     [handleSelectNote]
   );
 
+  // Links feature: every note's [[links]], fetched again when the note list changes or after a save.
+  const linksRefreshKey = useMemo(() => [notes, savedTick], [notes, savedTick]);
+  const noteLinks = useNoteLinks(linksOn, linksRefreshKey);
+  const backlinks = useMemo(
+    () => (linksOn && activeNotePath ? backlinksFor(activeNotePath, noteLinks.data, notePaths) : null),
+    [linksOn, activeNotePath, noteLinks.data, notePaths]
+  );
+  const [graphOpen, setGraphOpen] = useState(false);
+  const handleOpenBacklink = useCallback(
+    (b: Backlink) => {
+      const name = b.path.slice(b.path.lastIndexOf('/') + 1).replace(/\.md$/i, '');
+      void handleJumpToSearchMatch({ path: b.path, name, line: b.line, snippet: b.snippet });
+    },
+    [handleJumpToSearchMatch]
+  );
+  const handleOpenGraph = useCallback(() => {
+    noteLinks.reload();
+    setGraphOpen(true);
+  }, [noteLinks.reload]);
+
   const appendAndSave = useCallback(
     async (snippet: string) => {
       const { markdown: next, usedSpot } = insertAtDropSpot(contentRef.current, snippet);
@@ -1172,6 +1206,11 @@ export default function App() {
               wikiLinks={linksOn}
               onOpenWikiLink={handleOpenWikiLink}
               notePaths={notePaths}
+              backlinks={backlinks}
+              backlinksTruncated={noteLinks.truncated}
+              onOpenBacklink={handleOpenBacklink}
+              onOpenGraph={handleOpenGraph}
+              onReloadLinks={noteLinks.reload}
             />
           </ErrorBoundary>
         </div>
@@ -1260,6 +1299,24 @@ export default function App() {
 
       {/* About Modal */}
       {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
+
+      {/* Note links graph (Lazy-loaded; links feature) */}
+      {graphOpen && linksOn && (
+        <ErrorBoundary
+          fallback={() => null}
+          onError={() => { GraphModal.retryAfterFailure(); setGraphOpen(false); showToast(t().graphOpenFailed); }}
+        >
+          <Suspense fallback={null}>
+            <GraphModal
+              links={noteLinks.data}
+              notePaths={notePaths}
+              currentPath={activeNotePath}
+              onOpenNote={(path) => void handleSelectNote(path)}
+              onClose={() => setGraphOpen(false)}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       {/* Settings Modal (Lazy-loaded) */}
       {showSettings && (

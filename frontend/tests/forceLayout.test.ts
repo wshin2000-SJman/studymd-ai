@@ -1,0 +1,34 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { layoutGraph } from '../src/utils/forceLayout.ts';
+
+const dist = (r: { x: Float32Array; y: Float32Array }, a: number, b: number) =>
+  Math.hypot(r.x[a] - r.x[b], r.y[a] - r.y[b]);
+
+test('layout is deterministic', () => {
+  const a = layoutGraph(5, [[0, 1], [1, 2]], { seed: 7 });
+  const b = layoutGraph(5, [[0, 1], [1, 2]], { seed: 7 });
+  assert.deepEqual(Array.from(a.x), Array.from(b.x));
+  assert.deepEqual(Array.from(a.y), Array.from(b.y));
+});
+
+test('linked nodes end closer than unlinked', () => {
+  const r = layoutGraph(3, [[0, 1]], { seed: 1 });
+  assert.ok(dist(r, 0, 1) < dist(r, 0, 2));
+  assert.ok(dist(r, 0, 1) < dist(r, 1, 2));
+});
+
+test('layout keeps the iteration cap', () => {
+  const edges: [number, number][] = [];
+  for (let i = 1; i < 2000; i++) edges.push([i - 1, i]);
+  const r = layoutGraph(2000, edges, { iterations: 50, seed: 3 });
+  assert.equal(r.iterations, 50);
+  assert.equal(r.x.length, 2000);
+  for (let i = 0; i < 2000; i++) assert.ok(Number.isFinite(r.x[i]) && Number.isFinite(r.y[i]));
+});
+
+test('empty and single node', () => {
+  assert.equal(layoutGraph(0, []).x.length, 0);
+  const one = layoutGraph(1, []);
+  assert.ok(Number.isFinite(one.x[0]));
+});
