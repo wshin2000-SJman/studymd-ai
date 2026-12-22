@@ -15,7 +15,7 @@ import { streamChat } from '../api/client';
 import { selectionToMarkdown } from '../utils/selectionSource';
 import { useWebSearchSwitch } from '../utils/useWebSearchSwitch';
 import type { AppSettings, ChatMessage } from '../types';
-import { t } from '../i18n/index.ts';
+import { dateLocale, t } from '../i18n/index.ts';
 import { useT } from '../i18n/useT.ts';
 import {
   chatToPersist,
@@ -323,7 +323,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         id: `u-${Date.now()}`,
         role: 'user',
         content: text,
-        timestamp: new Date().toLocaleTimeString('ko-KR', {
+        timestamp: new Date().toLocaleTimeString(dateLocale(), {
           hour: '2-digit',
           minute: '2-digit',
         }),
@@ -333,7 +333,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
         id: assistantId,
         role: 'assistant',
         content: '',
-        timestamp: new Date().toLocaleTimeString('ko-KR', {
+        timestamp: new Date().toLocaleTimeString(dateLocale(), {
           hour: '2-digit',
           minute: '2-digit',
         }),

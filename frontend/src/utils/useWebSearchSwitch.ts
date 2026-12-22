@@ -39,15 +39,17 @@ export function useWebSearchSwitch(
   const lastToastedRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (settingsLoaded && blockReason === null) lastToastedRef.current = null;
-    const { turnOff, toast } = webSearchAutoOff(on, blockReason, lastToastedRef.current, settingsLoaded);
+    if (settingsLoaded && block === null) lastToastedRef.current = null;
+    // De-dupe on the block code (+ provider label), never on the translated text.
+    const blockKey = block === null ? null : block.code === 'unsupported' ? `unsupported:${block.label}` : 'free';
+    const { turnOff, toast } = webSearchAutoOff(on, blockKey, lastToastedRef.current, settingsLoaded);
     if (turnOff) {
       setOn(false);
       saveWebSearch(false);
     }
-    if (toast) {
+    if (toast && blockReason !== null) {
       lastToastedRef.current = toast;
-      onToast(toast);
+      onToast(blockReason);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings, model, settingsLoaded]);
