@@ -60,12 +60,25 @@ export function isFreeTarget(settings: AppSettings, model: string): boolean {
   return stripPrefix(model, provider).toLowerCase().endsWith(':free');
 }
 
-export function webSearchBlockReason(settings: AppSettings, model: string): string | null {
+/** Why web search is blocked, as a code (never compare message text). */
+export type WebSearchBlock = { code: 'unsupported'; label: string } | { code: 'free' };
+
+export function webSearchBlock(settings: AppSettings, model: string): WebSearchBlock | null {
   const provider = effectiveProvider(model, settings.provider);
   const supported = settings.web_search_providers ?? [];
-  if (!supported.includes(provider)) return unsupportedMsg(providerLabel(provider));
-  if (isFreeTarget(settings, model)) return freeBlockMsg();
+  if (!supported.includes(provider)) return { code: 'unsupported', label: providerLabel(provider) };
+  if (isFreeTarget(settings, model)) return { code: 'free' };
   return null;
+}
+
+/** Message for a block code, in the current language (call at display time). */
+export function webSearchBlockMessage(block: WebSearchBlock): string {
+  return block.code === 'free' ? freeBlockMsg() : unsupportedMsg(block.label);
+}
+
+export function webSearchBlockReason(settings: AppSettings, model: string): string | null {
+  const block = webSearchBlock(settings, model);
+  return block === null ? null : webSearchBlockMessage(block);
 }
 
 export function isPaidOnly(settings: AppSettings, model: string): boolean {

@@ -85,11 +85,13 @@ pub async fn lang_middleware(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+// Keep byte-identical to `defaultSystemPrompt` in frontend/src/i18n/ko.ts (KO) and en.ts (EN)
+// (the Settings textarea placeholder shows it).
 pub const DEFAULT_SYSTEM_PROMPT_KO: &str =
     "당신은 친절하고 명쾌한 학습 도우미입니다. 답변은 깔끔한 마크다운 형식으로 작성하며, 핵심 개념을 이해하기 쉽게 설명해 주세요. 필요할 때는 예시, 표, 코드 블록을 적절히 활용해 주세요.";
 
 pub const DEFAULT_SYSTEM_PROMPT_EN: &str =
-    "You are a friendly, clear study assistant. Write answers in clean Markdown and explain key concepts in an easy-to-understand way. Use examples, tables and code blocks where they help. Always answer in English.";
+    "You are a friendly, clear study assistant. Write answers in clean Markdown and explain key concepts in an easy-to-understand way. Use examples, tables and code blocks where they help. Answer in the language the user writes in.";
 
 /// An empty (or whitespace-only) saved prompt means "use the default for the current language".
 pub fn effective_system_prompt(saved: &str, l: Lang) -> String {

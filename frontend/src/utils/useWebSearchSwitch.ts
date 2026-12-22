@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { freeBlockMsg, webSearchAutoOff, webSearchBlockReason } from './aiAccess';
+import { webSearchAutoOff, webSearchBlock, webSearchBlockMessage } from './aiAccess';
 import type { AppSettings } from '../types';
 import { t } from '../i18n/index.ts';
+import { useLang } from '../i18n/useT.ts';
 
 const WEB_SEARCH_KEY = 'studymd_web_search';
 const WEB_SEARCH_EVENT = 'studymd-web-search';
@@ -32,7 +33,9 @@ export function useWebSearchSwitch(
   settingsLoaded: boolean
 ) {
   const [on, setOn] = useState(loadWebSearch);
-  const blockReason = webSearchBlockReason(settings, model);
+  useLang(); // re-render (and re-translate the reason) when the language changes
+  const block = webSearchBlock(settings, model);
+  const blockReason = block === null ? null : webSearchBlockMessage(block);
   const lastToastedRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -79,7 +82,7 @@ export function useWebSearchSwitch(
   return {
     on: settingsLoaded && on && blockReason === null,
     blockReason: settingsLoaded ? blockReason : null,
-    unsupported: settingsLoaded && blockReason !== null && blockReason !== freeBlockMsg(),
+    unsupported: settingsLoaded && block !== null && block.code === 'unsupported',
     toggle,
   };
 }
