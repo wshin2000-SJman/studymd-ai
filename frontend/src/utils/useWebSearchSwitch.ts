@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FREE_BLOCK_MSG, webSearchAutoOff, webSearchBlockReason } from './aiAccess';
+import { freeBlockMsg, webSearchAutoOff, webSearchBlockReason } from './aiAccess';
 import type { AppSettings } from '../types';
+import { t } from '../i18n/index.ts';
 
 const WEB_SEARCH_KEY = 'studymd_web_search';
 const WEB_SEARCH_EVENT = 'studymd-web-search';
@@ -63,7 +64,7 @@ export function useWebSearchSwitch(
 
   const toggle = useCallback(() => {
     if (!settingsLoaded) {
-      onToast('설정을 아직 불러오지 못했습니다. 잠시 뒤 다시 눌러 주세요.');
+      onToast(t().settingsNotLoadedYet);
       return;
     }
     if (blockReason !== null) {
@@ -78,7 +79,7 @@ export function useWebSearchSwitch(
   return {
     on: settingsLoaded && on && blockReason === null,
     blockReason: settingsLoaded ? blockReason : null,
-    unsupported: settingsLoaded && blockReason !== null && blockReason !== FREE_BLOCK_MSG,
+    unsupported: settingsLoaded && blockReason !== null && blockReason !== freeBlockMsg(),
     toggle,
   };
 }

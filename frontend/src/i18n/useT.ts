@@ -7,6 +7,6 @@ export function useLang(): Lang {
 }
 
 export function useT(): typeof ko {
-  useLang();
+  useLang(); // called for its subscription: re-render when the language changes
   return t();
 }

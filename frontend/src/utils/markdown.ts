@@ -1,3 +1,4 @@
+import { t } from '../i18n/index.ts';
 import type { FollowUpSelection, InsertMode, TocItem } from '../types';
 
 /* ------------------------------------------------------------------ */
@@ -805,7 +806,7 @@ export function applyFollowUpToMarkdown(
   const q = oneLine(question);
   const summaryTitle = q
     ? `${cleanSelected.slice(0, 40)}${cleanSelected.length > 40 ? '...' : ''} — ${q}`
-    : `${cleanSelected.slice(0, 50)} 추가 설명`;
+    : `${cleanSelected.slice(0, 50)}${t().followUpSummarySuffix}`;
 
   let block: string;
   if (mode === 'below_details') {

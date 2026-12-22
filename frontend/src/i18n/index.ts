@@ -37,6 +37,7 @@ export function getLang(): Lang {
 }
 
 export function setLang(l: Lang): void {
+  if (l === current) return;
   current = l;
   try {
     if (typeof localStorage !== 'undefined') localStorage.setItem(STORAGE_KEY, l);
@@ -52,6 +53,11 @@ export function subscribe(fn: () => void): () => void {
   return () => {
     listeners.delete(fn);
   };
+}
+
+/** Locale for Intl / toLocale*String formatting. */
+export function dateLocale(): string {
+  return current === 'ko' ? 'ko-KR' : 'en-US';
 }
 
 export function t(): typeof ko {

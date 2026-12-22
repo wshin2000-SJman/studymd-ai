@@ -2,9 +2,7 @@
 // Stored value: { savedAt, messages }. Older builds stored a bare array; those
 // still load and count as the oldest entries when space has to be freed.
 import type { ChatMessage } from '../types';
-
-export const CHAT_EVICTED_TOAST = '대화 기록 저장 공간이 가득 차 오래된 대화를 정리했습니다.';
-export const CHAT_FULL_TOAST = '대화 기록 저장 공간이 가득 찼습니다. 일부 대화가 저장되지 않았습니다.';
+import { t } from '../i18n/index.ts';
 
 export const CHAT_STORAGE_PREFIX = 'studymd_chat_history:';
 export const MAX_STORED_MESSAGES = 50;
@@ -166,10 +164,10 @@ let fullToastShown = false;
 /** Turns a save result into at most one toast (the "full" one once per session). */
 export function reportChatSave(result: ChatSaveResult, toast: (msg: string) => void): void {
   if (result === 'evicted') {
-    toast(CHAT_EVICTED_TOAST);
+    toast(t().chatEvictedToast);
   } else if (result === 'full' && !fullToastShown) {
     fullToastShown = true;
-    toast(CHAT_FULL_TOAST);
+    toast(t().chatFullToast);
   }
 }
 

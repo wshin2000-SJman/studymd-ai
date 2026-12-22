@@ -3,6 +3,7 @@ import { X, KeyRound, Save, CheckCircle2, FolderOpen, RefreshCw, Palette } from 
 import { fetchLiveModels, updateSettings } from '../api/client';
 import { applyTheme, getSavedTheme, THEME_OPTIONS, type ThemeId } from '../utils/theme';
 import type { AppSettings } from '../types';
+import { useT } from '../i18n/useT';
 import { effectiveProvider, hasPaidOnlyInfo, isPaidOnly } from '../utils/aiAccess';
 
 interface SettingsModalProps {
@@ -55,6 +56,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const initialThemeRef = useRef<ThemeId>(getSavedTheme());
   const [theme, setTheme] = useState<ThemeId>(initialThemeRef.current);
+  const tr = useT();
   const [provider, setProvider] = useState(settings.provider);
   const [model, setModel] = useState(settings.model);
   const [apiKeys, setApiKeys] = useState<Record<string, string>>({
@@ -239,9 +241,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }`}
                   >
                     <div className="min-w-0">
-                      <div className="truncate font-medium">{opt.label}</div>
+                      <div className="truncate font-medium">{tr[opt.labelKey]}</div>
                       <div className="truncate text-[10px] text-slate-400">
-                        {opt.description}
+                        {tr[opt.descKey]}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
