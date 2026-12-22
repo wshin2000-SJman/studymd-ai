@@ -180,6 +180,10 @@ studymd-ai/
 
 화면의 영문·한글은 모두 **D2Coding**(NAVER, SIL Open Font License 1.1)으로 표시합니다. 글꼴을 프로그램 안에 넣어 두어 Windows·macOS·Linux 어디서나 같은 모양으로 보입니다. 글꼴 파일은 보통(Regular) 하나만 들어 있고, 굵은 글씨는 브라우저가 보통 글꼴을 굵게 만들어 보여 줍니다. 라이선스 전문: `frontend/src/assets/fonts/D2Coding-OFL.txt`
 
+## 라이선스
+
+[MIT 라이선스](LICENSE)로 배포합니다. 누구나 자유롭게 쓰고, 고치고, 다시 배포할 수 있습니다(판매 포함). 단, 복사본에는 원작자 저작권 표시와 라이선스 문구를 그대로 남겨야 합니다. 함께 들어간 D2Coding 글꼴은 위 SIL Open Font License 1.1을 따릅니다.
+
 ---
 
 ## 제작자

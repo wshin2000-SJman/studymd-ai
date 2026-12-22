@@ -180,6 +180,10 @@ studymd-ai/
 
 All English and Korean text on screen is shown in **D2Coding** (NAVER, SIL Open Font License 1.1). The font is bundled inside the program, so it looks the same on Windows, macOS, and Linux. Only the Regular weight is included, and bold text is made by the browser emboldening the regular font. Full license text: `frontend/src/assets/fonts/D2Coding-OFL.txt`
 
+## License
+
+Released under the [MIT License](LICENSE). Anyone may use, modify and redistribute it, including commercially, as long as copies keep the original copyright notice and license text. The bundled D2Coding font is under the SIL Open Font License 1.1 noted above.
+
 ---
 
 ## Author
