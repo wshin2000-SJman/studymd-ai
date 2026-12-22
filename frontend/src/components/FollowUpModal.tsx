@@ -23,6 +23,8 @@ interface FollowUpModalProps {
   activeModel: string;
   settings: AppSettings;
   settingsLoaded: boolean;
+  /** Whether the note has a drop spot; decides the starting insert mode when the dialog opens. */
+  hasDropSpot: boolean;
   onToast: (msg: string) => void;
   onClose: () => void;
   onApply: (question: string, answer: string, mode: InsertMode) => void;
@@ -54,6 +56,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   activeModel,
   settings,
   settingsLoaded,
+  hasDropSpot,
   onToast,
   onClose,
   onApply,
@@ -62,7 +65,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   const tr = useT();
   const quickPrompts = [tr.followUpQuick1, tr.followUpQuick2, tr.followUpQuick3, tr.followUpQuick4];
   const [question, setQuestion] = useState(() => t().followUpDefaultQuestion);
-  const [insertMode, setInsertMode] = useState<InsertMode>('below_details');
+  const [insertMode, setInsertMode] = useState<InsertMode>(() => (hasDropSpot ? 'drop_spot' : 'below_details'));
   const [answer, setAnswer] = useState('');
   /** The question the current answer belongs to (the input may have been edited since). */
   const [askedQuestion, setAskedQuestion] = useState('');
@@ -223,7 +226,24 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             <label className="mb-2 block text-xs font-medium text-slate-300">
               {tr.followUpInsertHow}
             </label>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className={`grid grid-cols-1 gap-2 ${hasDropSpot ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}`}>
+              {hasDropSpot && (
+                <button
+                  type="button"
+                  onClick={() => setInsertMode('drop_spot')}
+                  className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                    insertMode === 'drop_spot'
+                      ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
+                      : 'border-slate-700 bg-slate-950/50 text-slate-400 hover:border-slate-600'
+                  }`}
+                >
+                  <CornerDownRight className="h-4 w-4 shrink-0" />
+                  <div>
+                    <div className="font-medium">{tr.followUpDropSpotTitle}</div>
+                    <div className="text-[10px] opacity-75">{tr.followUpDropSpotSub}</div>
+                  </div>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setInsertMode('below_details')}
@@ -386,7 +406,11 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
-            {insertMode === 'footnote' ? tr.followUpApplyFootnote : tr.followUpApplyBelow}
+            {insertMode === 'drop_spot'
+              ? tr.followUpApplyDropSpot
+              : insertMode === 'footnote'
+                ? tr.followUpApplyFootnote
+                : tr.followUpApplyBelow}
           </button>
         </div>
       </div>

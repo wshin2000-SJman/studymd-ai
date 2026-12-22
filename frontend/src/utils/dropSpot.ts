@@ -1,4 +1,10 @@
-import { computeFenceIds, computeFenceMask } from './markdown.ts';
+import {
+  appendFootnoteDefinitions,
+  computeFenceIds,
+  computeFenceMask,
+  getNextFootnoteNumber,
+  renumberAnswerFootnotes,
+} from './markdown.ts';
 
 export const DROP_SPOT_MARK = '<!-- mtl-drop-spot -->';
 
@@ -120,6 +126,13 @@ export function insertAtDropSpot(md: string, snippet: string): { markdown: strin
   const rest = md.slice(spot.from);
   const head = before ? `${before}${nl}${nl}` : '';
   return { markdown: `${head}${text}${nl}${nl}${rest}`, usedSpot: true };
+}
+
+/** A follow-up answer dropped at the spot as-is: footnotes renumbered after the note's own, definitions at the note end. */
+export function applyDropSpotAnswer(md: string, answer: string): { markdown: string; usedSpot: boolean } {
+  const { body, definitions } = renumberAnswerFootnotes(answer.trim(), getNextFootnoteNumber(md));
+  const res = insertAtDropSpot(md, body);
+  return { markdown: appendFootnoteDefinitions(res.markdown, definitions), usedSpot: res.usedSpot };
 }
 
 export function applyChanges(md: string, changes: TextChange[]): string {

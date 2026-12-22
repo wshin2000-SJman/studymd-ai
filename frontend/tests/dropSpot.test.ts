@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyChanges,
+  applyDropSpotAnswer,
   findDropSpot,
   hasDropSpot,
   insertAtDropSpot,
@@ -119,4 +120,18 @@ test('mixed endings: findDropSpot and place offsets', () => {
 test('placeDropSpotChanges: adjacent fenced blocks use the first block end', () => {
   const md = '```\na\n```\n```\nb\n```\n';
   assert.equal(applyChanges(md, placeDropSpotChanges(md, 5)), `\`\`\`\na\n\`\`\`\n${M}\n\`\`\`\nb\n\`\`\`\n`);
+});
+
+test('applyDropSpotAnswer renumbers footnotes, defs go to note end, body above the marker', () => {
+  const md = `Intro[^1]\n\n${M}\n\nTail\n\n[^1]: old\n`;
+  const out = applyDropSpotAnswer(md, 'Answer[^1]\n\n[^1]: why');
+  assert.ok(out.markdown.includes(`Answer[^2]\n\n${M}`));
+  assert.ok(out.markdown.trimEnd().endsWith('[^2]: why'));
+  assert.ok(out.markdown.indexOf('[^1]: old') < out.markdown.indexOf('[^2]: why'));
+  assert.equal(out.usedSpot, true);
+});
+
+test('applyDropSpotAnswer without footnotes is a plain insert', () => {
+  const out = applyDropSpotAnswer(`A\n\n${M}\n`, 'Hello');
+  assert.equal(out.markdown, `A\n\nHello\n\n${M}\n`);
 });

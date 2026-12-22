@@ -49,6 +49,7 @@ import {
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
+import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
 import { useT, useLang } from './i18n/useT';
@@ -874,14 +875,14 @@ export default function App() {
         showToast(t().selectNoteFirst);
         return;
       }
-      const base = contentRef.current.replace(/\s+$/, '');
-      const next = base ? `${base}\n\n${snippet.trim()}\n` : `${snippet.trim()}\n`;
+      const { markdown: next, usedSpot } = insertAtDropSpot(contentRef.current, snippet);
       updateContent(next);
       const result = await handleSaveNote(next);
+      const msgs = t();
       showToast(
-        result === 'saved'
-          ? t().appendedSaved
-          : t().appendedUnsaved
+        usedSpot
+          ? result === 'saved' ? msgs.droppedSaved : msgs.droppedUnsaved
+          : result === 'saved' ? msgs.appendedSaved : msgs.appendedUnsaved
       );
     },
     [handleSaveNote, showToast, updateContent]
@@ -890,6 +891,14 @@ export default function App() {
   const handleApplyFollowUp = useCallback(
     async (question: string, answer: string, mode: InsertMode) => {
       if (!followUpSelection) return;
+      if (mode === 'drop_spot') {
+        const dropped = applyDropSpotAnswer(contentRef.current, answer);
+        updateContent(dropped.markdown);
+        setFollowUpSelection(null);
+        const savedAt = await handleSaveNote(dropped.markdown);
+        showToast(savedAt === 'saved' ? t().droppedSaved : t().droppedUnsaved);
+        return;
+      }
       let result = applyFollowUpToMarkdown(
         contentRef.current,
         followUpSelection,
@@ -988,7 +997,7 @@ export default function App() {
     setShowSettings(true);
   }, [applyLoadedSettings, settings, showToast]);
 
-  const getNoteContent = useCallback(() => contentRef.current, []);
+  const getNoteContent = useCallback(() => stripDropSpots(contentRef.current), []);
 
   const activeModel = settings?.model || 'gemini/gemini-2.5-flash';
 
@@ -1188,7 +1197,8 @@ export default function App() {
         <Suspense fallback={null}>
           <FollowUpModal
             selectedText={followUpSelection.text}
-            surroundingContext={findSurroundingContext(content, followUpSelection)}
+            surroundingContext={findSurroundingContext(stripDropSpots(content), followUpSelection)}
+            hasDropSpot={hasDropSpot(content)}
             noteTitle={activeNoteName}
             activeModel={activeModel}
             settings={settings ?? FALLBACK_SETTINGS}

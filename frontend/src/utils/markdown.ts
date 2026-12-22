@@ -696,7 +696,7 @@ function oneLine(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-function appendFootnoteDefinitions(markdown: string, defs: string[]): string {
+export function appendFootnoteDefinitions(markdown: string, defs: string[]): string {
   if (defs.length === 0) return markdown;
   const eol = detectEol(markdown);
   const trimmed = markdown.replace(/\s+$/, '');

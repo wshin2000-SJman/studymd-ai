@@ -79,4 +79,4 @@ export interface FollowUpSelection {
   sourceSlice?: string;
 }
 
-export type InsertMode = 'below_details' | 'below_callout' | 'footnote';
+export type InsertMode = 'below_details' | 'below_callout' | 'footnote' | 'drop_spot';

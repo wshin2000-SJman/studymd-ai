@@ -32,4 +32,7 @@ test('marker inside a list item or blockquote converts; fenced code stays code',
   ]);
   assert.equal(out[0].type, 'code');
   assert.equal((out[1] as { children: { type: string }[] }).children[0].type, 'mtlDropSpot');
+  const list = run([{ type: 'list', children: [{ type: 'listItem', children: [{ ...mark }] }] }]);
+  const item = (list[0] as unknown as { children: { children: { type: string }[] }[] }).children[0];
+  assert.equal(item.children[0].type, 'mtlDropSpot');
 });
