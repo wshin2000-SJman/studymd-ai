@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# Two plugin tags pushed together must not overwrite each other's index update.
+concurrency:
+  group: plugins-index
+  cancel-in-progress: false
+
 env:
   NODE_VERSION: '22.24.0'
 
@@ -70,8 +75,12 @@ jobs:
         run: |
           set -euo pipefail
           file=$(node -p "require('./out-pack.json').file")
-          gh release create "$TAG" "out/$file" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
-            --notes "Plugin package. Install it from the app: Settings → Plugins." --latest=false
+          # Re-runnable: the release may already exist from a failed earlier run.
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes "Plugin package. Install it from the app: Settings → Plugins." --latest=false
+          fi
+          gh release upload "$TAG" "out/$file" --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Update plugins-index.json
         env:
@@ -79,12 +88,21 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if ! gh release view plugins-index --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          rm -f plugins-index.json
+          if gh release view plugins-index --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # The list must be read; starting empty would drop every other plugin from it.
+            # Start empty only when the release surely has no list file yet.
+            if ! gh release download plugins-index --repo "$GITHUB_REPOSITORY" --pattern plugins-index.json; then
+              assets=$(gh release view plugins-index --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name') \
+                || { echo "::error::Could not read the plugins-index release"; exit 1; }
+              if printf '%s\n' "$assets" | grep -qx plugins-index.json; then
+                echo "::error::Could not download plugins-index.json; not overwriting it"; exit 1
+              fi
+            fi
+          else
             gh release create plugins-index --repo "$GITHUB_REPOSITORY" --title "Plugin index" \
               --notes "The list of official plugins the app reads. Updated by the plugin release workflow." --latest=false
           fi
-          rm -f plugins-index.json
-          gh release download plugins-index --repo "$GITHUB_REPOSITORY" --pattern plugins-index.json || true
           [ -f plugins-index.json ] || echo '{"plugins":[]}' > plugins-index.json
           node -e "
             const p = require('./out-pack.json');
