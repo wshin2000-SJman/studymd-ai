@@ -15,7 +15,7 @@ use crate::config::{atomic_write_bytes, file_error_text, is_transient_lock, retr
 use crate::llm::err_resp;
 use crate::AppState;
 
-const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 20;
 const MAX_NOTES_COUNT: usize = 20_000;
@@ -162,7 +162,7 @@ fn mtime_ns(meta: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn get_notes_root(state: &AppState) -> PathBuf {
+pub(crate) fn get_notes_root(state: &AppState) -> PathBuf {
     notes_root_from(&state.config.load().notes_dir)
 }
 
@@ -283,7 +283,7 @@ fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, R
 }
 
 /// Returns the notes and whether the scan stopped early (too many notes or folders too deep).
-fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
+pub(crate) fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
     let mut notes = Vec::new();
     let mut truncated = false;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
