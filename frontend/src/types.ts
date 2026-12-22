@@ -59,6 +59,19 @@ export interface SearchMatch {
   snippet: string;
 }
 
+/** One `[[...]]` found by the server (`GET /api/notes/links`). */
+export interface NoteLinkRef {
+  /** Text before `|`, trimmed; may hold a folder path and a `#heading`. */
+  target: string;
+  line: number;
+  snippet: string;
+}
+
+export interface NoteLinks {
+  path: string;
+  links: NoteLinkRef[];
+}
+
 export interface LibraryStats {
   total_notes: number;
   total_folders: number;
