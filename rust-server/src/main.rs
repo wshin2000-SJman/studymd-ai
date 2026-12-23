@@ -15,6 +15,7 @@ mod history;
 mod drafts;
 mod trash;
 mod notes;
+mod presence;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
@@ -28,7 +29,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -134,6 +135,8 @@ pub struct AppState {
     /// Seconds since `started` when the app window last checked in.
     pub last_seen_secs: AtomicU64,
     pub had_client: AtomicBool,
+    /// Open presence connections (`presence.rs`): while any is open the server never idles out.
+    pub presence_open: AtomicUsize,
     /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
     pub settings_lock: tokio::sync::Mutex<()>,
     /// Catalog and package downloads (https only; fails when no data arrives for 30 s).
@@ -149,31 +152,22 @@ impl AppState {
     }
 }
 
-/// Stop once the window has been closed for this long (the page checks in every 30s;
-/// background windows may be throttled to once a minute).
-const IDLE_EXIT_AFTER: Duration = Duration::from_secs(180);
-/// If no window ever connects (e.g. the browser failed to open), stop after this long.
-const NO_CLIENT_EXIT_AFTER: Duration = Duration::from_secs(600);
-const IDLE_CHECK_EVERY: Duration = Duration::from_secs(15);
-
-fn idle_limit_reached(idle: Duration, had_client: bool) -> bool {
-    idle > if had_client { IDLE_EXIT_AFTER } else { NO_CLIENT_EXIT_AFTER }
-}
-
-fn spawn_idle_watchdog(state: Arc<AppState>) {
+/// Stops the server once no window has been there for the idle limit (`presence.rs`).
+fn spawn_idle_watchdog(state: Arc<AppState>, limits: presence::IdleLimits) {
     tokio::spawn(async move {
         let mut last_tick = Instant::now();
         loop {
-            tokio::time::sleep(IDLE_CHECK_EVERY).await;
+            tokio::time::sleep(limits.check_every).await;
             let now = Instant::now();
             // A long gap means the computer was asleep: don't count that as idle time.
-            if now.duration_since(last_tick) > IDLE_CHECK_EVERY * 4 {
+            // An open presence connection means a window is there, asleep or not.
+            if now.duration_since(last_tick) > limits.check_every * 4 || presence::open_count(&state) > 0 {
                 state.touch();
             }
             last_tick = now;
             let seen = Duration::from_secs(state.last_seen_secs.load(Ordering::Relaxed));
             let idle = state.started.elapsed().saturating_sub(seen);
-            if idle_limit_reached(idle, state.had_client.load(Ordering::Relaxed)) {
+            if presence::should_exit(idle, presence::open_count(&state), state.had_client.load(Ordering::Relaxed), limits) {
                 println!("{}", both!("창이 닫혀 있어 My Tiny Library를 종료합니다.", "The window is closed, so My Tiny Library is exiting."));
                 applog::info("app", "the window is closed: exiting");
                 std::process::exit(0);
@@ -828,6 +822,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/session", post(post_session))
         .route("/api/instance/challenge", get(instance_challenge))
         .route("/api/instance/open", post(instance_open))
+        .route("/api/presence", get(presence::presence))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
         .route("/api/models/fetch", post(llm::fetch_live_models))
         .route("/api/audio/transcribe", post(audio::transcribe))
@@ -1037,14 +1032,16 @@ async fn main() {
         started: Instant::now(),
         last_seen_secs: AtomicU64::new(0),
         had_client: AtomicBool::new(false),
+        presence_open: AtomicUsize::new(0),
         settings_lock: tokio::sync::Mutex::new(()),
         plugin_client,
         plugin_lock: tokio::sync::Mutex::new(()),
     });
     // Without a console window there is nothing to close, so stop when the app window is gone.
     // Not with --no-browser or the dev server, where the user stops it by hand.
-    if !no_browser && !dev_mode {
-        spawn_idle_watchdog(Arc::clone(&state));
+    let idle_test = std::env::var("MTL_IDLE_EXIT_SECS").ok();
+    if let Some(limits) = presence::idle_limits(no_browser, dev_mode, idle_test.as_deref(), cfg!(debug_assertions)) {
+        spawn_idle_watchdog(Arc::clone(&state), limits);
     }
 
     // Housekeeping at start and then every hour, in the background so a large or slow folder
@@ -1111,15 +1108,6 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn idle_exit_limits() {
-        assert!(!idle_limit_reached(Duration::from_secs(60), true));
-        assert!(idle_limit_reached(Duration::from_secs(181), true));
-        // Before any window connects, wait longer.
-        assert!(!idle_limit_reached(Duration::from_secs(300), false));
-        assert!(idle_limit_reached(Duration::from_secs(601), false));
-    }
 
     #[test]
     fn host_header_parsing() {
@@ -1249,6 +1237,7 @@ mod tests {
             started: Instant::now(),
             last_seen_secs: AtomicU64::new(0),
             had_client: AtomicBool::new(false),
+            presence_open: AtomicUsize::new(0),
             settings_lock: tokio::sync::Mutex::new(()),
             plugin_client: plugins::build_client().unwrap(),
             plugin_lock: tokio::sync::Mutex::new(()),
@@ -1913,6 +1902,41 @@ mod tests {
             let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}", q(hidden))).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{hidden}");
         }
+    }
+
+    // S-M7: the presence stream needs the token, counts while open and stops counting when the
+    // window goes away (the response body is dropped).
+    #[tokio::test]
+    async fn presence_connection_counts_while_open() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let app = build_app(Arc::clone(&state));
+        let r = app.clone().oneshot(get("/api/presence").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(presence::open_count(&state), 0);
+        let r = app.clone().oneshot(authed(Method::GET, "/api/presence").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert!(state.had_client.load(Ordering::Relaxed));
+        assert_eq!(presence::open_count(&state), 1);
+        let mut body = r.into_body().into_data_stream();
+        let first = tokio_stream::StreamExt::next(&mut body).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("event: hello"), "{first:?}");
+        // Still open: nothing more arrives for a while.
+        let more = tokio::time::timeout(Duration::from_millis(200), tokio_stream::StreamExt::next(&mut body)).await;
+        assert!(more.is_err(), "the stream stays open");
+        drop(body);
+        assert_eq!(presence::open_count(&state), 0);
+        // A cap on connections.
+        let mut open = Vec::new();
+        for _ in 0..presence::MAX_PRESENCE {
+            open.push(app.clone().oneshot(authed(Method::GET, "/api/presence").body(Body::empty()).unwrap()).await.unwrap());
+        }
+        let r = app.clone().oneshot(authed(Method::GET, "/api/presence").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(presence::open_count(&state), presence::MAX_PRESENCE);
+        drop(open);
+        assert_eq!(presence::open_count(&state), 0);
     }
 
     // PR 2: earlier versions and the trash are reachable through the API (and need the token).

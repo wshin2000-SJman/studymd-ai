@@ -269,6 +269,14 @@ export async function deleteFolder(folderPath: string, recursive = false): Promi
 }
 
 /**
+ * The presence stream (S-M7, `utils/presence.ts`): stays open while this window is open, so the
+ * server never stops for being idle while a window is there, even asleep.
+ */
+export function openPresence(signal: AbortSignal): Promise<Response> {
+  return apiFetch('/api/presence', { signal, cache: 'no-store' });
+}
+
+/**
  * The API address of one note. The path goes in the query, never in the route, so a note or
  * folder named like a route (`Stats/`, `folders/`) or with `?`, `#`, `%` in it still works (S-M2).
  */

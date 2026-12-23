@@ -34,6 +34,7 @@ import {
   saveNote,
   setHistoryWarningHandler,
   setRelaunchGuard,
+  openPresence,
   snapshotNote,
   type SaveReason,
   listDrafts,
@@ -86,6 +87,7 @@ import {
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
+import { Presence, browserPresenceLock } from './utils/presence';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import {
@@ -1074,6 +1076,7 @@ export default function App() {
 
   // Check in with the server so it knows the window is open; it stops by itself a few
   // minutes after the window is closed (there is no console window to close on Windows).
+  // The heartbeat stays as a fallback beside the presence connection.
   useEffect(() => {
     let failures = 0;
     const ping = () => {
@@ -1090,13 +1093,26 @@ export default function App() {
     };
     ping();
     const timer = setInterval(ping, 30_000);
+    // The presence connection (S-M7): open while this window is open, also while the page's
+    // timers are paused (frozen tab, sleep), so the server doesn't stop under an open window.
+    const presence = new Presence({ open: openPresence, onGone: setServerGone, lock: browserPresenceLock() });
+    presence.start();
     const onVisible = () => {
-      if (document.visibilityState === 'visible') ping();
+      if (document.visibilityState === 'visible') {
+        ping();
+        presence.wake();
+      }
     };
+    const onBack = () => presence.wake();
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onBack);
+    window.addEventListener('pageshow', onBack);
     return () => {
       clearInterval(timer);
+      presence.stop();
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onBack);
+      window.removeEventListener('pageshow', onBack);
     };
   }, []);
 
