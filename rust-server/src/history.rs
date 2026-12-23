@@ -11,8 +11,8 @@
 //!   A copy equal to the newest one is never written again.
 //! - Pruning: per note after each new copy (50 per note, 90 days), and the whole folder
 //!   (1 GB, oldest first) from the server's hourly check. The newest copy of a note is never
-//!   removed. History of a note that is gone (deleted for good, or deleted and never restored)
-//!   goes with it (`forget`), or 90 days after its newest copy (`prune_all`).
+//!   removed, not even of a history folder with no note at its path (notes may still be
+//!   syncing in). A note's whole history goes only with the user's delete for good (`forget`).
 //! - Copies are ordered by the local time in their names. Where clocks go back an hour (DST
 //!   fall-back), copies from that repeated hour may sort out of order; Korea has no DST.
 //! - A rename or move takes the note's history with it (`move_history`). A delete leaves it
@@ -208,13 +208,15 @@ fn prune_note_dir(dir: &Path, now: NaiveDateTime) -> usize {
     removed
 }
 
-/// The whole-history check (server start, then hourly): per-note pruning everywhere; history
-/// of a note that no longer exists (no note at its path, nothing in the trash refers to it) goes
-/// entirely 90 days after its newest copy; then the oldest copies go until `.history` fits in
-/// 1 GB. Returns how many copies were removed.
+/// The whole-history check (server start, then hourly): per-note pruning everywhere, then the
+/// oldest copies go until `.history` fits in 1 GB. Returns how many copies were removed.
+///
+/// It never removes the newest copy of any history folder, even one with no note at its path:
+/// on a machine whose sync hasn't finished, notes may arrive after their history, and a removal
+/// here would sync away. A note's whole history goes only when the user deletes it for good
+/// (`forget`).
 pub fn prune_all(root: &Path) -> usize {
-    let refs = crate::trash::references(root);
-    prune_all_with(root, MAX_TOTAL_BYTES, Local::now().naive_local(), &|p: &str| refs.refers_to(p))
+    prune_all_at(root, MAX_TOTAL_BYTES, Local::now().naive_local())
 }
 
 /// `path` of a folder below `.history`, as a note path (`a/b.md`).
@@ -232,7 +234,7 @@ fn remove_copies(dir: &Path) -> usize {
     copies_in(dir).iter().filter(|n| fs::remove_file(dir.join(n)).is_ok()).count()
 }
 
-fn prune_all_with(root: &Path, cap: u64, now: NaiveDateTime, referenced: &dyn Fn(&str) -> bool) -> usize {
+fn prune_all_at(root: &Path, cap: u64, now: NaiveDateTime) -> usize {
     let top = root.join(HISTORY_DIR);
     match fs::symlink_metadata(&top) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
@@ -242,7 +244,7 @@ fn prune_all_with(root: &Path, cap: u64, now: NaiveDateTime, referenced: &dyn Fn
     let mut total: u64 = 0;
     // (time key, size, path) of every copy that is not its note's newest.
     let mut candidates: Vec<((String, u32), u64, PathBuf)> = Vec::new();
-    let mut stack = vec![(top.clone(), 0usize)];
+    let mut stack = vec![(top, 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -253,17 +255,11 @@ fn prune_all_with(root: &Path, cap: u64, now: NaiveDateTime, referenced: &dyn Fn
                 stack.push((e.path(), depth + 1));
             }
         }
-        let mut names = copies_in(&dir);
-        let Some(newest) = names.pop() else { continue };
-        if let Some(rel) = rel_of(&top, &dir) {
-            let stale = copy_time(&newest).map(|t| (now - t).num_days() > MAX_AGE_DAYS).unwrap_or(false);
-            if stale && !note_lives(root, &rel) && !referenced(&rel) {
-                removed += remove_copies(&dir);
-                let _ = fs::remove_dir(&dir);
-                continue;
-            }
+        {
+            // Never while a save, rename or trash action moves or removes history.
+            let _lock = crate::notes::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            removed += prune_note_dir(&dir, now);
         }
-        removed += prune_note_dir(&dir, now);
         let mut names = copies_in(&dir);
         let newest = names.pop();
         for n in names.iter().chain(newest.iter()) {
@@ -279,6 +275,7 @@ fn prune_all_with(root: &Path, cap: u64, now: NaiveDateTime, referenced: &dyn Fn
         if total <= cap {
             break;
         }
+        let _lock = crate::notes::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
             removed += 1;
@@ -424,6 +421,45 @@ pub fn move_history(root: &Path, from: &str, to: &str) -> std::io::Result<()> {
         }
     }
     let _ = fs::remove_dir(&src);
+    Ok(())
+}
+
+/// Like `move_history`, but the copies also stay at `from` (another trash item still refers to
+/// that path). Never overwrites a copy at `to`.
+pub fn copy_history(root: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    let src = note_history_dir(root, from)?;
+    let dst = note_history_dir(root, to)?;
+    if fs::symlink_metadata(&src).is_err() || src == dst {
+        return Ok(());
+    }
+    if fs::symlink_metadata(&dst).is_ok() && crate::notes::is_same_file(&src, &dst) {
+        return Ok(()); // the same folder on a case-insensitive disk
+    }
+    fs::create_dir_all(&dst)?;
+    for name in copies_in(&src) {
+        let bytes = fs::read(src.join(&name))?;
+        let stamp = name[..15].to_string();
+        let mut done = false;
+        for n in 1..=1000u32 {
+            let candidate = if n == 1 { name.clone() } else { format!("{stamp}-{n}.md") };
+            let path = dst.join(&candidate);
+            let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+            done = true;
+            break;
+        }
+        if !done {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+    }
     Ok(())
 }
 
@@ -574,11 +610,11 @@ mod tests {
         fs::write(b.join("20261221-000000.md"), vec![b'b'; 100]).unwrap();
         fs::write(b.join("20261222-000000.md"), vec![b'b'; 100]).unwrap();
         // 400 bytes, cap 250: the two oldest non-newest go (a/1220 then b/1221).
-        prune_all_with(&r.0, 250, at("20261224-000000"), &|_: &str| false);
+        prune_all_at(&r.0, 250, at("20261224-000000"));
         assert_eq!(names(&a), vec!["20261223-000000.md"]);
         assert_eq!(names(&b), vec!["20261222-000000.md"]);
         // A cap below the newest copies never removes them.
-        prune_all_with(&r.0, 1, at("20261224-000000"), &|_: &str| false);
+        prune_all_at(&r.0, 1, at("20261224-000000"));
         assert_eq!(names(&a).len() + names(&b).len(), 2);
     }
 
@@ -662,19 +698,34 @@ mod tests {
         assert_eq!(forget(&r.0, "../x", false, &none), 0);
     }
 
+    // Fix round 2: pruning never removes a note's whole history, even when no note is at its
+    // path (on a fresh machine the notes may still be syncing in). Only the user's permanent
+    // delete / empty trash removes it (`forget`).
     #[test]
-    fn orphaned_history_goes_ninety_days_after_its_newest_copy() {
+    fn pruning_keeps_the_newest_copy_of_history_without_a_note() {
         let r = Root::new();
-        let now = at("20261224-100000");
-        snapshot_at(&r.0, "old-orphan.md", b"x", at("20260901-000000"), false).unwrap();
-        snapshot_at(&r.0, "new-orphan.md", b"x", at("20261201-000000"), false).unwrap();
-        snapshot_at(&r.0, "in-trash.md", b"x", at("20260901-000000"), false).unwrap();
-        snapshot_at(&r.0, "live.md", b"x", at("20260901-000000"), false).unwrap();
-        fs::write(r.0.join("live.md"), "live").unwrap();
-        prune_all_with(&r.0, MAX_TOTAL_BYTES, now, &|p: &str| p == "in-trash.md");
-        assert!(!r.0.join(".history/old-orphan.md").exists());
-        assert!(r.0.join(".history/new-orphan.md").exists());
-        assert!(r.0.join(".history/in-trash.md").exists());
-        assert_eq!(names(&r.0.join(".history/live.md")).len(), 1, "a live note keeps its newest copy");
+        snapshot_at(&r.0, "orphan.md", b"one", at("20260101-000000"), false).unwrap();
+        snapshot_at(&r.0, "orphan.md", b"two", at("20260301-000000"), false).unwrap();
+        prune_all_at(&r.0, MAX_TOTAL_BYTES, at("20261224-100000"));
+        assert_eq!(names(&r.0.join(".history/orphan.md")), vec!["20260301-000000.md"]);
+        prune_all_at(&r.0, 1, at("20261224-100000"));
+        assert_eq!(names(&r.0.join(".history/orphan.md")).len(), 1);
+    }
+
+    // Fix round 2: copying (not moving) history, for a restore while another trash item still
+    // refers to the old path.
+    #[test]
+    fn copying_history_leaves_the_source() {
+        let r = Root::new();
+        snapshot_at(&r.0, "a.md", b"a1", at("20261224-100000"), false).unwrap();
+        snapshot_at(&r.0, "b.md", b"b1", at("20261224-100000"), false).unwrap();
+        copy_history(&r.0, "a.md", "b.md").unwrap();
+        assert_eq!(names(&r.0.join(".history/a.md")), vec!["20261224-100000.md"]);
+        let to = names(&r.0.join(".history/b.md"));
+        assert_eq!(to.len(), 2, "{to:?}");
+        let texts: Vec<Vec<u8>> = to.iter().map(|n| fs::read(r.0.join(".history/b.md").join(n)).unwrap()).collect();
+        assert!(texts.contains(&b"a1".to_vec()) && texts.contains(&b"b1".to_vec()));
+        copy_history(&r.0, "none.md", "c.md").unwrap();
+        assert!(!r.0.join(".history/c.md").exists());
     }
 }

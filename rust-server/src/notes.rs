@@ -1573,6 +1573,7 @@ fn snapshot_note_at(root: &Path, req: SnapshotRequest) -> Response {
         return err_resp(StatusCode::PAYLOAD_TOO_LARGE, crate::tr!("노트 크기가 5MB를 초과할 수 없습니다.", "A note can't be larger than 5 MB."));
     }
     let rel = rel_path(&target, root, req.path.clone());
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     match crate::history::snapshot(root, &rel, req.content.as_bytes()) {
         Ok(copy) => Json(serde_json::json!({ "saved": true, "copy": rel_path(&copy, root, String::new()) })).into_response(),
         Err(e) => err_resp(
@@ -1582,8 +1583,9 @@ fn snapshot_note_at(root: &Path, req: SnapshotRequest) -> Response {
     }
 }
 
-/// Serialises note saves (see `update_note`). Held only for a quick file write.
-static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serialises note saves, restores, renames and the trash's history moves and removals (see
+/// `update_note`). Held only for quick file work. Lock order: `trash::TRASH_LOCK` first.
+pub(crate) static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub async fn rename_note(
     State(state): State<Arc<AppState>>,
@@ -1676,6 +1678,9 @@ fn rename_failure_message(f: &RenameFailure, root: &Path) -> String {
 }
 
 fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
+    // A rename moves the note's history: never at the same time as a save or the trash's
+    // history removal.
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let src = match resolve_safe_note_path(note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
@@ -1824,6 +1829,7 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
         return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found."));
     }
     // The note goes to the trash whole; its history stays at its path for a restore.
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut history_warning = false;
     if let Ok(bytes) = fs::read(&target) {
         let rel = rel_path(&target, root, note_path.clone());

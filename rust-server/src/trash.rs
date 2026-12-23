@@ -160,7 +160,7 @@ pub(crate) fn references(root: &Path) -> References {
     References(
         list_items(root)
             .into_iter()
-            .filter(|i| i.kind != "file")
+            .filter(|i| i.kind == "note" || i.kind == "folder")
             .map(|i| (i.original_path.to_lowercase(), i.kind == "folder"))
             .collect(),
     )
@@ -193,7 +193,25 @@ pub(crate) fn list_items(root: &Path) -> Vec<TrashItem> {
     let mut items = Vec::new();
     for e in entries.flatten() {
         let id = e.file_name().to_string_lossy().to_string();
-        let Some((path, m)) = checked_item(&trash, &id) else { continue };
+        if id.starts_with('.') {
+            continue; // records and hidden files
+        }
+        let Some((path, m)) = checked_item(&trash, &id) else {
+            // A name the app wouldn't make, or a link: shown, but nothing can be done to it here.
+            let m = fs::symlink_metadata(e.path()).ok();
+            items.push(TrashItem {
+                original_path: id.clone(),
+                known_path: false,
+                deleted_at: m
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| DateTime::<Local>::from(t).to_rfc3339())
+                    .unwrap_or_default(),
+                kind: "outside",
+                size: 0,
+                id,
+            });
+            continue;
+        };
         let meta = read_meta(&trash, &id);
         let kind = kind_of(&id, &m, meta.as_ref());
         let deleted_at = match &meta {
@@ -252,6 +270,9 @@ fn restore_failed(e: &std::io::Error) -> Response {
 
 pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // Saves and renames move history too: never at the same time as this (lock order:
+    // trash, then save).
+    let _save = crate::notes::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(trash) = trash_dir(root) else { return not_found() };
     let Some((src, m)) = checked_item(&trash, id) else { return not_found() };
     let meta = read_meta(&trash, id);
@@ -302,11 +323,17 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .unwrap_or(candidate);
                     // Under another name: the note's earlier versions come along, unless a
-                    // note lives at the old path now (then they may be that note's).
+                    // note lives at the old path now (then they may be that note's). Copied
+                    // instead of moved while another trash item still refers to the old path.
                     if let Some(old) = recorded.as_deref() {
                         if !folder && old != path && !crate::history::note_lives(root, old) {
-                            if let Err(e) = crate::history::move_history(root, old, &path) {
-                                eprintln!("[trash] couldn't move earlier versions with a restored note: {e}");
+                            let moved = if references(root).refers_to(old) {
+                                crate::history::copy_history(root, old, &path)
+                            } else {
+                                crate::history::move_history(root, old, &path)
+                            };
+                            if let Err(e) = moved {
+                                eprintln!("[trash] couldn't take earlier versions along with a restored note: {e}");
                             }
                         }
                     }
@@ -371,6 +398,9 @@ fn delete_one(trash: &Path, id: &str) -> Option<std::io::Result<Option<Meta>>> {
 
 pub(crate) fn delete_at(root: &Path, id: &str) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // Saves and renames move history too: never at the same time as this (lock order:
+    // trash, then save).
+    let _save = crate::notes::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(trash) = trash_dir(root) else { return not_found() };
     match delete_one(&trash, id) {
         None => not_found(),
@@ -389,6 +419,9 @@ pub(crate) fn delete_at(root: &Path, id: &str) -> Response {
 /// since stays. Ids that aren't in the trash any more are skipped.
 pub(crate) fn empty_at(root: &Path, ids: &[String]) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // Saves and renames move history too: never at the same time as this (lock order:
+    // trash, then save).
+    let _save = crate::notes::SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(trash) = trash_dir(root) else {
         return Json(serde_json::json!({ "removed": 0, "failed": 0 })).into_response();
     };
@@ -742,5 +775,42 @@ mod tests {
         assert_eq!(parts(restore_at(r.p(), "photo.jpg")).await.0, StatusCode::BAD_REQUEST);
         assert!(r.p().join(".trash/photo.jpg").exists());
         assert!(!r.p().join("photo.jpg.md").exists());
+    }
+
+    // Fix round 2: items with names the app wouldn't make stay visible (no actions).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn items_made_outside_the_app_stay_listed_without_actions() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join(".trash")).unwrap();
+        fs::write(r.p().join(".trash/a:b.md"), "x").unwrap();
+        let elsewhere = r.p().join("elsewhere.md");
+        fs::write(&elsewhere, "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, r.p().join(".trash/link.md")).unwrap();
+        let items = list_items(r.p());
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().all(|i| i.kind == "outside"), "{items:?}");
+        assert_eq!(parts(restore_at(r.p(), "a:b.md")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(parts(delete_at(r.p(), "link.md")).await.0, StatusCode::NOT_FOUND);
+        let ids: Vec<String> = items.into_iter().map(|i| i.id).collect();
+        assert_eq!(parts(empty_at(r.p(), &ids)).await.1["removed"], 0);
+        assert!(r.p().join(".trash/a:b.md").exists());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep");
+    }
+
+    // Fix round 2: restored under a new name while another trash item still refers to the old
+    // path: the history is copied, so that item keeps it too.
+    #[tokio::test]
+    async fn restore_under_a_new_name_copies_history_another_item_needs() {
+        let r = Root::new();
+        crate::history::snapshot(r.p(), "n.md", b"older").unwrap();
+        let first = trash_note(r.p(), "n.md", "first");
+        let _second = trash_note(r.p(), "n.md", "second");
+        fs::create_dir_all(r.p().join("n.md")).unwrap(); // a folder took the name
+        let (st, body) = parts(restore_at(r.p(), &first)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let new = body["path"].as_str().unwrap().to_string();
+        assert!(!crate::history::list(r.p(), &new).unwrap().is_empty());
+        assert!(!crate::history::list(r.p(), "n.md").unwrap().is_empty(), "the other item keeps it");
     }
 }
