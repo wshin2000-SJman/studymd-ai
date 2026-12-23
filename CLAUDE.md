@@ -6,7 +6,7 @@
 - 맥에서 서버를 직접 띄우면(`.app` 밖) 노트·설정이 `rust-server/target/release/notes`·`data`에 생긴다. 시험 노트는 거기에 둔다.
 - KaTeX·highlight.js는 노트에 수식(`$`)이나 언어가 붙은 코드 블록이 있을 때만 불러온다(`markdownExtrasNeeded`). `vite.config.ts`의 markdown-vendor 묶음에 다시 넣지 않는다.
 - Rust 실행 파일 이름은 `MyTinyLibrary`다(`target/debug/MyTinyLibrary`). 패키지 이름 `my-tiny-library`가 아니다.
-- Windows 릴리스 빌드에는 콘솔 창이 없다(`windows_subsystem`). 서버는 앱 창이 30초마다 보내는 `/api/health`(헤더 `X-MTL-Heartbeat`)가 3분 끊기면 스스로 꺼진다. `--no-browser`나 `MTL_DEV=1`이면 꺼지지 않는다.
+- Windows 릴리스 빌드에는 콘솔 창이 없다(`windows_subsystem`). 서버는 앱 창이 30초마다 보내는 `/api/health`(헤더 `X-MTL-Heartbeat`)가 3분 끊기면 스스로 꺼진다. `--no-browser`나 `MTL_DEV=1`(디버그 빌드에서만 읽는다, `launch::dev_mode_from_env`)이면 꺼지지 않는다.
 - 화면에 쓰는 그림은 `public/`의 고정 주소 말고 `src/assets`에서 import 한다. 주소에 해시가 붙어야 브라우저에 남은 옛 캐시와 섞이지 않는다.
 - "무료 키" 판단 규칙은 두 곳에 있다: rust-server `config.rs::is_free` 와 frontend `utils/aiAccess.ts`. 바꿀 때 두 곳을 함께 고친다.
 - 유료 전용 모델 목록은 `config.rs::paid_only_models()` 다(구글 공식 가격표 기준, 2026-12-21). 구글 가격이 바뀌면 고친다.
@@ -41,3 +41,5 @@
 - 패널을 일부러 망가뜨리는 시험 장치 `TestCrash`는 `MTL_TEST_HOOKS=1`로 만든 화면에만 들어간다(`__MTL_TEST_HOOKS__`). `e2e/diagnosis/run.sh`는 끝날 때 장치 없이 화면을 다시 빌드한다. 중간에 끊겼으면 `npm run build`를 다시 하고 나서 릴리스를 만든다(`grep -l mtl-test-crash frontend/dist/assets/*.js`가 비어 있어야 한다).
 - 도커 안에서 맥이 계속 덧붙여 쓰는 파일(app.log)을 읽으면 옛 내용이 보일 수 있다. 브라우저 확인은 서버 API(`/api/diagnostics`)로 읽고, 원래 파일은 run.sh가 맥에서 검사한다.
 - Windows 파일 오류 문구: 32·33(다른 프로그램이 씀)은 `file_locked_msg`, 접근 거부(5)는 `no_permission_msg`(읽기 전용·"제어된 폴더 액세스")다(`config::file_problem`). 다만 Windows는 다른 프로그램이 연 파일 위로 이름 바꾸기도 5로 알려 줄 때가 있어, 권한 문구에 백신·동기화 프로그램 가능성도 적어 두었다. 재시도(`retry_win_io`)는 예전처럼 5에도 한다.
+- 앱을 여는 링크 `/?launch=<코드>`는 한 번만, 60초 안에만 된다(`launch::OneTimeCodes`, 쓴 링크·지난 링크는 "이미 쓰였거나 만료" 화면). 오래 가는 비밀값은 `instance.json`의 `instance_secret`에만 있고 주소·명령줄에 넣지 않는다. 두 번째 실행은 이 비밀값으로 HMAC 확인(`/api/instance/challenge`·`/api/instance/open`, `launch::ask_running_instance`)을 서로 마친 뒤에만 실행 중인 앱에서 새 코드를 받는다. 확인이 안 되면(옛 버전·포트를 차지한 다른 프로그램·v1.0.6의 `launch_secret` 파일) 기록을 남기고 다른 포트에 새 서버를 띄운다. 세션 쿠키는 `mtl_session_<포트>`이고 값은 API 토큰과 다르다. API 인증은 토큰 헤더뿐이고 쿠키는 `/api/session`과 URL로 불러오는 파일(노트 그림·플러그인 파일 GET)에만 통한다. 새 비밀값·코드는 모두 `applog::register_secret`에 넣는다.
+- 브라우저 확인에서 실행 링크를 두 번 쓰지 않는다. 두 번째 브라우저는 첫 창의 `ctx.storage_state()`로 쿠키를 넘기거나, 앱을 `--no-browser`로 한 번 더 실행해 새 링크를 받는다(`e2e/launch/run.sh`).
