@@ -32,3 +32,6 @@
 - 노트 안전 브라우저 확인은 `e2e/note-safety/run.sh`(도커 Playwright, 결과는 `e2e/.work/`).
 - Windows·Linux의 "덮어쓰지 않는 이름 바꾸기"는 하드 링크를 만든 뒤 옛 이름을 지운다(`notes::rename_no_replace`). OneDrive·Dropbox 폴더에서는 이것이 "지우고 새로 만듦"으로 동기화되어 클라우드의 버전 기록이 새로 시작될 수 있다.
 - 충돌 "다시 불러오기"·"둘 다 남기기"가 서버와 주고받는 동안 편집기는 잠긴다(`editLocked`). 기다리는 사이 바뀐 글은 `reloadKeepingText`/`keepBothKeepingText`가 다시 보관한다.
+- 저장하지 못한 글(S-M6)은 두 곳에 보관한다: 브라우저 IndexedDB(`mtl-drafts`, `utils/draftStoreIdb.ts`)와 서버 `<data_dir>/drafts/<해시>.json`(`drafts.rs`, `/api/drafts`). 쓰기·지우기는 `utils/drafts.ts`의 `DraftJournal` 한 줄로만 한다(지우기가 앞선 쓰기를 앞지르지 않게). 수정된 노트는 2초마다·저장 실패 때·창이 숨거나 닫힐 때 보관하고, 같은 글이 저장되면 지운다. 충돌 "다시 불러오기"·"둘 다 남기기"는 다시 불러오기 직전에 보관본을 지운다(안 지우면 다시 연 노트에 "저장하지 못한 글" 창이 뜬다). IndexedDB는 주소(포트)마다 따로라 앱이 다른 포트로 뜨면 그 사본은 안 보이고 서버 사본만 남는다.
+- 창이 닫힐 때 서버 사본은 keepalive 요청(세션 토큰은 메모리의 것)으로 보내는데, 브라우저가 64 KB까지만 받아 주므로 그보다 큰 글은 IndexedDB 사본에만 기댄다(`KEEPALIVE_MAX_BYTES`).
+- Playwright 동기 API는 `time.sleep` 동안 route 처리기를 돌리지 않는다. 막아 둔 요청이 멈춰 있다가 나중에 그대로 서버로 가 버리므로, route를 건 동안은 `page.wait_for_timeout`으로 기다린다(`e2e/drafts/browser_check.py`의 `pump_until`).
