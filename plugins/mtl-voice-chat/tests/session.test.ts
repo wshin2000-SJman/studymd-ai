@@ -34,6 +34,7 @@ type Opts = {
   /** When true, mouth.play waits until the test calls finish/stopAll. */
   manualMouth?: boolean;
   earsStart?: () => Promise<void>;
+  summaryTimeoutMs?: number;
 };
 
 function setup(o: Opts = {}) {
@@ -149,6 +150,7 @@ function setup(o: Opts = {}) {
     bargeIn: o.bargeIn ?? true,
     notify,
     onState: (s) => states.push(s),
+    summaryTimeoutMs: o.summaryTimeoutMs,
   });
 
   const speech = {
@@ -283,6 +285,40 @@ test('barge_in_off_ignores_speech_while_speaking', async () => {
   assert.ok(!f.last().includes('Interrupt'));
 });
 
+test('barge_in_off_ignores_speech_that_started_while_speaking_even_if_it_ends_later', async () => {
+  const f = setup({ heard: ['Q one', 'Echo'], manualMouth: true, bargeIn: false });
+  await f.session.start();
+  await f.say();
+  f.playing[0].onStarted();
+  f.speech.start(); // the AI's own voice
+  f.playing[0].done();
+  await tick(20);
+  f.playing[1].onStarted();
+  f.playing[1].done();
+  await tick(20);
+  assert.equal(f.session.state, 'listening');
+  f.speech.end();
+  await tick(20);
+  assert.equal(f.chats.length, 1);
+  assert.equal(f.session.state, 'listening');
+  // the next real speech still works (transcribe is reached: 'Echo' is next in the script)
+  await f.say();
+  assert.equal(f.chats.length, 2);
+});
+
+test('barge_in_after_every_sentence_started_keeps_the_whole_answer', async () => {
+  const f = setup({ heard: ['Hi there'], manualMouth: true });
+  await f.session.start();
+  await f.say();
+  f.playing[0].onStarted();
+  f.playing[0].done();
+  await tick(20);
+  f.playing[1].onStarted();
+  f.speech.start();
+  await tick(20);
+  assert.ok(f.last().endsWith('**AI**: Answer one. Answer two.\n'));
+});
+
 test('failed_turn_returns_to_listening_and_keeps_saved_turns', async () => {
   const f = setup({ heard: ['First question', new Error('server down')] });
   await f.session.start();
@@ -306,9 +342,38 @@ test('chat_failure_notifies_and_returns_to_listening', async () => {
   await f.session.start();
   await f.say();
   assert.equal(f.session.state, 'listening');
-  assert.equal(f.notes.length, 1);
-  assert.ok(f.notes[0].endsWith(': quota'));
-  assert.equal(f.contents.length, 0);
+  assert.deepEqual(f.notes, ["Couldn't get an answer from the AI: quota"]);
+  assert.equal(f.last(), '# 2026-12-23 14:05 Voice chat\n\n**Me**: Hi there\n');
+});
+
+test('empty_answer_notifies_without_raw_text', async () => {
+  const f = setup({ heard: ['Hi there'], answer: (_c, cb) => { cb.onDelta('  '); cb.onDone(); } });
+  await f.session.start();
+  await f.say();
+  assert.deepEqual(f.notes, ["Couldn't get an answer from the AI"]);
+  assert.ok(f.last().includes('**Me**: Hi there'));
+});
+
+test('unanswered_question_stays_in_note_but_not_in_next_context', async () => {
+  let n = 0;
+  const f = setup({
+    heard: ['First question', 'Second question', 'Third question'],
+    answer: (_c, cb) => {
+      n++;
+      if (n === 2) return cb.onError('quota');
+      cb.onDelta(`Answer ${n}.`);
+      cb.onDone();
+    },
+  });
+  await f.session.start();
+  await f.say();
+  await f.say();
+  await f.say();
+  assert.deepEqual(
+    f.chats[2].messages.map((m) => m.content),
+    ['First question', 'Answer 1.', 'Third question'],
+  );
+  assert.ok(f.last().includes('**Me**: Second question\n\n**Me**: Third question'));
 });
 
 test('save_failure_notifies_and_keeps_going', async () => {
@@ -413,6 +478,7 @@ test('speak_requests_stay_at_most_2_ahead', async () => {
   await tick(20);
   assert.equal(f.speaks.length, 4);
   assert.deepEqual(f.played, ['Sentence number one.', 'Sentence number two.']);
+  assert.ok(f.maxOpenSpeaks() <= 3);
 });
 
 test('summary_failure_writes_failed', async () => {
@@ -422,6 +488,60 @@ test('summary_failure_writes_failed', async () => {
   await f.session.stop();
   assert.equal(f.session.state, 'ended');
   assert.ok(f.last().endsWith("## Summary\n\nCouldn't make the summary.\n"));
+});
+
+test('summary_timeout_writes_failed_and_ends', async () => {
+  let seen: AbortSignal | undefined;
+  const f = setup({
+    heard: ['Hi there'],
+    summaryTimeoutMs: 5,
+  });
+  const orig = f.api.streamChat;
+  f.api.streamChat = (p, cb, signal) => {
+    if (p.style) return orig(p, cb, signal);
+    seen = signal;
+    return new Promise<void>(() => {}); // never answers, ignores the abort
+  };
+  await f.session.start();
+  await f.say();
+  await f.session.stop();
+  assert.equal(f.session.state, 'ended');
+  assert.ok(seen?.aborted);
+  assert.ok(f.last().endsWith("## Summary\n\nCouldn't make the summary.\n"));
+});
+
+test('summary_aborted_host_calling_onDone_is_still_failed', async () => {
+  // The real host reports a caller abort through onDone with the partial text.
+  const f = setup({ heard: ['Hi there'], summaryTimeoutMs: 5 });
+  f.api.streamChat = async (p, cb, signal) => {
+    if (p.style) {
+      cb.onDelta('Answer.');
+      cb.onDone();
+      return;
+    }
+    cb.onDelta('### Key ideas\n- partial');
+    await new Promise<void>((r) => signal!.addEventListener('abort', () => r()));
+    cb.onDone();
+  };
+  await f.session.start();
+  await f.say();
+  await f.session.stop();
+  assert.ok(f.last().endsWith("## Summary\n\nCouldn't make the summary.\n"));
+});
+
+test('chat_returning_without_done_or_error_is_a_failure', async () => {
+  const f = setup({ heard: ['Hi there'], answer: (_c, cb) => cb.onDelta('Half an answer. ') });
+  await f.session.start();
+  await f.say();
+  assert.equal(f.session.state, 'listening');
+  assert.deepEqual(f.notes, ["Couldn't get an answer from the AI"]);
+});
+
+test('stop_after_failed_start_emits_ended_once', async () => {
+  const f = setup({ earsStart: async () => { throw new Error('no mic'); } });
+  await f.session.start();
+  await f.session.stop();
+  assert.equal(f.states.filter((s) => s === 'ended').length, 1);
 });
 
 test('summary_empty_writes_failed', async () => {
@@ -450,6 +570,6 @@ test('speak_failure_notifies_and_returns_to_listening', async () => {
   await f.say();
   assert.equal(f.session.state, 'listening');
   assert.deepEqual(f.notes, ["Couldn't read the answer aloud: tts down"]);
-  assert.equal(f.contents.length, 0);
+  assert.equal(f.last(), '# 2026-12-23 14:05 Voice chat\n\n**Me**: Hi there\n');
   assert.ok(f.log.includes('mouth.stopAll'));
 });

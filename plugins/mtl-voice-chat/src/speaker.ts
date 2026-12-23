@@ -41,6 +41,11 @@ export class Speaker {
     this.poke();
   }
 
+  /** True when no more chunks will come and every chunk's clip has started. */
+  allStarted(): boolean {
+    return this.ended && this.spoken.length === this.chunks.length;
+  }
+
   /** No more chunks will come. */
   end(): void {
     this.ended = true;

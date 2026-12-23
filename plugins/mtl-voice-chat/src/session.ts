@@ -35,22 +35,48 @@ export interface SessionDeps {
   bargeIn: boolean;
   notify(m: string): void;
   onState(s: State, last?: { me?: string; ai?: string }): void;
+  /** How long the closing summary may take. Default 90 s. */
+  summaryTimeoutMs?: number;
 }
 
 type Msg = { role: 'user' | 'assistant'; content: string };
 
-/** One question and answer in progress. */
-type Run = { ac: AbortController; me: string | null; speaker: Speaker | null };
+/** One question and answer in progress. `answer` is set once the whole answer has streamed in. */
+type Run = { ac: AbortController; me: string | null; speaker: Speaker | null; answer: string | null };
 
 const CONTEXT_TURNS = 10;
 const SAMPLE_RATE = 16000;
 const MIN_CHARS = 2;
+const SUMMARY_TIMEOUT_MS = 90_000;
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const toMessages = (turns: Turn[]): Msg[] =>
-  turns.map((t) => ({ role: t.role === 'me' ? 'user' : 'assistant', content: t.text }));
+const errText = (e: unknown) => (e instanceof Error ? e.message : e == null ? '' : String(e));
 
-/** Streams one chat answer; resolves with the full text, rejects on error. */
+/** Chat context: answered questions only (a `me` with no `ai` after it stays in the note, not in the context). */
+function contextMessages(turns: Turn[]): Msg[] {
+  const out: Msg[] = [];
+  turns.forEach((t, i) => {
+    if (t.role === 'ai') out.push({ role: 'assistant', content: t.text });
+    else if (turns[i + 1]?.role === 'ai') out.push({ role: 'user', content: t.text });
+  });
+  return out;
+}
+
+/** Summary input: every turn; back-to-back questions are joined so roles still alternate. */
+function allMessages(turns: Turn[]): Msg[] {
+  const out: Msg[] = [];
+  for (const t of turns) {
+    const role = t.role === 'me' ? 'user' : 'assistant';
+    const prev = out[out.length - 1];
+    if (prev && prev.role === role) prev.content += `\n\n${t.text}`;
+    else out.push({ role, content: t.text });
+  }
+  return out;
+}
+
+/**
+ * Streams one chat answer; resolves with the full text, rejects on error.
+ * An abort always rejects: the host's streamChat reports a caller abort through onDone.
+ */
 function chat(
   api: MtlHost['api'],
   params: { messages: Msg[]; style?: 'voice' },
@@ -59,6 +85,9 @@ function chat(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let text = '';
+    const aborted = () => new Error('aborted');
+    if (signal?.aborted) return reject(aborted());
+    signal?.addEventListener('abort', () => reject(aborted()), { once: true });
     api
       .streamChat(
         params,
@@ -67,12 +96,13 @@ function chat(
             text += d;
             onDelta(d);
           },
-          onDone: () => resolve(text),
+          onDone: () => (signal?.aborted ? reject(aborted()) : resolve(text)),
           onError: (e) => reject(new Error(e)),
         },
         signal,
       )
-      .then(() => resolve(text), reject);
+      // Returned without onDone/onError: the stream did not finish properly.
+      .then(() => reject(new Error('')), reject);
   });
 }
 
@@ -83,6 +113,8 @@ export class VoiceSession {
   private turns: Turn[] = [];
   private run: Run | null = null;
   private stopping: Promise<void> | null = null;
+  /** Whether the current speech segment's start was accepted (heard while listening, or a real barge-in). */
+  private heardStart = false;
 
   constructor(deps: SessionDeps) {
     this.d = deps;
@@ -120,7 +152,8 @@ export class VoiceSession {
   }
 
   private async doStop(): Promise<void> {
-    if (this._state === 'idle' || this._state === 'ended') {
+    if (this._state === 'ended') return;
+    if (this._state === 'idle') {
       this.setState('ended');
       return;
     }
@@ -133,21 +166,29 @@ export class VoiceSession {
     if (r) this.keepPartial(r);
     if (this.turns.length > 0) {
       await this.save();
-      let summary: string | 'failed';
-      try {
-        const messages = [...toMessages(this.turns), { role: 'user' as const, content: summaryPrompt(this.d.lang) }];
-        summary = (await chat(this.d.api, { messages }, () => {})).trim() || 'failed';
-      } catch {
-        summary = 'failed';
-      }
-      await this.save(summary);
+      await this.save(await this.summarize());
     }
     this.setState('ended');
   }
 
+  private async summarize(): Promise<string | 'failed'> {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.d.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS);
+    try {
+      const messages = [...allMessages(this.turns), { role: 'user' as const, content: summaryPrompt(this.d.lang) }];
+      return (await chat(this.d.api, { messages }, () => {}, ac.signal)).trim() || 'failed';
+    } catch {
+      return 'failed';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private onSpeechStart(): void {
     const r = this.run;
+    this.heardStart = this._state === 'listening';
     if (this._state !== 'speaking' || !this.d.bargeIn || !r) return;
+    this.heardStart = true;
     this.run = null;
     r.ac.abort();
     this.d.mouth.stopAll();
@@ -156,8 +197,11 @@ export class VoiceSession {
   }
 
   private onSpeechEnd(samples: Float32Array): void {
-    if (this._state !== 'listening') return;
-    const r: Run = { ac: new AbortController(), me: null, speaker: null };
+    const accepted = this.heardStart;
+    this.heardStart = false;
+    // A segment that began while the AI was talking (barge-in off) is its own voice or noise: drop it.
+    if (this._state !== 'listening' || !accepted) return;
+    const r: Run = { ac: new AbortController(), me: null, speaker: null, answer: null };
     this.run = r;
     void this.turn(r, samples);
   }
@@ -197,7 +241,7 @@ export class VoiceSession {
     });
 
     const splitter = new SentenceSplitter();
-    const messages = [...toMessages(this.turns.slice(-CONTEXT_TURNS)), { role: 'user' as const, content: text }];
+    const messages = [...contextMessages(this.turns).slice(-CONTEXT_TURNS), { role: 'user' as const, content: text }];
     let answer: string;
     try {
       answer = await chat(
@@ -217,9 +261,10 @@ export class VoiceSession {
     speaker.end();
     answer = answer.trim();
     if (!answer) {
-      this.fail(r, 'chatFailed', new Error('empty answer'));
+      this.fail(r, 'chatFailed', null);
       return;
     }
+    r.answer = answer;
     try {
       await playing;
     } catch {
@@ -232,22 +277,30 @@ export class VoiceSession {
     this.toListening({ me: text, ai: answer });
   }
 
-  /** A turn failed: stop its sound, keep anything already spoken, tell the user, listen again. */
+  /** A turn failed: stop its sound, keep the question and anything already spoken, tell the user, listen again. */
   private fail(r: Run, key: StrKey, e: unknown): void {
     this.run = null;
     r.ac.abort();
     this.d.mouth.stopAll();
-    if (r.speaker && r.speaker.spoken.length > 0 && this.keepPartial(r)) void this.save();
-    this.d.notify(`${str(this.d.lang, key)}: ${errText(e)}`);
+    if (this.keepPartial(r)) void this.save();
+    const detail = errText(e);
+    this.d.notify(detail ? `${str(this.d.lang, key)}: ${detail}` : str(this.d.lang, key));
     this.toListening();
   }
 
-  /** Records the question and the spoken part of the answer (cut). Returns whether anything was added. */
+  /**
+   * Records the question and the spoken part of the answer (cut), or the whole answer when every
+   * sentence of a finished answer has started. Returns whether anything was added.
+   */
   private keepPartial(r: Run): boolean {
     if (r.me === null) return false;
     this.turns.push({ role: 'me', text: r.me });
-    const spoken = r.speaker?.spoken ?? [];
-    if (spoken.length > 0) this.turns.push({ role: 'ai', text: spoken.join(' '), cut: true });
+    if (r.answer !== null && r.speaker?.allStarted()) {
+      this.turns.push({ role: 'ai', text: r.answer });
+    } else {
+      const spoken = r.speaker?.spoken ?? [];
+      if (spoken.length > 0) this.turns.push({ role: 'ai', text: spoken.join(' '), cut: true });
+    }
     r.me = null;
     return true;
   }
