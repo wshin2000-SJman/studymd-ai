@@ -220,13 +220,17 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                               key={i}
                               className={`whitespace-pre-wrap break-words px-1 ${
                                 it.kind === 'del'
-                                  ? 'bg-rose-500/15 text-rose-200'
+                                  ? 'bg-rose-500/20 text-slate-100'
                                   : it.kind === 'add'
-                                    ? 'bg-emerald-500/15 text-emerald-200'
+                                    ? 'bg-emerald-500/20 text-slate-100'
                                     : 'text-slate-400'
                               }`}
                             >
-                              <span className="mr-2 select-none text-slate-500">
+                              <span
+                                className={`mr-2 select-none font-bold ${
+                                  it.kind === 'del' ? 'text-rose-500' : it.kind === 'add' ? 'text-emerald-500' : 'text-slate-500'
+                                }`}
+                              >
                                 {it.kind === 'del' ? '-' : it.kind === 'add' ? '+' : ' '}
                               </span>
                               {it.text || ' '}

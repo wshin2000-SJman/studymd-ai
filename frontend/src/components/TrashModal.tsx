@@ -101,7 +101,7 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
             data-testid="trash-empty"
             onClick={handleEmpty}
             disabled={busy || !items?.length}
-            className="rounded-md border border-rose-500/40 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
+            className="rounded-md border border-rose-500/50 px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10 disabled:opacity-40"
           >
             {tr.trashEmpty}
           </button>
