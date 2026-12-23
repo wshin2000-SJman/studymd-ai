@@ -1294,6 +1294,74 @@ mod tests {
         assert_eq!(settings["notes_folder"]["status"], "ok");
     }
 
+    fn put_json(uri: &str, body: serde_json::Value) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    // Fix round 1 (I-1): saving other settings (model, voice) while the configured notes folder
+    // is missing never re-creates it; picking a folder does create it.
+    #[tokio::test]
+    async fn saving_other_settings_keeps_a_missing_notes_folder_missing() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let gone = t.0.join("usb-notes");
+        std::fs::write(
+            t.0.join("data/settings.json"),
+            serde_json::json!({ "notes_dir": gone.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let app = build_app(test_state(&t));
+        let path = gone.to_string_lossy().to_string();
+        for body in [
+            serde_json::json!({ "model": "gemini/other" }),
+            serde_json::json!({ "voice": { "engine": "openai", "voice": "", "speed": 1.0, "local_base": "",
+                "stt_model": "", "tts_model": "", "barge_in": true } }),
+            // The settings window always sends the folder, unchanged.
+            serde_json::json!({ "model": "gemini/third", "notes_dir": path }),
+        ] {
+            let resp = app.clone().oneshot(put_json("/api/settings", body.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{body}");
+            let json = body_json(resp).await;
+            assert_eq!(json["notes_folder"]["status"], "missing", "{body}");
+            assert!(!gone.exists(), "re-created by {body}");
+        }
+        let elsewhere = t.0.join("new-notes");
+        let resp = app
+            .oneshot(put_json("/api/settings", serde_json::json!({ "notes_dir": elsewhere.to_string_lossy() })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(elsewhere.is_dir(), "a folder the user picks is created");
+    }
+
+    // Fix round 1 (m-6): earlier versions in .history never show up in search, stats or links.
+    #[tokio::test]
+    async fn history_copies_stay_out_of_search_stats_and_links() {
+        let t = TmpDir::new();
+        let notes = t.0.join("notes");
+        std::fs::create_dir_all(notes.join(".history/n.md")).unwrap();
+        std::fs::write(notes.join("n.md"), "plain").unwrap();
+        std::fs::write(notes.join(".history/n.md/20261224-101500.md"), "findme [[secret-link]]").unwrap();
+        let app = build_app(test_state(&t));
+        let auth = |uri: &str| get(uri).header("x-studymd-token", TOKEN).body(Body::empty()).unwrap();
+        let search = body_json(app.clone().oneshot(auth("/api/notes/search?q=findme")).await.unwrap()).await;
+        assert_eq!(search, serde_json::json!([]));
+        let stats = body_json(app.clone().oneshot(auth("/api/notes/stats")).await.unwrap()).await;
+        assert_eq!(stats["total_notes"], 1);
+        assert_eq!(stats["total_folders"], 0);
+        let links = body_json(app.clone().oneshot(auth("/api/notes/links")).await.unwrap()).await;
+        assert!(!links.to_string().contains("secret-link"), "{links}");
+        let folders = body_json(app.oneshot(auth("/api/notes/folders")).await.unwrap()).await;
+        assert_eq!(folders, serde_json::json!([]));
+    }
+
     #[tokio::test]
     async fn notes_folder_fallback_is_reported() {
         let t = TmpDir::new();

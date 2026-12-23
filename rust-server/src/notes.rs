@@ -87,6 +87,9 @@ pub struct CreateNoteRequest {
     pub name: String,
     #[serde(default)]
     pub content: String,
+    /// The notes folder the client means ("Keep both" copies): refused (412) if it changed.
+    #[serde(default)]
+    pub root_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,24 +303,62 @@ pub(crate) fn editor_text(raw: &str) -> String {
     }
 }
 
-/// The bytes to write for `content` over a file that holds `old`: keeps its BOM and, for a
-/// file with Windows line breaks (`\r\n`), turns the editor's `\n` back into `\r\n`.
+/// The line break most used in `old` (`\r\n`, a lone `\r` or `\n`; `\n` on a tie or none).
+fn majority_line_break(old: &[u8]) -> &'static str {
+    let (mut crlf, mut lf, mut cr) = (0usize, 0usize, 0usize);
+    let mut i = 0;
+    while i < old.len() {
+        match old[i] {
+            b'\r' if old.get(i + 1) == Some(&b'\n') => {
+                crlf += 1;
+                i += 1;
+            }
+            b'\r' => cr += 1,
+            b'\n' => lf += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    if crlf > lf && crlf >= cr {
+        "\r\n"
+    } else if cr > lf && cr > crlf {
+        "\r"
+    } else {
+        "\n"
+    }
+}
+
+/// The bytes to write for `content` over a file that holds `old`: keeps its BOM and its
+/// line break (the one it uses most; a mixed file becomes all one kind on its first edit).
+/// Incoming text is normalised first, so a client sending `\r\n` never mixes an LF file.
 pub(crate) fn bytes_for_file(old: &[u8], content: &str) -> Vec<u8> {
-    let content = content.trim_start_matches('\u{feff}');
-    let mut out = Vec::with_capacity(content.len() + 8);
+    let text = editor_text(content);
+    let mut out = Vec::with_capacity(text.len() + 8);
     if old.starts_with(BOM) {
         out.extend_from_slice(BOM);
     }
-    if old.windows(2).any(|w| w == b"\r\n") {
-        out.extend_from_slice(editor_text(content).replace('\n', "\r\n").as_bytes());
-    } else {
-        out.extend_from_slice(content.as_bytes());
+    match majority_line_break(old) {
+        "\n" => out.extend_from_slice(text.as_bytes()),
+        eol => out.extend_from_slice(text.replace('\n', eol).as_bytes()),
     }
     out
 }
 
+/// Read-only: no write permission, or (macOS) the Finder "Locked" flag.
 fn is_read_only(meta: &fs::Metadata) -> bool {
-    meta.permissions().readonly()
+    if meta.permissions().readonly() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_IMMUTABLE: u32 = 0x0000_0002;
+        const SF_IMMUTABLE: u32 = 0x0002_0000;
+        if meta.st_flags() & (UF_IMMUTABLE | SF_IMMUTABLE) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
@@ -1087,6 +1128,15 @@ pub async fn create_note(
 }
 
 fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
+    if let Some(id) = &req.root_id {
+        if *id != root_id(root) {
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                Json(serde_json::json!({ "detail": root_changed_msg(), "reason": "root_changed" })),
+            )
+                .into_response();
+        }
+    }
     let target = match resolve_safe_note_path(&req.name, root) {
         Ok(p) => p,
         Err(r) => return r,
@@ -1406,7 +1456,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
             }
         } else {
             // Never replaces a note that appeared at the target name meanwhile.
-            match retry_win_io(|| rename_no_replace(&src, &dst)) {
+            match rename_no_replace(&src, &dst) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return err_resp(StatusCode::CONFLICT, crate::tr!("대상 이름의 노트가 이미 존재합니다.", "A note with the target name already exists."));
@@ -1453,15 +1503,8 @@ pub(crate) fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        match fs::hard_link(src, dst) {
-            Ok(()) => {
-                if let Err(e) = fs::remove_file(src) {
-                    // Couldn't drop the old name: undo, so the note is not left twice.
-                    let _ = fs::remove_file(dst);
-                    return Err(e);
-                }
-                return Ok(());
-            }
+        match retry_win_io(|| fs::hard_link(src, dst)) {
+            Ok(()) => return finish_link_rename(src, dst, &mut |p| retry_win_io(|| fs::remove_file(p))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
             Err(_) => {} // no hard links here: fallback below
         }
@@ -1469,7 +1512,34 @@ pub(crate) fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(dst).is_ok() {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
     }
-    fs::rename(src, dst)
+    retry_win_io(|| fs::rename(src, dst))
+}
+
+/// Second half of a link-then-unlink rename: drop the old name. If that fails, undo the new
+/// name. If the undo fails too, the note has two names (same file); say so plainly instead
+/// of "already exists". `remove` is injected in tests.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn finish_link_rename(
+    src: &Path,
+    dst: &Path,
+    remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let Err(e) = remove(src) else {
+        return Ok(());
+    };
+    if remove(dst).is_ok() {
+        return Err(e);
+    }
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        crate::tr!(
+            "노트에 이름이 두 개 생겼습니다('{}', '{}'). 같은 노트이니 하나를 지워 주세요.",
+            "The note now has two names ('{}' and '{}'). They are the same note: delete one of them.",
+            name(src),
+            name(dst)
+        ),
+    ))
 }
 
 pub async fn delete_note(
@@ -1679,7 +1749,7 @@ mod tests {
     #[tokio::test]
     async fn create_writes_and_refuses_existing_names() {
         let r = Root::new();
-        let req = |name: &str, content: &str| CreateNoteRequest { name: name.into(), content: content.into() };
+        let req = |name: &str, content: &str| CreateNoteRequest { name: name.into(), content: content.into(), root_id: None };
         let (st, body) = parts(create_note_at(r.p(), req("sub/A", "hello"))).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["path"], "sub/A.md");
@@ -1876,7 +1946,7 @@ mod tests {
         // A lone \r (old Mac files) reaches the editor as a line break, like the editor reads it.
         assert_eq!(editor_text("a\rb\r\nc"), "a\nb\nc");
         assert_eq!(bytes_for_file(b"a\r\nb", "\u{feff}x\ny"), b"x\r\ny");
-        assert_eq!(bytes_for_file(b"\xEF\xBB\xBFa", "x\r\ny"), b"\xEF\xBB\xBFx\r\ny");
+        assert_eq!(bytes_for_file(b"\xEF\xBB\xBFa", "x\r\ny"), b"\xEF\xBB\xBFx\ny");
     }
 
     // S-L1: a change that keeps the same file time (FAT32) is still a conflict.
@@ -2026,7 +2096,7 @@ mod tests {
         }
         let (st, _) = parts(rename_note_at(r.p(), "n.md", ".history/n".into())).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        let (st, _) = parts(create_note_at(r.p(), CreateNoteRequest { name: ".history/z".into(), content: String::new() })).await;
+        let (st, _) = parts(create_note_at(r.p(), CreateNoteRequest { name: ".history/z".into(), content: String::new(), root_id: None })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 
@@ -2040,7 +2110,12 @@ mod tests {
         assert_eq!(notes_root_from(&gone.to_string_lossy()), gone);
         assert!(!gone.exists(), "never re-created");
         fs::write(r.p().join("file"), "x").unwrap();
-        assert_eq!(probe_root(&r.p().join("file")), "unreadable");
+        // Windows may report a file used as a folder as "path not found".
+        if cfg!(windows) {
+            assert!(matches!(probe_root(&r.p().join("file")), "unreadable" | "missing"));
+        } else {
+            assert_eq!(probe_root(&r.p().join("file")), "unreadable");
+        }
         #[cfg(unix)]
         {
             // No permission (like macOS "Don't Allow" for Documents).
@@ -2063,5 +2138,71 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["content"], "");
         assert_eq!(fs::read(r.p().join("new.md")).unwrap(), vec![0xC7u8, 0xD1, 0xB1, 0xDB]);
+    }
+
+    // Fix round 1 (m-1): the file's own majority line ending is kept; incoming text is
+    // normalised first, so a plugin's CRLF never makes an LF file mixed.
+    #[test]
+    fn line_endings_follow_the_files_majority() {
+        assert_eq!(bytes_for_file(b"a\nb\nc\r\nd", "x\ny"), b"x\ny", "mostly LF stays LF");
+        assert_eq!(bytes_for_file(b"a\r\nb\r\nc\nd", "x\ny"), b"x\r\ny", "mostly CRLF stays CRLF");
+        assert_eq!(bytes_for_file(b"a\rb\rc", "x\ny"), b"x\ry", "old Mac CR stays CR");
+        assert_eq!(bytes_for_file(b"a\nb", "x\r\ny\rz"), b"x\ny\nz", "incoming CRLF into an LF file");
+        assert_eq!(bytes_for_file(b"single line", "x\r\ny"), b"x\ny", "no line break yet: LF");
+    }
+
+    // Fix round 1 (m-8): "Keep both" creates its copy only in the notes folder it came from.
+    #[tokio::test]
+    async fn create_with_another_root_id_is_refused() {
+        let r = Root::new();
+        let other = Root::new();
+        let req = CreateNoteRequest { name: "copy".into(), content: "mine".into(), root_id: Some(root_id(other.p())) };
+        let (st, body) = parts(create_note_at(r.p(), req)).await;
+        assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(body["reason"], "root_changed");
+        assert!(!r.p().join("copy.md").exists());
+        let req = CreateNoteRequest { name: "copy".into(), content: "mine".into(), root_id: Some(root_id(r.p())) };
+        assert_eq!(parts(create_note_at(r.p(), req)).await.0, StatusCode::OK);
+    }
+
+    // Fix round 1 (m-10): a macOS "Locked" file (uchg flag) counts as read-only.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_locked_flag_is_read_only() {
+        let r = Root::new();
+        let file = r.p().join("locked.md");
+        fs::write(&file, "keep").unwrap();
+        let ok = std::process::Command::new("chflags").arg("uchg").arg(&file).status().unwrap().success();
+        assert!(ok);
+        let (_, body) = parts(read_note_at(r.p(), "locked".into())).await;
+        let (st, _) = parts(update_note_at(r.p(), "locked".into(), upd("changed", None, true))).await;
+        std::process::Command::new("chflags").arg("nouchg").arg(&file).status().unwrap();
+        assert_eq!(body["read_only"], true);
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    // Fix round 1 (m-2): a failed link-then-unlink rename never ends with a misleading message.
+    #[test]
+    fn link_rename_undo_and_two_names_message() {
+        let r = Root::new();
+        let (a, b) = (r.p().join("a.md"), r.p().join("b.md"));
+        fs::write(&a, "x").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        // The old name can't be removed but the undo works: the original error, one name left.
+        let mut calls = 0;
+        let e = finish_link_rename(&a, &b, &mut |p| {
+            calls += 1;
+            if p == a.as_path() { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) } else { fs::remove_file(p) }
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 2);
+        assert!(a.exists() && !b.exists());
+        // Neither can be removed: the user is told the note has two names.
+        fs::hard_link(&a, &b).unwrap();
+        let e = finish_link_rename(&a, &b, &mut |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))).unwrap_err();
+        assert!(e.to_string().contains("a.md") && e.to_string().contains("b.md"), "{e}");
+        assert_ne!(e.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }

@@ -423,9 +423,14 @@ pub async fn update_settings(
         }
     }
 
+    // Only a different folder counts as picking one (the settings window always sends the
+    // field): saving other settings must never create the notes folder (see `save_other_settings`).
+    let mut notes_dir_chosen = false;
     if let Some(dir) = req.notes_dir {
-        if !dir.trim().is_empty() {
-            settings.notes_dir = dir.trim().to_string();
+        let dir = dir.trim();
+        if !dir.is_empty() && dir != settings.notes_dir {
+            settings.notes_dir = dir.to_string();
+            notes_dir_chosen = true;
         }
     }
     if let Some(prompt) = req.system_prompt {
@@ -491,7 +496,14 @@ pub async fn update_settings(
 
     // Saving waits for the disk (and on Windows for icacls): keep it off the async runtime.
     let st = Arc::clone(&state);
-    match tokio::task::spawn_blocking(move || st.config.save(&settings)).await {
+    let save = move || {
+        if notes_dir_chosen {
+            st.config.save(&settings)
+        } else {
+            st.config.save_other_settings(&settings)
+        }
+    };
+    match tokio::task::spawn_blocking(save).await {
         Ok(Ok(saved)) => {
             let mut public = state.config.to_public(&saved);
             public.notes_folder = Some(crate::notes::folder_status(&state));
