@@ -1244,6 +1244,37 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    /// 진짜 HTTP로: 전용 화면의 창구가 이상한 글자가 든 경로를 웹 화면과 똑같이 다루는지.
+    #[cfg(feature = "native-ui")]
+    #[test]
+    fn http_backend_roundtrips_odd_paths() {
+        use crate::native::backend::{Backend, BackendError, HttpBackend};
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
+        std::fs::create_dir_all(notes_root.join("a b")).unwrap();
+        std::fs::write(notes_root.join("a b").join("한글#1.md"), "# 제목\n본문 %20").unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        rt.spawn(async move {
+            let _ = axum::serve(listener, build_app(state)).await;
+        });
+
+        let backend = HttpBackend::new(rt.handle().clone(), port, TOKEN.into());
+        let list = backend.list_notes().unwrap();
+        assert!(!list.truncated);
+        assert!(list.notes.iter().any(|n| n.path == "a b/한글#1.md"), "{:?}", list.notes);
+        let note = backend.get_note("a b/한글#1.md").unwrap();
+        assert_eq!(note.content, "# 제목\n본문 %20");
+        assert_eq!(backend.get_note("a b/없음.md").unwrap_err(), BackendError::NotFound);
+
+        let wrong = HttpBackend::new(rt.handle().clone(), port, "wrong-token".into());
+        assert_eq!(wrong.list_notes().unwrap_err(), BackendError::Unauthorized);
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
     #[tokio::test]
     async fn bad_host_is_rejected() {
         let t = TmpDir::new();

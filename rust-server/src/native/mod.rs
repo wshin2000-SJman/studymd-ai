@@ -1,6 +1,8 @@
 //! 전용 화면(egui). `native-ui` 기능을 켠 빌드에만 들어간다.
 //! 화면은 서버 `/api/...`를 창구(Backend) 하나로만 부른다(설계 5절).
 
+pub mod backend;
+
 use std::sync::Arc;
 
 use crate::AppState;

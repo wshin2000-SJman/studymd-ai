@@ -18,3 +18,4 @@
 - 새 화면 문구는 frontend/src/i18n/ko.ts·en.ts 에, 새 서버 사용자용 문구는 i18n::tr / tr! 로 넣는다. 한국어 문구를 비교하거나 고쳐 쓰지 않는다.
 - 위키링크(`[[...]]`) 해석 규칙(대소문자·NFC·`.md`·`#`·같은 폴더 우선·`/이름`=맨 위 폴더)은 `frontend/src/utils/wikiLink.ts` 한 곳에만 있다. 서버 `links.rs`는 원본 대상 글자만 모아 준다. 링크·백링크·그래프는 설정의 "추가 기능" 스위치(localStorage `studymd_links_feature`)가 켜졌을 때만 불러온다.
 - 플러그인은 `<data_dir>/plugins/<id>/`에 산다(`pkg/`=패키지, 업데이트 때 이것만 바꿈. `config.json`·`data/`는 남김). 파일은 `/api/plugins/files/`로 켜진 것만 내주고, 화면은 `frontend/src/plugins/loader.ts`가 불러온다. 서명은 없다: GitHub 릴리스 `plugins-index`의 목록(HTTPS)에 적힌 크기·SHA-256과 맞아야 설치한다. `MTL_PLUGIN_INDEX_URL`(시험용 목록 주소)은 디버그 빌드에서만 읽는다.
+- 전용 화면(`native-ui` 기능)의 `HttpBackend`는 작업 스레드에서만 부른다. `Handle::block_on`에 넘기는 reqwest 요청은 `async { req.send().await }`처럼 런타임 안에서 만들어야 한다(밖에서 `req.send()`를 부르면 시간 제한 타이머 때문에 "no reactor running" 패닉).

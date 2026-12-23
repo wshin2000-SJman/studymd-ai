@@ -41,7 +41,7 @@ const WIN_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NoteSummary {
     pub path: String,
     pub name: String,
@@ -52,7 +52,7 @@ pub struct NoteSummary {
     pub mtime_ns: u128,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct NoteContent {
     pub path: String,
     pub name: String,
