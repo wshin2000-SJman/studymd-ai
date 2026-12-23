@@ -863,7 +863,7 @@ pub(crate) fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathB
     // this small note can't be written (it then restores to the top folder by name).
     let id = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = crate::trash::record(&trash, &id, &original, is_dir) {
-        eprintln!("[trash] couldn't record where a deleted item came from: {e}");
+        crate::applog::warn("trash", &format!("couldn't record where a deleted item came from ({id}): {e}"));
     }
     Ok(dest)
 }
@@ -1371,7 +1371,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         } else if let Err(e) = crate::history::snapshot_throttled(root, &rel, &old) {
             // An ordinary save still goes ahead (refusing it would put the newest text at
             // risk), but the window is told so it can say so.
-            eprintln!("[history] couldn't keep an earlier version of a note: {e}");
+            crate::applog::warn("history", &format!("couldn't keep an earlier version of {rel}: {e}"));
             history_warning = true;
         }
     }
@@ -1705,7 +1705,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         let old_rel = rel_path(&src, root, note_path.to_string());
         if let Ok(bytes) = fs::read(&src) {
             if let Err(e) = crate::history::snapshot(root, &old_rel, &bytes) {
-                eprintln!("[history] couldn't keep an earlier version before a rename: {e}");
+                crate::applog::warn("history", &format!("couldn't keep an earlier version of {old_rel} before a rename: {e}"));
                 history_warning = true;
             }
         }
@@ -1730,7 +1730,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         }
         let new_rel = rel_path(&dst, root, new_name.clone());
         if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
-            eprintln!("[history] couldn't move a note's earlier versions with it: {e}");
+            crate::applog::warn("history", &format!("couldn't move the earlier versions of {old_rel} to {new_rel}: {e}"));
             history_warning = true;
         }
     }
@@ -1834,7 +1834,7 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
     if let Ok(bytes) = fs::read(&target) {
         let rel = rel_path(&target, root, note_path.clone());
         if let Err(e) = crate::history::snapshot(root, &rel, &bytes) {
-            eprintln!("[history] couldn't keep an earlier version before a delete: {e}");
+            crate::applog::warn("history", &format!("couldn't keep an earlier version of {rel} before a delete: {e}"));
             history_warning = true;
         }
     }

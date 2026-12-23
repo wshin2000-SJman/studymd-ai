@@ -348,13 +348,24 @@ impl LogFile {
     }
 }
 
-static LOG: Mutex<Option<LogFile>> = Mutex::new(None);
+struct Sink {
+    file: Option<LogFile>,
+    /// Entries from before `init` (settings are read before the data folder is known).
+    pending: Vec<String>,
+}
 
-/// Starts writing to `<data_dir>/logs/app.log`. Before this, entries go to stderr only.
+const MAX_PENDING: usize = 200;
+
+static LOG: Mutex<Sink> = Mutex::new(Sink { file: None, pending: Vec::new() });
+
+/// Starts writing to `<data_dir>/logs/app.log`, beginning with the entries made before.
 pub fn init(data_dir: &Path) {
-    let lf = LogFile::open(&data_dir.join(LOG_DIR));
+    let mut lf = LogFile::open(&data_dir.join(LOG_DIR));
     let mut g = LOG.lock().unwrap_or_else(|p| p.into_inner());
-    *g = Some(lf);
+    for e in std::mem::take(&mut g.pending) {
+        lf.write_entry(&e);
+    }
+    g.file = Some(lf);
 }
 
 pub fn log_dir(data_dir: &Path) -> PathBuf {
@@ -386,8 +397,11 @@ fn write_global(entry: &str, wait: bool) {
         }
     };
     if let Some(mut g) = guard {
-        if let Some(lf) = g.as_mut() {
-            written = lf.write_entry(entry);
+        let sink = &mut *g;
+        match sink.file.as_mut() {
+            Some(lf) => written = lf.write_entry(entry),
+            None if sink.pending.len() < MAX_PENDING => sink.pending.push(entry.to_string()),
+            None => {}
         }
     }
     if !written || cfg!(debug_assertions) || cfg!(not(windows)) {

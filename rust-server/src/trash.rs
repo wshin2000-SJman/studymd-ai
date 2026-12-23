@@ -333,7 +333,7 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                                 crate::history::move_history(root, old, &path)
                             };
                             if let Err(e) = moved {
-                                eprintln!("[trash] couldn't take earlier versions along with a restored note: {e}");
+                                crate::applog::warn("trash", &format!("couldn't take the earlier versions of {old} along to {path}: {e}"));
                             }
                         }
                     }

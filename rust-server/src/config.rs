@@ -665,7 +665,7 @@ fn apply_owner_only_acl(path: &Path) {
     let user = std::env::var("USERNAME").unwrap_or_default();
     let user = user.trim();
     if user.is_empty() {
-        eprintln!("{}", crate::both!("[경고] 사용자 이름을 알 수 없어 설정 파일 권한을 제한하지 못했습니다.", "[warning] Could not restrict the settings file permissions: the user name is unknown."));
+        crate::applog::warn("settings", "could not restrict the settings file permissions: the user name is unknown");
         return;
     }
     let principal = match std::env::var("USERDOMAIN") {
@@ -681,8 +681,8 @@ fn apply_owner_only_acl(path: &Path) {
         .status();
     match result {
         Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("{}", crate::both!("[경고] 설정 파일 권한 제한(icacls)에 실패했습니다: {status}", "[warning] Restricting the settings file permissions (icacls) failed: {status}")),
-        Err(e) => eprintln!("{}", crate::both!("[경고] 설정 파일 권한 제한(icacls)을 실행하지 못했습니다: {e}", "[warning] Could not run icacls to restrict the settings file permissions: {e}")),
+        Ok(status) => crate::applog::warn("settings", &format!("restricting the settings file permissions (icacls) failed: {status}")),
+        Err(e) => crate::applog::warn("settings", &format!("could not run icacls to restrict the settings file permissions: {e}")),
     }
 }
 
@@ -883,17 +883,19 @@ fn migrate_legacy_settings(exe_dir: &Path, new_settings: &Path) {
     match serde_json::to_string_pretty(&value) {
         Ok(text) => {
             if let Err(e) = atomic_write_bytes(new_settings, text.as_bytes(), true) {
-                eprintln!("{}", crate::both!("[경고] 이전 설정을 새 위치로 옮기지 못했습니다: {e}", "[warning] Could not move the old settings to the new location: {e}"));
+                crate::applog::warn("settings", &format!("could not move the old settings to the new location: {e}"));
             } else {
-                println!("{}", crate::both!("이전 설정을 새 위치로 옮겼습니다: {}", "Moved the old settings to the new location: {}", new_settings.display()));
+                crate::applog::info("settings", &format!("moved the old settings to the new location: {}", new_settings.display()));
             }
         }
-        Err(e) => eprintln!("{}", crate::both!("[경고] 이전 설정을 읽지 못했습니다: {e}", "[warning] Could not read the old settings: {e}")),
+        Err(e) => crate::applog::warn("settings", &format!("could not read the old settings: {e}")),
     }
 }
 
 pub struct ConfigManager {
     pub data_dir: PathBuf,
+    /// `portable.txt` next to the app: data and notes live next to it.
+    pub portable: bool,
     pub settings_file: PathBuf,
     pub default_notes_dir: PathBuf,
     cache: RwLock<Option<(Option<SystemTime>, AppSettings)>>,
@@ -913,6 +915,7 @@ impl ConfigManager {
         Self {
             settings_file: data.join("settings.json"),
             data_dir: data,
+            portable: false,
             default_notes_dir: root.join("notes"),
             cache: RwLock::new(None),
             reset_notice: std::sync::Mutex::new(None),
@@ -962,6 +965,7 @@ impl ConfigManager {
 
         Self {
             data_dir,
+            portable,
             settings_file,
             default_notes_dir,
             cache: RwLock::new(None),
@@ -1086,7 +1090,7 @@ impl ConfigManager {
                 // Could not read it (sharing violation, I/O error, ...): never write over it,
                 // never cache. `load` falls back to the last good settings.
                 if !UNREADABLE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!("{SETTINGS_UNREADABLE_LOG}");
+                    crate::applog::warn("settings", &format!("{SETTINGS_UNREADABLE_LOG}: {e}"));
                 }
                 return Err(e);
             }
@@ -1163,10 +1167,16 @@ impl ConfigManager {
         } else {
             None
         };
+        if let Some(f) = &fallback {
+            if self.fallback_from.read().map(|g| g.as_ref() != Some(f)).unwrap_or(true) {
+                crate::applog::warn("settings", &format!("the notes folder in the settings can't be used ({f}); using the default folder for now"));
+            }
+        }
         if let Ok(mut g) = self.fallback_from.write() {
             *g = fallback;
         }
 
+        remember_keys(&settings);
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, settings.clone()));
         }
@@ -1236,6 +1246,7 @@ impl ConfigManager {
         let mtime = fs::metadata(&self.settings_file)
             .ok()
             .and_then(|m| m.modified().ok());
+        remember_keys(&to_save);
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, to_save.clone()));
         }
@@ -1253,6 +1264,8 @@ impl ConfigManager {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let what = if fields.is_empty() { "the whole file".to_string() } else { fields.join(", ") };
+        crate::applog::warn("settings", &format!("settings.json was partly or wholly unusable and was reset ({what}); backup: {backup}"));
         if let Ok(mut g) = self.reset_notice.lock() {
             *g = Some(ResetNotice { backup, fields });
         }
@@ -1302,10 +1315,17 @@ impl ConfigManager {
     }
 }
 
+/// API keys are masked in the log (`applog::redact`), also after they were changed.
+fn remember_keys(settings: &AppSettings) {
+    for v in settings.api_keys.values() {
+        crate::applog::register_secret(v);
+    }
+}
+
 static UNREADABLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const SETTINGS_UNREADABLE_LOG: &str =
-    "settings.json을 읽지 못해 기본값으로 임시 실행합니다(파일은 그대로 둡니다) / settings.json could not be read; running with defaults for now (the file is left untouched)";
+    "settings.json could not be read; running with the last good settings or defaults for now (the file is left untouched)";
 
 /// 503 text when a save or a new file is refused because settings.json cannot be read right now.
 pub(crate) fn settings_busy_msg() -> &'static str {
@@ -1690,6 +1710,7 @@ mod tests {
         // Built directly so the test never touches real user folders.
         let cm = ConfigManager {
             data_dir: PathBuf::from("/tmp/n/data"),
+            portable: false,
             settings_file: PathBuf::from("/tmp/n/data/settings.json"),
             default_notes_dir: PathBuf::from("/tmp/n"),
             cache: RwLock::new(None),
