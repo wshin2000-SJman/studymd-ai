@@ -1,0 +1,12 @@
+{
+  "id": "mtl-voice-chat",
+  "name": { "ko": "음성 대화", "en": "Voice chat" },
+  "description": {
+    "ko": "AI와 말로 대화하고, 대화 내용을 요약해 노트로 저장합니다.",
+    "en": "Talk with the AI by voice and save the conversation, with a summary, as a note."
+  },
+  "version": "0.1.0",
+  "min_app_version": "1.0.6",
+  "kind": "web",
+  "web": { "entry": "web/index.js" }
+}
