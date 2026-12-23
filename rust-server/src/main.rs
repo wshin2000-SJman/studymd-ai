@@ -90,7 +90,7 @@ pub struct AppState {
     pub had_client: AtomicBool,
     /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
     pub settings_lock: tokio::sync::Mutex<()>,
-    /// Catalog and package downloads (https only, 120 s).
+    /// Catalog and package downloads (https only; fails when no data arrives for 30 s).
     pub plugin_client: reqwest::Client,
     /// Serializes plugin install / enable / remove.
     pub plugin_lock: tokio::sync::Mutex<()>,

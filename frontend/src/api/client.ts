@@ -19,8 +19,9 @@ const MODEL_LIST_TIMEOUT_MS = 45_000;
 const SSE_IDLE_TIMEOUT_MS = 90_000;
 // Rename/move and folder delete may move many files (and chat assets) on a slow disk.
 const PATH_OP_TIMEOUT_MS = 60_000;
-// The server may spend up to 120 s downloading a plugin package.
-const PLUGIN_INSTALL_TIMEOUT_MS = 150_000;
+// The server has no limit on the whole package download (it fails only when no data arrives for 30 s),
+// so wait long enough that a slow line does not show "failed" while the install still finishes.
+const PLUGIN_INSTALL_TIMEOUT_MS = 600_000;
 
 
 /** Error from the local server, with the HTTP status (0 = no response). */
