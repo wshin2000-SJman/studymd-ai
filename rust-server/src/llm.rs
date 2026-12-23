@@ -447,7 +447,7 @@ pub async fn update_settings(
                 Err(r) => return r,
             }
         };
-        voice_base_changed = v.local_base != settings.voice.local_base;
+        voice_base_changed = same_base_key(&v.local_base) != same_base_key(&settings.voice.local_base);
         settings.voice = v;
     }
 
@@ -1691,6 +1691,16 @@ pub(crate) fn normalize_messages(msgs: &[ChatMessage]) -> Result<Vec<(String, St
     Ok(out)
 }
 
+/// A base address compared without spaces or trailing `/` (a hand-edited `http://x/` is the same server as `http://x`).
+fn same_base_key(base: &str) -> &str {
+    base.trim().trim_end_matches('/')
+}
+
+/// Voice chat never uses web search (answers are short and spoken).
+pub(crate) fn effective_web_search(requested: bool, style: Option<&str>) -> bool {
+    requested && style != Some("voice")
+}
+
 pub(crate) fn voice_style_prompt(l: crate::i18n::Lang) -> &'static str {
     crate::i18n::tr_for(
         l,
@@ -1737,8 +1747,7 @@ pub async fn chat_stream(
         Err(msg) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, msg),
     };
 
-    let voice = req.style.as_deref() == Some("voice");
-    let web_search = req.web_search && !voice;
+    let web_search = effective_web_search(req.web_search, req.style.as_deref());
     let target = match resolve_target(&state, req.model.as_deref(), web_search).await {
         Ok(t) => t,
         Err(r) => return r,
@@ -1836,6 +1845,43 @@ mod tests {
         assert_eq!(chat_system_prompt("", Lang::En, None, Some("other")), chat_system_prompt("", Lang::En, None, None));
         let k = chat_system_prompt("", Lang::Ko, None, Some("voice"));
         assert!(k.ends_with(voice_style_prompt(Lang::Ko)));
+    }
+
+    #[test]
+    fn chat_system_prompt_golden_without_style() {
+        use crate::i18n::Lang;
+        assert_eq!(chat_system_prompt("SP", Lang::Ko, None, None), "SP");
+        assert_eq!(chat_system_prompt("SP", Lang::En, None, None), "SP");
+        assert_eq!(
+            chat_system_prompt("SP", Lang::Ko, Some((Some("T"), "body")), None),
+            "SP\n\n[사용자가 현재 보고 있는 마크다운 노트: T]\n```markdown\nbody\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요."
+        );
+        assert_eq!(
+            chat_system_prompt("SP", Lang::En, Some((Some("T"), "body")), None),
+            "SP\n\n[Markdown note the user is currently viewing: T]\n```markdown\nbody\n```\nUse this note's context when helpful. Answer in the language the user asked in."
+        );
+        // No title: the default label; blank note: nothing added.
+        assert!(chat_system_prompt("SP", Lang::Ko, Some((None, "b")), None).contains("[사용자가 현재 보고 있는 마크다운 노트: 현재 노트]"));
+        assert!(chat_system_prompt("SP", Lang::En, Some((None, "b")), None).contains("[Markdown note the user is currently viewing: Current note]"));
+        assert_eq!(chat_system_prompt("SP", Lang::En, Some((Some("T"), "  ")), None), "SP");
+        // Empty saved prompt: the built-in default.
+        assert_eq!(chat_system_prompt("", Lang::En, None, None), crate::i18n::effective_system_prompt("", Lang::En));
+    }
+
+    #[test]
+    fn voice_turns_web_search_off() {
+        assert!(effective_web_search(true, None));
+        assert!(effective_web_search(true, Some("other")));
+        assert!(!effective_web_search(true, Some("voice")));
+        assert!(!effective_web_search(false, None));
+        assert!(!effective_web_search(false, Some("voice")));
+    }
+
+    #[test]
+    fn base_key_ignores_spaces_and_trailing_slash() {
+        assert_eq!(same_base_key(" http://x:9000/ "), same_base_key("http://x:9000"));
+        assert_eq!(same_base_key("http://x//"), "http://x");
+        assert_ne!(same_base_key("http://x:9000"), same_base_key("http://x:9001"));
     }
 
     #[test]

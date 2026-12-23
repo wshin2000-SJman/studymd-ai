@@ -1433,6 +1433,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn voice_key_kept_when_only_trailing_slash_differs() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let mut s = t_settings(&t);
+        s.voice.engine = "local".into();
+        // Hand-edited settings.json with a trailing slash.
+        s.voice.local_base = "http://127.0.0.1:9000/".into();
+        s.api_keys.insert("voice_local".into(), "k1-secret-value".into());
+        t_save(&t, &s);
+        use_voice(&t, "local", "http://127.0.0.1:9000").await;
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["voice_local"], true);
+    }
+
+    #[tokio::test]
+    async fn voice_local_base_invalid_is_400_and_empty_is_ok() {
+        let t = TmpDir::new();
+        let body = |base: &str| {
+            format!(
+                r#"{{"voice":{{"engine":"local","voice":"","speed":1.0,"local_base":"{base}","stt_model":"","tts_model":"","barge_in":true}}}}"#
+            )
+        };
+        assert_eq!(put_settings(&t, &body("ftp://x")).await.status(), StatusCode::BAD_REQUEST);
+        use_voice(&t, "local", "http://127.0.0.1:9000").await;
+        let resp = put_settings(&t, &body("")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["voice"]["local_base"], "");
+    }
+
+    #[tokio::test]
+    async fn speak_bad_json_is_400_when_plugin_on() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, _seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        let r = send(&t, json_req(Method::POST, "/api/audio/speak", "not json")).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn voice_engine_rejects_unknown() {
         let t = TmpDir::new();
         let resp = put_settings(
