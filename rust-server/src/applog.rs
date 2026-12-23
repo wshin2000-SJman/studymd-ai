@@ -590,7 +590,15 @@ const TEXT_HIDDEN: &str = "[text hidden]";
 /// `unwrap`/`expect`), and that can be note text. Every quoted span (`…`, '…', "…") becomes
 /// `[text hidden]` (an unclosed quote hides the rest), then the text is cut to 300 characters.
 pub fn sanitize_panic_payload(payload: &str) -> String {
-    let chars: Vec<char> = payload.chars().collect();
+    hide_quoted(payload, PANIC_PAYLOAD_CHARS)
+}
+
+/// Every quoted span (`…`, '…', "…") becomes `[text hidden]` (an unclosed quote hides the
+/// rest); an unquoted token after "Unexpected token " (old `JSON.parse` text, the token is
+/// part of the input) too. Then cut to `max_chars` characters. Used for panic messages and for
+/// every line from the page, whose error texts can quote the data involved (note text).
+pub fn hide_quoted(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
@@ -606,13 +614,22 @@ pub fn sanitize_panic_payload(payload: &str) -> String {
         }
         out.push(c);
         i += 1;
+        if out.ends_with("Unexpected token ") && i < chars.len() && !matches!(chars[i], '`' | '\'' | '"') {
+            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ',' {
+                i += 1;
+            }
+            out.push_str(TEXT_HIDDEN);
+        }
     }
-    if out.chars().count() > PANIC_PAYLOAD_CHARS {
-        let cut: String = out.chars().take(PANIC_PAYLOAD_CHARS).collect();
+    if out.chars().count() > max_chars {
+        let cut: String = out.chars().take(max_chars).collect();
         return format!("{cut}…(cut)");
     }
     out
 }
+
+/// Page message and stack lines keep at most this many characters each.
+pub const CLIENT_LINE_CHARS: usize = 300;
 
 /// Backtrace lines kept: 80 in debug builds; 20 in release, whose frames have no names
 /// (`strip = true`).
@@ -788,7 +805,8 @@ fn flatten_breaks(s: &str) -> String {
 
 /// The message of one browser log line (stack on the following lines).
 pub fn client_message(message: &str, stack: Option<&str>, url: Option<&str>) -> String {
-    let mut out = flatten_breaks(&cap(message, CLIENT_MAX_MESSAGE)).replace('\n', " ");
+    let one_line = flatten_breaks(&cap(message, CLIENT_MAX_MESSAGE)).replace('\n', " ");
+    let mut out = hide_quoted(&one_line, CLIENT_LINE_CHARS);
     if let Some(u) = url.filter(|u| !u.is_empty()) {
         out.push_str(&format!(" (page {})", flatten_breaks(&path_only(u))));
     }
@@ -796,7 +814,8 @@ pub fn client_message(message: &str, stack: Option<&str>, url: Option<&str>) -> 
         let st = flatten_breaks(&cap(st, CLIENT_MAX_STACK));
         let lines: Vec<&str> = st.lines().collect();
         out.push('\n');
-        out.push_str(&lines.iter().take(CLIENT_STACK_LINES).copied().collect::<Vec<_>>().join("\n"));
+        let kept: Vec<String> = lines.iter().take(CLIENT_STACK_LINES).map(|l| hide_quoted(l, CLIENT_LINE_CHARS)).collect();
+        out.push_str(&kept.join("\n"));
         if lines.len() > CLIENT_STACK_LINES {
             out.push_str(&format!("\n…({} more lines)", lines.len() - CLIENT_STACK_LINES));
         }
@@ -1084,5 +1103,29 @@ mod tests {
         sink.start(LogFile::open(&dir));
         assert_eq!(fs::read_to_string(dir.join(LOG_FILE)).unwrap(), "early panic\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Fix round 2 ----
+
+    #[test]
+    fn client_messages_hide_quoted_input_and_are_capped() {
+        // New V8 JSON.parse text quotes the input.
+        let m = client_message(
+            r#"unhandledrejection: SyntaxError: Unexpected token 'm', "my secret diary entry" is not valid JSON"#,
+            Some("SyntaxError: Unexpected token 'm', \"my secret diary entry\" is not valid JSON\n    at JSON.parse (<anonymous>)"),
+            None,
+        );
+        assert!(!m.contains("secret diary"), "{m}");
+        assert!(m.starts_with("unhandledrejection: SyntaxError: Unexpected token [text hidden], [text hidden] is not valid JSON"), "{m}");
+        assert!(m.contains("at JSON.parse (<anonymous>)"), "{m}");
+        // Old V8: "Unexpected token m in JSON at position 3" (the token is part of the input).
+        let m = client_message("SyntaxError: Unexpected token m in JSON at position 3", None, None);
+        assert_eq!(m, "SyntaxError: Unexpected token [text hidden] in JSON at position 3");
+        // Long messages and stack lines are cut to 300 characters.
+        let long = "y".repeat(1000);
+        let m = client_message(&long, Some(&long), None);
+        for line in m.lines() {
+            assert!(line.chars().count() <= 300 + "…(cut)".len(), "{}", line.len());
+        }
     }
 }

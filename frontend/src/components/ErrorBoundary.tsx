@@ -41,7 +41,7 @@ export class ErrorBoundary extends React.Component<
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[ErrorBoundary]', error, info.componentStack);
     // To the app log (data/logs/app.log), so a crash on the user's PC can be looked into.
-    reportClientError(error, `screen part "${this.props.name ?? 'app'}" crashed`);
+    reportClientError(error, `screen part ${this.props.name ?? 'app'} crashed`);
     this.props.onError?.(error);
   }
 

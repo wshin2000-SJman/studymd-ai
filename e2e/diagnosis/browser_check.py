@@ -102,14 +102,18 @@ def main() -> int:
         print("ok: sidebar crash leaves the editor working; Try again brings the sidebar back")
 
         # The boundary, window.onerror and unhandledrejection all reach app.log as "ui" lines.
-        wait_for(lambda: 'ERROR ui: screen part "workspace" crashed: Error: test crash in the workspace panel (page /)' in app_log(),
+        wait_for(lambda: 'ERROR ui: screen part workspace crashed: Error: test crash in the workspace panel (page /)' in app_log(),
                  10, "boundary line in app.log")
-        wait_for(lambda: 'screen part "sidebar" crashed' in app_log(), 10, "sidebar boundary line")
+        wait_for(lambda: 'screen part sidebar crashed' in app_log(), 10, "sidebar boundary line")
         page.evaluate("() => { setTimeout(() => { throw new Error('diag-onerror-check'); }); }")
         page.evaluate("() => { Promise.reject(new Error('diag-rejection-check')); }")
         wait_for(lambda: "ERROR ui: window.onerror: Error: diag-onerror-check (page /)" in app_log(), 10, "onerror line")
         wait_for(lambda: "ERROR ui: unhandledrejection: Error: diag-rejection-check (page /)" in app_log(), 10,
                  "unhandledrejection line")
+        # A browser error that quotes its input (JSON.parse) keeps the input out of the log.
+        page.evaluate("() => { Promise.resolve().then(() => JSON.parse('my diary parse-check')); }")
+        wait_for(lambda: "unhandledrejection: SyntaxError: Unexpected token" in app_log(), 10, "JSON.parse line")
+        assert "diary parse-check" not in app_log(), "quoted input reached the log"
         print("ok: boundary, onerror and unhandledrejection lines are in app.log")
 
         # A panic inside a request (debug route) is written with its place and a backtrace;
@@ -162,12 +166,12 @@ def main() -> int:
 
         # run.sh looks through the whole raw app.log for these afterwards.
         with open(os.path.join(WORK, "must-not-be-logged.txt"), "w", encoding="utf-8") as f:
-            f.write("\n".join([token, LAUNCH_SECRET, "typed-before-crash", "diag base", "abcdefgh12345678"]) + "\n")
+            f.write("\n".join([token, LAUNCH_SECRET, "typed-before-crash", "diag base", "abcdefgh12345678", "diary parse-check"]) + "\n")
 
         page.screenshot(path=os.path.join(WORK, "final.png"))
         browser.close()
     # The test crashes and the thrown errors above are expected page errors.
-    expected = ("test crash in the", "diag-onerror-check", "diag-rejection-check")
+    expected = ("test crash in the", "diag-onerror-check", "diag-rejection-check", "Unexpected token")
     errors = [c for c in console if "pageerror" in c and not any(x in c for x in expected)]
     if errors:
         print("\n".join(errors))
