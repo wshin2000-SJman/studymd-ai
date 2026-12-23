@@ -86,7 +86,8 @@ function walk(dir) {
 
 export function packPlugin(pluginDir, outDir) {
   if (existsSync(join(pluginDir, 'package.json'))) {
-    execSync('npm ci --ignore-scripts && npm run build', { cwd: pluginDir, stdio: 'inherit' });
+    // npm's output goes to stderr: the workflow saves this script's stdout as JSON.
+    execSync('npm ci --ignore-scripts && npm run build', { cwd: pluginDir, stdio: ['ignore', 2, 'inherit'] });
   }
   const manifest = JSON.parse(readFileSync(join(pluginDir, 'manifest.json'), 'utf8'));
   if (!/^[a-z0-9-]+$/.test(manifest.id ?? '')) throw new Error(`bad id ${manifest.id}`);
