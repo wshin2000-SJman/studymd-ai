@@ -64,9 +64,9 @@ The user approved this order and split on 2026-12-24. Code signing of release bi
 - **S-L4:** on Windows, report "access denied" as a permission problem, not as "another program is using the file".
 
 ## PR 5: security, low items
-- **SEC-L1:** the launch secret is single-use and short-lived. A per-launch nonce is accepted once within 60 s, and the long-lived secret is never put in the browser command line or URL.
+- **SEC-L1:** the launch secret is single-use and short-lived. A per-launch nonce is accepted once within 120 s (changed from 60 s in review: a cold browser start can take over a minute), and the long-lived secret is never put in the browser command line or URL.
 - **SEC-L2:** the "already running" check is a challenge-response keyed on the secret in `instance.json`, not just a JSON health answer.
-- **SEC-L3:** the session cookie value is separate from the API token and is exchanged only at `/api/session`.
+- **SEC-L3:** the session cookie value is separate from the API token. The page trades the one-time launch code at `POST /api/session` for the token (kept per tab in sessionStorage); the cookie alone never gives out the token and only lets note images and plugin files load.
 - **SEC-L4:** `MTL_DEV` is honoured only in debug builds.
 - **SEC-L5:** `npm ci --ignore-scripts` everywhere in CI and release. If esbuild needs its binary, use the package's documented no-script path, and prove it with the build.
 
