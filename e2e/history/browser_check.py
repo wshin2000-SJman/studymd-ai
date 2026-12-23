@@ -108,9 +108,14 @@ def main() -> int:
         page.get_by_test_id("trash-empty").click()
         time.sleep(0.5)
         assert trash_entries(), "emptied although the user cancelled"
+        assert os.path.isdir(os.path.join(NOTES, ".history", "other.md")), "the delete kept a copy"
         page.once("dialog", lambda d: d.accept())
         page.get_by_test_id("trash-empty").click()
         wait_for(lambda: not trash_entries(), 10, "trash emptied")
+        # Its earlier versions go with it (no note lives at that path).
+        wait_for(lambda: not os.path.exists(os.path.join(NOTES, ".history", "other.md")), 10,
+                 "history of a deleted-for-good note removed")
+        assert copies("hist.md"), "history of a live note stays"
         wait_for(lambda: page.get_by_text("휴지통이 비어 있어요.").count() == 1, 5, "empty list shown")
         print("ok: empty trash")
 
