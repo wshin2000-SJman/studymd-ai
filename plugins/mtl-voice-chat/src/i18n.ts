@@ -10,6 +10,7 @@ const S = {
     cut: ' (중간에 끊음)',
     summary: '요약 정리',
     summaryFailed: '요약을 만들지 못했습니다.',
+    noteMoved: '노트가 다른 곳에서 바뀌어 새 노트에 이어서 저장합니다.',
     unsupported: '이 브라우저에서는 음성 대화를 쓸 수 없습니다.',
   },
   en: {
@@ -21,6 +22,7 @@ const S = {
     cut: ' (cut off)',
     summary: 'Summary',
     summaryFailed: "Couldn't make the summary.",
+    noteMoved: 'The note was changed elsewhere, so the chat continues in a new note.',
     unsupported: "Voice chat doesn't work in this browser.",
   },
 } as const;
