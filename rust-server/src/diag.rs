@@ -108,10 +108,11 @@ pub fn diagnostic_text(state: &AppState) -> String {
     mask_run_secrets(state, &applog::redact(&out))
 }
 
-/// This run's session token and launch secret, masked even if they were never registered.
+/// This run's session token, cookie value and instance secret, masked even if they were never
+/// registered.
 fn mask_run_secrets(state: &AppState, text: &str) -> String {
     let mut out = text.to_string();
-    for secret in [&state.session_token, &state.launch_secret] {
+    for secret in [&state.session_token, &state.cookie_secret, &state.instance_secret] {
         if !secret.is_empty() {
             out = out.replace(secret.as_str(), "[hidden]");
         }

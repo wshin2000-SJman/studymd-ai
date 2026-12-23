@@ -78,6 +78,7 @@ const SECRET_FIELDS: &[&str] = &[
     "refresh_token",
     "session_token",
     "launch_secret",
+    "instance_secret",
     "mtl_session",
     "authorization",
     "password",
