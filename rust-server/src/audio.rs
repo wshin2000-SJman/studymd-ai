@@ -1,5 +1,19 @@
 //! Audio helpers for the voice relay: WAV header, base64, multipart body.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::llm::{err_resp, http_error_message, pinned_client, read_body_limited, validate_base_async, ValidatedBase};
+use crate::AppState;
+
 /// Wrap raw 16-bit PCM in a 44-byte WAV (RIFF) header.
 pub(crate) fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = pcm.len() as u32;
@@ -37,6 +51,8 @@ pub(crate) fn b64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Lenient decoder: whitespace and any '=' are skipped (padding is not required or checked)
+/// and leftover trailing bits are dropped. Only characters outside the alphabet give None.
 pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3 + 3);
     let (mut acc, mut bits) = (0u32, 0u32);
@@ -61,6 +77,8 @@ pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Builds a multipart/form-data body. Field names, file name and mime are written as-is,
+/// NOT escaped: callers must pass validated values (no CR, LF or quotes).
 pub(crate) fn multipart_body(
     boundary: &str,
     fields: &[(&str, &str)],
@@ -89,28 +107,16 @@ pub(crate) fn multipart_body(
 // Relay routes: browser audio <-> OpenAI / Gemini / user-set OpenAI-compatible server
 // ---------------------------------------------------------------------------
 
-use std::sync::Arc;
-use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde::Deserialize;
-use serde_json::{json, Value};
-
-use crate::llm::{err_resp, http_error_message, pinned_client, read_body_limited, validate_base_async, ValidatedBase};
-use crate::AppState;
-
-// Default models and voices. Source: provider docs as known in mid-2026; they MUST be
-// re-checked against the December 2026 docs (model names change often). Users can override
-// them in Settings (voice.stt_model / voice.tts_model / voice.voice).
-const OPENAI_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+// Default models and voices. Sources: developers.openai.com (audio transcriptions reference,
+// text-to-speech guide) and ai.google.dev/gemini-api/docs/speech-generation, checked 2026-12-23.
+// Users can override them in Settings (voice.stt_model / voice.tts_model / voice.voice).
+// `speed` may be ignored by gpt-4o-mini-tts (OpenAI) and is not sent to Gemini.
+const OPENAI_STT_MODEL: &str = "gpt-transcribe";
 const OPENAI_TTS_MODEL: &str = "gpt-4o-mini-tts";
 const OPENAI_VOICE: &str = "alloy";
-const GEMINI_STT_MODEL: &str = "gemini-2.5-flash";
-const GEMINI_TTS_MODEL: &str = "gemini-2.5-flash-preview-tts";
+const GEMINI_STT_MODEL: &str = "gemini-3.8-flash";
+const GEMINI_TTS_MODEL: &str = "gemini-3.8-flash-tts";
 const GEMINI_VOICE: &str = "Kore";
 /// Local servers have no known defaults; these are what most OpenAI-compatible servers accept.
 const LOCAL_STT_MODEL: &str = "whisper-1";
@@ -254,25 +260,30 @@ async fn call_upstream(
     label: &'static str,
     limit: usize,
 ) -> Result<Vec<u8>, Response> {
-    let resp = builder.timeout(UPSTREAM_TIMEOUT).send().await.map_err(|e| {
-        let msg = if e.is_timeout() {
-            crate::tr!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "{label} isn't responding. Please try again in a moment.")
-        } else {
-            crate::tr!("{label} 서버에 연결할 수 없습니다.", "Can't connect to {label}.")
-        };
-        err_resp(StatusCode::BAD_GATEWAY, msg)
-    })?;
+    let deadline = tokio::time::Instant::now() + UPSTREAM_TIMEOUT;
+    let timed_out = || {
+        err_resp(
+            StatusCode::BAD_GATEWAY,
+            crate::tr!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "{label} isn't responding. Please try again in a moment."),
+        )
+    };
+    let resp = tokio::time::timeout_at(deadline, builder.send())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|e| {
+            let msg = if e.is_timeout() {
+                crate::tr!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "{label} isn't responding. Please try again in a moment.")
+            } else {
+                crate::tr!("{label} 서버에 연결할 수 없습니다.", "Can't connect to {label}.")
+            };
+            err_resp(StatusCode::BAD_GATEWAY, msg)
+        })?;
     if !resp.status().is_success() {
         return Err(err_resp(StatusCode::BAD_GATEWAY, http_error_message(resp).await));
     }
-    let body = tokio::time::timeout(UPSTREAM_TIMEOUT, read_body_limited(resp, limit + 1))
+    let body = tokio::time::timeout_at(deadline, read_body_limited(resp, limit + 1))
         .await
-        .map_err(|_| {
-            err_resp(
-                StatusCode::BAD_GATEWAY,
-                crate::tr!("{label} 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.", "{label} isn't responding. Please try again in a moment."),
-            )
-        })?;
+        .map_err(|_| timed_out())?;
     if body.len() > limit {
         return Err(err_resp(
             StatusCode::BAD_GATEWAY,
@@ -347,11 +358,23 @@ fn gemini_tts_wav(v: &Value) -> Option<Vec<u8>> {
 
 // --- handlers ---
 
-pub async fn transcribe(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn transcribe(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     let ctx = match resolve(&state).await {
         Ok(c) => c,
         Err(r) => return r,
     };
+    let ctype = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ctype != "audio/wav" && ctype != "audio/x-wav" {
+        return err_resp(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            crate::i18n::tr("WAV 녹음만 보낼 수 있습니다.", "Only WAV recordings can be sent."),
+        );
+    }
     if body.len() > MAX_WAV_BYTES {
         return err_resp(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -413,10 +436,17 @@ pub struct SpeakBody {
     text: String,
 }
 
-pub async fn speak(State(state): State<Arc<AppState>>, Json(req): Json<SpeakBody>) -> Response {
+pub async fn speak(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    // The plugin gate comes first: with the plugin off the answer is 404 whatever the body is.
     let ctx = match resolve(&state).await {
         Ok(c) => c,
         Err(r) => return r,
+    };
+    let Ok(req) = serde_json::from_slice::<SpeakBody>(&body) else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            crate::i18n::tr("요청 내용이 올바르지 않습니다.", "The request isn't valid."),
+        );
     };
     let n = req.text.chars().count();
     if req.text.trim().is_empty() || n > MAX_TEXT_CHARS {
@@ -442,7 +472,7 @@ pub async fn speak(State(state): State<Arc<AppState>>, Json(req): Json<SpeakBody
                 Err(r) => return r,
             };
             match serde_json::from_slice::<Value>(&raw).ok().and_then(|v| gemini_tts_wav(&v)) {
-                Some(w) if w.len() <= MAX_TTS_REPLY + 44 => (w, "audio/wav"),
+                Some(w) => (w, "audio/wav"),
                 _ => return bad_reply(),
             }
         }
@@ -521,6 +551,7 @@ mod tests {
         ));
         assert!(contains(&b, b"filename=\"a.wav\""));
         assert!(contains(&b, b"Content-Type: audio/wav"));
+        assert!(contains(&b, b"\r\n\r\nxyz\r\n--B--\r\n"));
         assert!(b.ends_with(b"--B--\r\n"));
     }
     #[test]

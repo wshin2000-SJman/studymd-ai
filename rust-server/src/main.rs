@@ -1474,7 +1474,8 @@ mod tests {
                     Response::new(Body::from("ID3"))
                 }
             }
-        });
+        })
+        .layer(DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1486,6 +1487,26 @@ mod tests {
             r#"{{"voice":{{"engine":"{engine}","voice":"","speed":1.0,"local_base":"{base}","stt_model":"","tts_model":"","barge_in":true}}}}"#
         );
         assert_eq!(put_settings(t, &body).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn transcribe_requires_wav_content_type_after_gate() {
+        let t = TmpDir::new();
+        let no_ct = || authed(Method::POST, "/api/audio/transcribe");
+        // plugin off: 404 even with a wrong type
+        let r = send(&t, no_ct().header(header::CONTENT_TYPE, "text/plain").body(Body::from("x")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, _seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        let r = send(&t, no_ct().header(header::CONTENT_TYPE, "text/plain").body(Body::from("x")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let r = send(&t, no_ct().body(Body::from("x")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        for ct in ["audio/wav; codecs=1", "audio/x-wav"] {
+            let r = send(&t, no_ct().header(header::CONTENT_TYPE, ct).body(Body::from("x")).unwrap()).await;
+            assert_eq!(r.status(), StatusCode::OK, "{ct}");
+        }
     }
 
     fn wav_req(len: usize) -> axum::http::Request<Body> {
@@ -1500,6 +1521,9 @@ mod tests {
         let t = TmpDir::new();
         assert_eq!(send(&t, wav_req(10)).await.status(), StatusCode::NOT_FOUND);
         let r = send(&t, json_req(Method::POST, "/api/audio/speak", r#"{"text":"hi"}"#)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // Bad body and no content type: still 404 (the gate comes first).
+        let r = send(&t, authed(Method::POST, "/api/audio/speak").body(Body::from("not json")).unwrap()).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
@@ -1528,8 +1552,7 @@ mod tests {
         let (base, _seen) = fake_upstream().await;
         use_voice(&t, "local", &base).await;
         assert_eq!(send(&t, wav_req(4 * 1024 * 1024 + 1)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        // Exactly 4 MB passes our own check (the fake upstream may refuse a body that large).
-        assert_ne!(send(&t, wav_req(4 * 1024 * 1024)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(send(&t, wav_req(4 * 1024 * 1024)).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
