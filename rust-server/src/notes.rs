@@ -28,14 +28,9 @@ pub(crate) fn non_utf8_msg() -> &'static str {
         "This file isn't UTF-8, so it can't be opened. Re-save it as UTF-8 in Notepad or another editor.",
     )
 }
-const RESERVED_TOP: &[&str] = &[
-    "node_modules",
-    "__pycache__",
-    "assets",
-    "folders",
-    "stats",
-    "search",
-];
+/// Top-level names the app keeps for itself (images live in `assets`; the others are hidden
+/// tool folders). Notes reach the server as `?path=` (S-M2), so no folder name can shadow a route.
+const RESERVED_TOP: &[&str] = &["node_modules", "__pycache__", "assets"];
 const WIN_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -119,6 +114,8 @@ pub struct UpdateNoteRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct ReadNoteQuery {
+    /// The note's path inside the notes folder (`/api/note?path=…`).
+    pub path: String,
     /// `meta=1`: only the time, hash and read-only flag (re-checking an open note).
     #[serde(default)]
     pub meta: Option<String>,
@@ -163,8 +160,16 @@ pub struct CreateFolderRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteFolderQuery {
+    pub path: String,
     #[serde(default)]
     pub recursive: bool,
+}
+
+/// `?path=…` of `/api/note`: a note path in the query, never in the route, so no note or folder
+/// name (`Stats/`, `folders/`, `x/rename`, `?`, `#`, `%`) can be mistaken for another route (S-M2).
+#[derive(Debug, Deserialize)]
+pub struct NotePathQuery {
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -439,8 +444,28 @@ fn is_read_only(meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Which rules a path must meet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Names {
+    /// A name the app creates (new note or folder, rename target): the strict rules that work on
+    /// every system, so notes still open after syncing to Windows.
+    New,
+    /// A note or folder that is already on the disk (open, save, rename source, delete, restore).
+    /// On macOS and Linux any name the disk allows is fine (`?`, `:`, `CON`, a trailing dot or
+    /// space, S-M2); it must still stay inside the notes folder and out of hidden folders.
+    /// Windows keeps the strict rules: such names can't exist there, and `a:b` would name an
+    /// alternate data stream.
+    Existing,
+}
+
 fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
-    let normalized = raw_path.trim().replace('\\', "/");
+    validate_segments_as(raw_path, Names::New)
+}
+
+fn validate_segments_as(raw_path: &str, names: Names) -> Result<Vec<String>, Response> {
+    let loose = names == Names::Existing && !cfg!(windows);
+    // An existing name is taken as it is (a name may start or end with a space on the disk).
+    let normalized = if loose { raw_path.to_string() } else { raw_path.trim().replace('\\', "/") };
     let parts: Vec<String> = normalized
         .split('/')
         .filter(|s| !s.is_empty())
@@ -468,6 +493,12 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
                 crate::tr!("파일 또는 폴더 이름은 마침표(.)로 시작할 수 없습니다.", "File and folder names can't start with a period (.)."),
             ));
         }
+        if loose {
+            if seg.chars().any(|c| c == '\0') {
+                return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("잘못된 파일 경로입니다.", "Invalid file path.")));
+            }
+            continue;
+        }
         if seg
             .chars()
             .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32)
@@ -494,8 +525,18 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
     Ok(parts)
 }
 
+/// A note the app creates (strict names, see `Names::New`).
 pub(crate) fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
-    let mut parts = validate_segments(note_path)?;
+    resolve_note_path_as(note_path, root, Names::New)
+}
+
+/// A note that is already on the disk (see `Names::Existing`).
+pub(crate) fn resolve_existing_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
+    resolve_note_path_as(note_path, root, Names::Existing)
+}
+
+fn resolve_note_path_as(note_path: &str, root: &Path, names: Names) -> Result<PathBuf, Response> {
+    let mut parts = validate_segments_as(note_path, names)?;
     if let Some(last) = parts.last_mut() {
         if !last.to_lowercase().ends_with(".md") {
             last.push_str(".md");
@@ -516,8 +557,32 @@ pub(crate) fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<Pat
     Ok(probe)
 }
 
+/// A rename target: the new file name follows the strict rules (`Names::New`), but it may sit in
+/// a folder that already exists under an awkward name (`dir /`, `Q&A:`).
+pub(crate) fn resolve_rename_target(new_name: &str, root: &Path) -> Result<PathBuf, Response> {
+    let strict = resolve_safe_note_path(new_name, root);
+    if strict.is_ok() {
+        return strict;
+    }
+    if let Some((parent, file)) = new_name.rsplit_once('/') {
+        if resolve_existing_folder_path(parent, root).is_ok_and(|d| d.is_dir()) {
+            validate_segments(file)?;
+            return resolve_existing_note_path(new_name, root);
+        }
+    }
+    strict
+}
+
 pub(crate) fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
-    let parts = validate_segments(folder_path)?;
+    resolve_folder_path_as(folder_path, root, Names::New)
+}
+
+pub(crate) fn resolve_existing_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
+    resolve_folder_path_as(folder_path, root, Names::Existing)
+}
+
+fn resolve_folder_path_as(folder_path: &str, root: &Path, names: Names) -> Result<PathBuf, Response> {
+    let parts = validate_segments_as(folder_path, names)?;
     if parts.len() > MAX_SCAN_DEPTH {
         return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("폴더 깊이가 최대 허용치를 초과했습니다.", "The folder nesting exceeds the maximum allowed depth.")));
     }
@@ -868,20 +933,16 @@ pub(crate) fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathB
     Ok(dest)
 }
 
-pub async fn delete_folder(
-    State(state): State<Arc<AppState>>,
-    AxumPath(folder_path): AxumPath<String>,
-    Query(q): Query<DeleteFolderQuery>,
-) -> Response {
+pub async fn delete_folder(State(state): State<Arc<AppState>>, Query(q): Query<DeleteFolderQuery>) -> Response {
     let root = match notes_root_for_write(&state) {
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || delete_folder_at(&root, folder_path, q.recursive)).await
+    blocking(move || delete_folder_at(&root, q.path, q.recursive)).await
 }
 
 fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Response {
-    let target = match resolve_safe_folder_path(&folder_path, root) {
+    let target = match resolve_existing_folder_path(&folder_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1146,12 +1207,9 @@ pub(crate) async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> R
     })
 }
 
-pub async fn read_note(
-    State(state): State<Arc<AppState>>,
-    AxumPath(note_path): AxumPath<String>,
-    Query(q): Query<ReadNoteQuery>,
-) -> Response {
+pub async fn read_note(State(state): State<Arc<AppState>>, Query(q): Query<ReadNoteQuery>) -> Response {
     let root = get_notes_root(&state);
+    let note_path = q.path;
     let meta_only = matches!(q.meta.as_deref(), Some("1") | Some("true"));
     blocking(move || {
         if meta_only {
@@ -1165,7 +1223,7 @@ pub async fn read_note(
 
 /// Time, hash and read-only flag of a note, without its text (re-checking an open note).
 fn read_note_meta_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1194,7 +1252,7 @@ fn read_note_meta_at(root: &Path, note_path: String) -> Response {
 }
 
 fn read_note_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1278,7 +1336,7 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
 
 pub async fn update_note(
     State(state): State<Arc<AppState>>,
-    AxumPath(note_path): AxumPath<String>,
+    Query(NotePathQuery { path: note_path }): Query<NotePathQuery>,
     Json(req): Json<UpdateNoteRequest>,
 ) -> Response {
     let root = match notes_root_for_write(&state) {
@@ -1289,7 +1347,7 @@ pub async fn update_note(
 }
 
 fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1414,7 +1472,7 @@ pub async fn list_history(State(state): State<Arc<AppState>>, Query(q): Query<Hi
 }
 
 fn list_history_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1435,7 +1493,7 @@ pub async fn read_version(State(state): State<Arc<AppState>>, Query(q): Query<Hi
 }
 
 fn read_version_at(root: &Path, note_path: String, id: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1467,7 +1525,7 @@ fn restore_version_at(root: &Path, req: RestoreRequest) -> Response {
             return root_changed_resp();
         }
     }
-    let target = match resolve_safe_note_path(&req.path, root) {
+    let target = match resolve_existing_note_path(&req.path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1565,7 +1623,7 @@ fn snapshot_note_at(root: &Path, req: SnapshotRequest) -> Response {
                 .into_response();
         }
     }
-    let target = match resolve_safe_note_path(&req.path, root) {
+    let target = match resolve_existing_note_path(&req.path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1589,18 +1647,14 @@ pub(crate) static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub async fn rename_note(
     State(state): State<Arc<AppState>>,
-    AxumPath(raw_path): AxumPath<String>,
+    Query(NotePathQuery { path: note_path }): Query<NotePathQuery>,
     Json(req): Json<RenameNoteRequest>,
 ) -> Response {
     let root = match notes_root_for_write(&state) {
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || {
-        let note_path = raw_path.strip_suffix("/rename").unwrap_or(&raw_path);
-        rename_note_at(&root, note_path, req.new_name)
-    })
-    .await
+    blocking(move || rename_note_at(&root, &note_path, req.new_name)).await
 }
 
 /// Where the note ended up when a two-step rename could not finish or be undone.
@@ -1682,14 +1736,14 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
     // A rename moves the note's history: never at the same time as a save or the trash's
     // history removal.
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let src = match resolve_safe_note_path(note_path, root) {
+    let src = match resolve_existing_note_path(note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
     if !src.is_file() {
         return err_resp(StatusCode::NOT_FOUND, crate::tr!("원본 노트를 찾을 수 없습니다.", "The original note wasn't found."));
     }
-    let dst = match resolve_safe_note_path(&new_name, root) {
+    let dst = match resolve_rename_target(&new_name, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1812,7 +1866,7 @@ fn finish_link_rename(
 
 pub async fn delete_note(
     State(state): State<Arc<AppState>>,
-    AxumPath(note_path): AxumPath<String>,
+    Query(NotePathQuery { path: note_path }): Query<NotePathQuery>,
 ) -> Response {
     let root = match notes_root_for_write(&state) {
         Ok(r) => r,
@@ -1822,7 +1876,7 @@ pub async fn delete_note(
 }
 
 fn delete_note_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1879,6 +1933,34 @@ mod tests {
         assert!(validate_segments("CON").is_err());
         let deep = vec!["d"; MAX_SCAN_DEPTH + 2].join("/");
         assert!(validate_segments(&deep).is_err());
+    }
+
+    // S-M2: existing names follow the disk's rules (except on Windows); new names stay strict.
+    #[test]
+    fn existing_names_are_looser_than_new_ones() {
+        for awkward in ["a:b", "why?", "CON", "dir /x", "end.", " lead", "Stats/x", "search", "folders/y"] {
+            assert_eq!(validate_segments_as(awkward, Names::Existing).is_ok(), !cfg!(windows) || awkward.starts_with("Stats") || awkward == "search" || awkward.starts_with("folders"), "{awkward:?}");
+        }
+        for awkward in ["a:b", "why?", "CON", "dir /x", "end."] {
+            assert!(validate_segments_as(awkward, Names::New).is_err(), "{awkward:?}");
+        }
+        for route_like in ["Stats/x", "stats", "search", "folders/y"] {
+            assert!(validate_segments_as(route_like, Names::New).is_ok(), "{route_like:?}");
+        }
+        for never in ["../x", "a/../b", ".trash/x", ".history/x", "assets/x", "node_modules/x", "a\0b", ""] {
+            assert!(validate_segments_as(never, Names::Existing).is_err(), "{never:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_target_may_sit_in_an_awkward_folder() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join("Q&A: x")).unwrap();
+        assert!(resolve_rename_target("Q&A: x/new.md", r.p()).is_ok());
+        assert!(resolve_rename_target("Q&A: x/new?.md", r.p()).is_err());
+        assert!(resolve_rename_target("missing: y/new.md", r.p()).is_err());
+        assert!(resolve_rename_target("plain/new.md", r.p()).is_ok());
     }
 
     #[test]

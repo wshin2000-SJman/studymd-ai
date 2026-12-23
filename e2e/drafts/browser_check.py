@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import urllib.parse
 import sys
 import time
 
@@ -38,7 +39,7 @@ def copies(rel):
 
 def block_saves(target, name):
     """Saves of `name` fail (no answer), as if the server were stuck or gone."""
-    pattern = re.compile(r".*/api/notes/" + re.escape(name) + r"$")
+    pattern = re.compile(r".*/api/note\?path=" + re.escape(urllib.parse.quote(name, safe="-_.!~*'()")) + r"$")
 
     def handle(route):
         if route.request.method == "PUT":

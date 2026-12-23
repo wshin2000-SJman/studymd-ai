@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder, listHistory, getHistoryVersion, restoreHistoryVersion, listTrash, restoreTrashItem, deleteTrashItem, emptyTrash, renameNote, deleteNote, setHistoryWarningHandler, resetHistoryWarningForTest } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder, listHistory, getHistoryVersion, restoreHistoryVersion, listTrash, restoreTrashItem, deleteTrashItem, emptyTrash, renameNote, deleteNote, deleteFolder, setHistoryWarningHandler, resetHistoryWarningForTest } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -384,7 +384,7 @@ test('saveNote sends the base hash and the notes folder id', async () => {
   const saved = await saveNote('sub/a b.md', 'x', { baseMtime: 1, baseHash: 'h1', rootId: 'r1' });
   assert.equal(saved.hash, 'h2');
   assert.deepEqual(sent, {
-    url: '/api/notes/sub/a%20b.md',
+    url: '/api/note?path=sub%2Fa%20b.md',
     body: { content: 'x', base_mtime: 1, base_hash: 'h1', root_id: 'r1' },
   });
 });
@@ -403,7 +403,7 @@ test('snapshotNote posts the text to keep; getNoteMeta asks for meta only', asyn
   assert.equal(calls[0].url, '/api/history/snapshot');
   assert.equal(calls[0].method, 'POST');
   assert.deepEqual(JSON.parse(calls[0].body!), { path: 'a.md', content: 'unsaved', root_id: 'r' });
-  assert.equal(calls[1].url, '/api/notes/a.md?meta=1');
+  assert.equal(calls[1].url, '/api/note?path=a.md&meta=1');
 });
 
 test('a failed snapshot is an error (the app then keeps the text instead of reloading)', async () => {
@@ -568,4 +568,31 @@ test('drafts: a closing page sends small drafts with keepalive and the token, bi
   assert.equal(new Headers(sent[0].headers).get('X-StudyMD-Token'), 'tok');
   assert.equal(putDraftKeepalive({ rootId: 'r1', path: 'n.md', text: 'x'.repeat(KEEPALIVE_MAX_BYTES), savedAt: 1 }), false);
   assert.equal(sent.length, 1);
+});
+
+// S-M2: a note path always goes in `?path=`, so `Stats/x.md`, `folders/y.md` or `왜?.md` never
+// look like another route, and `?`, `#`, `%`, `&` reach the server unchanged.
+test('note calls put the path in the query, encoded', async () => {
+  const seen: { url: string; method: string }[] = [];
+  mockFetch(async (url, init) => {
+    seen.push({ url, method: init.method ?? 'GET' });
+    return Response.json({ path: 'x', name: 'x', content: '', updated_at: '', moved_to_trash: true });
+  });
+  const name = 'Stats/왜 그럴까? #1 100% a&b.md';
+  await getNote(name);
+  await getNoteMeta(name);
+  await saveNote(name, 'x');
+  await renameNote(name, 'new.md');
+  await deleteNote(name);
+  await deleteFolder('folders/Q&A: x', true);
+  const q = encodeURIComponent(name);
+  assert.deepEqual(seen, [
+    { url: `/api/note?path=${q}`, method: 'GET' },
+    { url: `/api/note?path=${q}&meta=1`, method: 'GET' },
+    { url: `/api/note?path=${q}`, method: 'PUT' },
+    { url: `/api/note?path=${q}`, method: 'PATCH' },
+    { url: `/api/note?path=${q}`, method: 'DELETE' },
+    { url: `/api/notes/folders?path=${encodeURIComponent('folders/Q&A: x')}&recursive=true`, method: 'DELETE' },
+  ]);
+  assert.equal(new URL(seen[0].url, 'http://x').searchParams.get('path'), name);
 });

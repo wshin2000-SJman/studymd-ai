@@ -845,8 +845,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/stats", get(notes::get_library_stats))
         .route("/api/notes/links", get(links::get_note_links))
         .route("/api/notes/search", get(notes::search_notes))
-        .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder))
-        .route("/api/notes/folders/*path", delete(notes::delete_folder))
+        .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder).delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
         .route("/api/notes/assets/:filename", get(notes::get_asset))
         .route("/api/history", get(notes::list_history))
@@ -860,12 +859,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/trash/delete", post(trash::delete_item))
         .route("/api/trash/empty", post(trash::empty_trash))
         .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
+        // A note's path goes in `?path=`, never in the route (S-M2).
         .route(
-            "/api/notes/*path",
-            get(notes::read_note)
-                .put(notes::update_note)
-                .patch(notes::rename_note)
-                .delete(notes::delete_note),
+            "/api/note",
+            get(notes::read_note).put(notes::update_note).patch(notes::rename_note).delete(notes::delete_note),
         )
         .fallback(serve_spa)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1818,6 +1815,106 @@ mod tests {
         assert_eq!(folders, serde_json::json!([]));
     }
 
+    // S-M2: names that are fine on the disk (Mac, Linux) but not ones the app would create, and
+    // top-level folders named like API routes, can be opened, saved, renamed, deleted and restored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn awkward_names_open_save_rename_and_delete() {
+        let t = TmpDir::new();
+        let notes = t.0.join("notes");
+        for dir in ["Stats", "stats", "folders", "Search", "assets-not", "dir "] {
+            let _ = std::fs::create_dir_all(notes.join(dir));
+        }
+        let names = [
+            "왜 그럴까?.md",
+            "Q&A: networking.md",
+            "a*b \"c\" <d> |e.md",
+            "CON.md",
+            "aux.txt.md",
+            "Stats/x.md",
+            "stats/y.md",
+            "stats.md",
+            "folders/z.md",
+            "folders.md",
+            "Search/w.md",
+            "search.md",
+            "dir /v.md",
+            "ends with dot..md",
+            "100% #1 + more.md",
+        ];
+        let app = build_app(test_state(&t));
+        let q = |p: &str| url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>();
+        for (i, name) in names.iter().enumerate() {
+            if notes.join(name).exists() {
+                continue; // "stats/y.md" and "Stats/x.md" share a folder on a case-blind disk
+            }
+            std::fs::write(notes.join(name), format!("text {i}")).unwrap();
+            let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}", q(name))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "open {name}");
+            let v = body_json(r).await;
+            assert_eq!(v["content"], format!("text {i}"), "{name}");
+            assert_eq!(v["path"], *name);
+            let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}&meta=1", q(name))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "meta {name}");
+            let r = app
+                .clone()
+                .oneshot(json_req(Method::PUT, &format!("/api/note?path={}", q(name)), &serde_json::json!({ "content": "saved" }).to_string()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "save {name}");
+            assert_eq!(std::fs::read_to_string(notes.join(name)).unwrap(), "saved");
+            let new_name = format!("renamed-{i}.md");
+            let r = app
+                .clone()
+                .oneshot(json_req(Method::PATCH, &format!("/api/note?path={}", q(name)), &serde_json::json!({ "new_name": new_name }).to_string()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "rename {name}");
+            assert!(!notes.join(name).exists() && notes.join(&new_name).is_file(), "{name}");
+            // Back to the old place to delete it under its awkward name.
+            std::fs::rename(notes.join(&new_name), notes.join(name)).unwrap();
+            let r = app.clone().oneshot(authed(Method::DELETE, &format!("/api/note?path={}", q(name))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "delete {name}");
+            assert!(!notes.join(name).exists(), "{name}");
+        }
+        // Every deleted note can be restored from the trash to its own name.
+        let items = body_json(app.clone().oneshot(authed(Method::GET, "/api/trash").body(Body::empty()).unwrap()).await.unwrap()).await;
+        for item in items["items"].as_array().unwrap() {
+            let id = item["id"].as_str().unwrap();
+            let r = app.clone().oneshot(json_req(Method::POST, "/api/trash/restore", &serde_json::json!({ "id": id }).to_string())).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "restore {id}");
+        }
+        assert!(notes.join("Q&A: networking.md").is_file());
+        assert!(notes.join("왜 그럴까?.md").is_file());
+        // A top-level folder named like a route can be deleted (to the trash) too.
+        let r = app.clone().oneshot(authed(Method::DELETE, "/api/notes/folders?path=Search&recursive=true").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!notes.join("Search").exists());
+        // The fixed routes still answer.
+        let r = app.clone().oneshot(authed(Method::GET, "/api/notes/stats").body(Body::empty()).unwrap()).await.unwrap();
+        assert!(body_json(r).await["total_notes"].as_u64().unwrap() > 0);
+        // New names keep the strict, works-everywhere rules, but Stats/ is fine now.
+        let create = |name: &str| json_req(Method::POST, "/api/notes", &serde_json::json!({ "name": name }).to_string());
+        for bad in ["new?.md", "a:b.md", "NUL.md", "x|y.md"] {
+            assert_eq!(app.clone().oneshot(create(bad)).await.unwrap().status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(app.clone().oneshot(create("Stats/new.md")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(app.clone().oneshot(create("folders.md")).await.unwrap().status(), StatusCode::CONFLICT, "exists already");
+        // Renaming to an awkward name is refused; the note stays.
+        let r = app
+            .clone()
+            .oneshot(json_req(Method::PATCH, "/api/note?path=Stats%2Fnew.md", &serde_json::json!({ "new_name": "why?.md" }).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(notes.join("Stats/new.md").is_file());
+        // Hidden folders stay closed.
+        for hidden in [".trash/x.md", ".history/x.md", "../x.md", "assets/x.md", "a/../../x.md"] {
+            let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}", q(hidden))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{hidden}");
+        }
+    }
+
     // PR 2: earlier versions and the trash are reachable through the API (and need the token).
     #[tokio::test]
     async fn history_and_trash_routes() {
@@ -1827,7 +1924,7 @@ mod tests {
         std::fs::write(notes.join("n.md"), "v0").unwrap();
         let app = build_app(test_state(&t));
         let call = |m: Method, uri: &str, body: serde_json::Value| json_req(m, uri, &body.to_string());
-        let r = app.clone().oneshot(call(Method::PUT, "/api/notes/n.md", serde_json::json!({ "content": "v1" }))).await.unwrap();
+        let r = app.clone().oneshot(call(Method::PUT, "/api/note?path=n.md", serde_json::json!({ "content": "v1" }))).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let list = body_json(app.clone().oneshot(authed(Method::GET, "/api/history?path=n.md").body(Body::empty()).unwrap()).await.unwrap()).await;
         let id = list["versions"][0]["id"].as_str().unwrap().to_string();
@@ -1837,7 +1934,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(std::fs::read_to_string(notes.join("n.md")).unwrap(), "v0");
 
-        let r = app.clone().oneshot(authed(Method::DELETE, "/api/notes/n.md").body(Body::empty()).unwrap()).await.unwrap();
+        let r = app.clone().oneshot(authed(Method::DELETE, "/api/note?path=n.md").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let items = body_json(app.clone().oneshot(authed(Method::GET, "/api/trash").body(Body::empty()).unwrap()).await.unwrap()).await;
         assert_eq!(items["items"][0]["original_path"], "n.md");
