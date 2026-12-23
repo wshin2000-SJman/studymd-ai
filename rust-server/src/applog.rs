@@ -10,7 +10,7 @@
 //! - Never panics and never blocks for long: a failed write falls back to stderr.
 //! - Also written to stderr (nowhere on Windows release, which has no console).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,32 @@ pub fn register_secret(s: &str) {
     }
 }
 
+/// One-time values (launch codes) registered last, oldest first. Only the last
+/// [`ONE_TIME_KEPT`] stay masked by value, so the list does not grow with every start; older
+/// codes are used up or expired anyway (and `launch=` values are masked by field name too).
+static ONE_TIME: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const ONE_TIME_KEPT: usize = 16;
+
+/// Like [`register_secret`], for values that stop working soon (launch codes).
+pub fn register_one_time_secret(s: &str) {
+    let s = s.trim();
+    if s.chars().count() < 8 {
+        return;
+    }
+    let mut q = ONE_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = SECRETS.write().unwrap_or_else(|p| p.into_inner());
+    if g.contains(s) {
+        return; // already masked (maybe as a long-lived secret): leave it
+    }
+    g.insert(s.to_string());
+    q.push_back(s.to_string());
+    while q.len() > ONE_TIME_KEPT {
+        if let Some(old) = q.pop_front() {
+            g.remove(&old);
+        }
+    }
+}
+
 /// Key prefixes of the usual AI providers (OpenAI, Anthropic, OpenRouter: `sk-`; Google: `AIza`;
 /// Replicate: `r8_`; …).
 const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "AIza", "gsk_", "xai-", "ghp_", "github_pat_", "hf_", "r8_"];
@@ -78,6 +104,7 @@ const SECRET_FIELDS: &[&str] = &[
     "refresh_token",
     "session_token",
     "launch_secret",
+    "instance_secret",
     "mtl_session",
     "authorization",
     "password",
@@ -909,6 +936,30 @@ mod tests {
             assert!(!r.contains(secret), "{line} -> {r}");
             assert!(r.contains("***"), "{line} -> {r}");
         }
+    }
+
+    #[test]
+    fn one_time_secrets_keep_only_the_last_16() {
+        let codes: Vec<String> = (0..20).map(|i| format!("one-time-test-code-{i:02}-zz")).collect();
+        for c in &codes {
+            register_one_time_secret(c);
+        }
+        // The newest are masked (only the last 8 checked: other tests may register codes meanwhile).
+        for c in &codes[12..] {
+            assert!(!redact(&format!("x {c} y")).contains(c.as_str()), "{c} masked");
+        }
+        let g = SECRETS.read().unwrap();
+        for c in &codes[..4] {
+            assert!(!g.contains(c.as_str()), "{c} dropped from the list");
+        }
+        drop(g);
+        // A long-lived secret registered the normal way is never dropped by one-time values.
+        register_secret("long-lived-test-secret-value");
+        register_one_time_secret("long-lived-test-secret-value");
+        for i in 0..20 {
+            register_one_time_secret(&format!("one-time-test-flush-{i:02}-zz"));
+        }
+        assert!(SECRETS.read().unwrap().contains("long-lived-test-secret-value"));
     }
 
     #[test]

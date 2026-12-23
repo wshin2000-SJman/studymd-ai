@@ -72,6 +72,17 @@ def restart_app():
     return open(relaunch).read().strip()
 
 
+def fresh_link():
+    """A new launch link from the running app (run.sh starts it once more, like a second click on
+    the app icon). Each tab needs its own: a link works once and the token lives per tab."""
+    link = os.path.join(WORK, "link.txt")
+    if os.path.exists(link):
+        os.remove(link)
+    open(os.path.join(WORK, "req-link"), "w").close()
+    wait_for(lambda: os.path.exists(link) and open(link).read().strip(), 60, "fresh link")
+    return open(link).read().strip()
+
+
 def recovery(page):
     dlg = page.get_by_test_id("draft-recovery")
     dlg.wait_for(timeout=15000)
@@ -162,7 +173,7 @@ def main() -> int:
         page = ctx.new_page()
         page.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
         page.on("console", lambda m: console.append(f"[console] {m.type} {m.text}"))
-        page.goto(f"http://127.0.0.1:{port2}/")
+        page.goto(fresh_link())
         try:
             dlg = recovery(page)
         except Exception:
@@ -209,7 +220,7 @@ def main() -> int:
         pump_until(page_a, lambda: server_drafts().get("twotab.md", {}).get("text") == "twotab base + A", 10, "A's draft kept")
         page_b = ctx.new_page()
         page_b.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
-        page_b.goto(f"http://127.0.0.1:{port2}/")
+        page_b.goto(fresh_link())
         # B's start-up scan sees A's unsaved text: "Later" keeps it and closes the dialog.
         recovery(page_b).get_by_test_id("draft-later").click()
         pump_until(page_b, lambda: page_b.get_by_test_id("draft-recovery").count() == 0, 5, "later closes")
@@ -238,7 +249,7 @@ def main() -> int:
         page_a.close()
         page_c = ctx.new_page()
         page_c.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
-        page_c.goto(f"http://127.0.0.1:{port2}/")
+        page_c.goto(fresh_link())
         idb_rows = """() => new Promise((res) => { const r = indexedDB.open('mtl-drafts', 1);
           r.onsuccess = () => { const q = r.result.transaction('drafts').objectStore('drafts').getAll();
           q.onsuccess = () => res(q.result.map(x => [x.path, x.savedAt])); }; r.onerror = () => res([]); })"""

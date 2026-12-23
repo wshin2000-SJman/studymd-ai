@@ -67,8 +67,12 @@ def wait_for(cond, timeout, what):
     raise AssertionError(f"timed out waiting for: {what}")
 
 
+# The session token (the cookie alone is not API auth since SEC-L3); set once the page is open.
+AUTH = {}
+
+
 def put_settings(api, body):
-    r = api.put(f"{ORIGIN}/api/settings", data=json.dumps(body), headers={"Content-Type": "application/json"})
+    r = api.put(f"{ORIGIN}/api/settings", data=json.dumps(body), headers={"Content-Type": "application/json", **AUTH})
     assert r.ok, f"settings: {r.status} {r.text()}"
 
 
@@ -140,8 +144,9 @@ def main() -> int:
         page.goto(LAUNCH)
         page.wait_for_load_state("networkidle")
 
-        # App settings through the API (the page's cookie): fake chat provider. The voice block
-        # stays at its default (OpenAI, no key) for the first-use check below.
+        # App settings through the API (with the page's session token): fake chat provider. The
+        # voice block stays at its default (OpenAI, no key) for the first-use check below.
+        AUTH["X-StudyMD-Token"] = page.evaluate("() => sessionStorage.getItem('mtl_session_token')")
         api = page.request
         put_settings(api, {
             "provider": "custom",
@@ -151,7 +156,7 @@ def main() -> int:
         r = api.post(
             f"{ORIGIN}/api/plugins/install",
             data=json.dumps({"id": "mtl-voice-chat"}),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **AUTH},
         )
         assert r.ok, f"install: {r.status} {r.text()}"
         page.reload()
@@ -279,9 +284,9 @@ def main() -> int:
         page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-settings.png"))
         page.locator("div[data-plugin=mtl-voice-chat]").get_by_role("button", name="저장", exact=True).click()
         page.get_by_text("음성 설정을 저장했습니다.").wait_for(timeout=5000)
-        v = api.get(f"{ORIGIN}/api/settings").json()["voice"]
+        v = api.get(f"{ORIGIN}/api/settings", headers=AUTH).json()["voice"]
         assert v["engine"] == "local" and v["local_base"] == f"http://127.0.0.1:{FAKE}" and v["barge_in"] is True, v
-        cfg = api.get(f"{ORIGIN}/api/plugins/mtl-voice-chat/config").json()
+        cfg = api.get(f"{ORIGIN}/api/plugins/mtl-voice-chat/config", headers=AUTH).json()
         print("plugin config:", cfg)
 
         page.locator("div[data-plugin=mtl-voice-chat] [data-role=open-note]").click()
@@ -320,6 +325,9 @@ def main() -> int:
         wait_for(lambda: panel_state() == "ended", 30, "second chat ended")
         assert len(note_files()) == 1, "a chat with no speech makes no note"
 
+        # A launch link works only once (SEC-L1): the second browser below reuses this
+        # window's file cookie and its token (sessionStorage, like a reopened tab) instead.
+        saved_session = ctx.storage_state()
         browser.close()
 
         if BROWSER == "chromium":
@@ -327,14 +335,15 @@ def main() -> int:
             # Headless Chromium cannot show the permission prompt (it fails with NotSupportedError),
             # so the refusal a real browser gives (NotAllowedError) is simulated in the page.
             b2 = p.chromium.launch(args=["--use-fake-device-for-media-stream"])
-            c2 = b2.new_context(locale="ko-KR", timezone_id="Asia/Seoul")
+            c2 = b2.new_context(locale="ko-KR", timezone_id="Asia/Seoul", storage_state=saved_session)
+            c2.add_init_script("sessionStorage.setItem('mtl_session_token', %s);" % json.dumps(AUTH["X-StudyMD-Token"]))
             c2.add_init_script(
                 "navigator.mediaDevices.getUserMedia = () =>"
                 " Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));"
             )
             pg = c2.new_page()
             pg.on("console", lambda m: console.append(f"[refused-mic {m.type}] {m.text}"))
-            pg.goto(LAUNCH)
+            pg.goto(f"{ORIGIN}/")
             pg.wait_for_load_state("networkidle")
             pg.locator("button[data-plugin=mtl-voice-chat]").click()
             st = pg.locator("div[data-plugin=mtl-voice-chat] [data-role=state]")

@@ -33,6 +33,7 @@ import {
   restoreHistoryVersion,
   saveNote,
   setHistoryWarningHandler,
+  setRelaunchGuard,
   snapshotNote,
   type SaveReason,
   listDrafts,
@@ -97,6 +98,7 @@ import {
 } from './utils/noteSafety';
 import { useLinksFeature } from './utils/linksFeature';
 import { backlinksFor, newNotePathFor, parseWikiTarget, resolveWikiTarget, type Backlink } from './utils/wikiLink';
+import { resolveNoteLink } from './utils/noteLink';
 import { useNoteLinks } from './utils/useNoteLinks';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { voiceSettingsOrDefault } from './utils/voiceSettings';
@@ -1641,6 +1643,19 @@ export default function App() {
     [handleCreateNote, handleSelectNote]
   );
 
+  // An ordinary Markdown link to another note (`[x](other.md)`): open it here, like a wiki link.
+  const handleOpenNoteLink = useCallback(
+    (href: string) => {
+      const path = resolveNoteLink(href, activeNotePathRef.current, notePathsRef.current);
+      if (path) {
+        void handleSelectNote(path);
+        return;
+      }
+      showToast(t().noteLinkNotFound(href));
+    },
+    [handleSelectNote, showToast]
+  );
+
   const handleJumpToSearchMatch = useCallback(
     async (match: SearchMatch) => {
       const ok = await handleSelectNote(match.path);
@@ -1754,6 +1769,24 @@ export default function App() {
     },
     [followUpSelection, handleSaveNote, showToast, updateContent]
   );
+
+  // The app was restarted (no working token any more) while the open note has unsaved text:
+  // keep the text (IndexedDB, the server copy fails without a token) and show a banner instead
+  // of leaving for the "reopen the app" page. Once only: later edits are still journaled.
+  const [relaunchKept, setRelaunchKept] = useState(false);
+  const relaunchKeptRef = useRef(false);
+  useEffect(() => {
+    setRelaunchGuard(() => {
+      if (relaunchKeptRef.current) return true;
+      if (!hasUnsavedEdits()) return false;
+      relaunchKeptRef.current = true;
+      const d = currentDraft();
+      if (d) void journal.write(d, { force: true });
+      setRelaunchKept(true);
+      return true;
+    });
+    return () => setRelaunchGuard(null);
+  }, [currentDraft, hasUnsavedEdits, journal]);
 
   // Saves, renames and deletes that couldn't keep an earlier version say so once per session.
   useEffect(() => {
@@ -1963,6 +1996,15 @@ export default function App() {
 
       {/* Main 3-Pane Body (Responsive) */}
       {/* The notes folder can't be used: say so (never an empty library that looks normal) */}
+      {relaunchKept && (
+        <div
+          role="alert"
+          data-testid="relaunch-banner"
+          className="flex shrink-0 items-center gap-2 border-b border-amber-500/50 bg-amber-950/80 px-4 py-2 text-xs text-amber-100"
+        >
+          <span className="min-w-0 flex-1">{t().relaunchKeptBanner}</span>
+        </div>
+      )}
       {notesFolder && (
         <div
           role="alert"
@@ -2074,6 +2116,7 @@ export default function App() {
               onNotify={showToast}
               wikiLinks={linksOn}
               onOpenWikiLink={handleOpenWikiLink}
+              onOpenNoteLink={handleOpenNoteLink}
               notePaths={notePaths}
               backlinks={backlinks}
               backlinksTruncated={noteLinks.truncated}

@@ -63,9 +63,11 @@ docker run --rm --add-host=host.docker.internal:host-gateway \
 APP_LOG="$WORK/app/data/logs/app.log"
 grep -q "ERROR panic: the app hit an internal error (panic) at src/diag.rs:" "$APP_LOG" || { echo "FAIL: no panic line in app.log"; exit 1; }
 grep -q 'ERROR ui: screen part workspace crashed' "$APP_LOG" || { echo "FAIL: no boundary line in app.log"; exit 1; }
+# Also the instance secret (SEC-L2), which only instance.json holds.
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["instance_secret"])' "$WORK/app/data/instance.json" >> "$WORK/must-not-be-logged.txt"
 while IFS= read -r secret; do
   [ -z "$secret" ] && continue
   if grep -qF -- "$secret" "$APP_LOG"; then echo "FAIL: app.log contains something it must not"; exit 1; fi
 done < "$WORK/must-not-be-logged.txt"
-echo "ok: raw app.log has the panic and page lines, and no token, launch secret, key or note text"
+echo "ok: raw app.log has the panic and page lines, and no token, launch code, instance secret, key or note text"
 echo "ALL OK (diagnosis)"

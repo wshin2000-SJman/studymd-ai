@@ -83,7 +83,7 @@ jobs:
       - name: Test & build frontend
         working-directory: frontend
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm test
           npm run build
 
