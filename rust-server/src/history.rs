@@ -109,7 +109,7 @@ fn newest_copy(dir: &Path) -> Option<PathBuf> {
 }
 
 /// `20261224-101500.md` < `20261224-101500-2.md` < `20261224-101500-10.md`.
-fn copy_sort_key(name: &str) -> (String, u32) {
+pub(crate) fn copy_sort_key(name: &str) -> (String, u32) {
     let stem = name.trim_end_matches(".md");
     match stem.get(15..).and_then(|rest| rest.strip_prefix('-')) {
         Some(n) => (stem[..15].to_string(), n.parse().unwrap_or(0)),

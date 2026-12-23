@@ -19,7 +19,7 @@ pub(crate) const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 20;
 const MAX_NOTES_COUNT: usize = 20_000;
-const TRASH_DIR: &str = ".trash";
+pub(crate) const TRASH_DIR: &str = ".trash";
 /// Shown when a note is not valid UTF-8 (e.g. an old CP949 file). Never lossy-decode:
 /// a later save would corrupt the file.
 pub(crate) fn non_utf8_msg() -> &'static str {
@@ -107,6 +107,10 @@ pub struct UpdateNoteRequest {
     /// `root_id` the client loaded the note from; a save into another notes folder is refused.
     #[serde(default)]
     pub root_id: Option<String>,
+    /// Why the whole note is replaced (`plugin`, `ai`, ...). Any value only makes the save keep
+    /// the replaced text as an earlier version (not throttled); it unlocks nothing.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +124,25 @@ pub struct ReadNoteQuery {
 pub struct SnapshotRequest {
     pub path: String,
     pub content: String,
+    #[serde(default)]
+    pub root_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HistoryQuery {
+    pub path: String,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestoreRequest {
+    pub path: String,
+    /// The earlier version (its copy name from the list).
+    pub id: String,
+    /// `hash` of the note as the window last saw it: refused (409) if it changed since.
+    #[serde(default)]
+    pub base_hash: Option<String>,
     #[serde(default)]
     pub root_id: Option<String>,
 }
@@ -215,7 +238,7 @@ pub(crate) fn get_notes_root(state: &AppState) -> PathBuf {
 /// cannot be read the real folder is not known for sure, so refuse (503) instead of writing
 /// into the default folder. A notes folder that is not there is refused too: creating a note
 /// would otherwise re-create it as a new, empty folder.
-fn notes_root_for_write(state: &AppState) -> Result<PathBuf, Response> {
+pub(crate) fn notes_root_for_write(state: &AppState) -> Result<PathBuf, Response> {
     let root = match state.config.try_load() {
         Ok(cfg) => notes_root_from(&cfg.notes_dir),
         Err(_) => return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, settings_busy_msg())),
@@ -467,7 +490,7 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
     Ok(parts)
 }
 
-fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
+pub(crate) fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
     let mut parts = validate_segments(note_path)?;
     if let Some(last) = parts.last_mut() {
         if !last.to_lowercase().ends_with(".md") {
@@ -489,7 +512,7 @@ fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Respo
     Ok(probe)
 }
 
-fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
+pub(crate) fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
     let parts = validate_segments(folder_path)?;
     if parts.len() > MAX_SCAN_DEPTH {
         return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("폴더 깊이가 최대 허용치를 초과했습니다.", "The folder nesting exceeds the maximum allowed depth.")));
@@ -799,8 +822,9 @@ pub async fn create_folder(
     Json(serde_json::json!({ "path": rel, "created": true })).into_response()
 }
 
-/// Moves a note or folder into `<notes>/.trash/<timestamp>-<name>` instead of deleting it.
-fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathBuf> {
+/// Moves a note or folder into `<notes>/.trash/<timestamp>-<name>` instead of deleting it,
+/// with a small hidden note of its original path (`trash::record`).
+pub(crate) fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathBuf> {
     let trash = root.join(TRASH_DIR);
     if let Ok(m) = fs::symlink_metadata(&trash) {
         if m.file_type().is_symlink() || !m.is_dir() {
@@ -828,7 +852,15 @@ fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathBuf> {
         dest = trash.join(format!("{stamp}-{n}-{name}"));
         n += 1;
     }
+    let original = rel_path(target, root, name.clone());
+    let is_dir = fs::symlink_metadata(target).map(|m| m.is_dir()).unwrap_or(false);
     retry_win_io(|| fs::rename(target, &dest))?;
+    // Where it came from, for the Trash view's "Restore". The item is safe in the trash even if
+    // this small note can't be written (it then restores to the top folder by name).
+    let id = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if let Err(e) = crate::trash::record(&trash, &id, &original, is_dir) {
+        eprintln!("[trash] couldn't record where a deleted item came from: {e}");
+    }
     Ok(dest)
 }
 
@@ -1090,7 +1122,7 @@ pub(crate) fn is_same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Runs blocking file work off the async worker threads.
-async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+pub(crate) async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| {
         err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("서버 오류가 발생했습니다.", "A server error occurred."))
     })
@@ -1309,18 +1341,17 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         }
     }
     let bytes = bytes_for_file(&old, &req.content);
-    if req.force && bytes != old {
-        // The text on disk is about to be thrown away: keep it first, or don't overwrite.
+    if bytes != old {
         let rel = rel_path(&target, root, note_path.clone());
-        if let Err(e) = crate::history::snapshot(root, &rel, &old) {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate::tr!(
-                    "덮어쓰기 전에 원래 내용을 보관하지 못해 저장하지 않았습니다: {}",
-                    "The current text couldn't be kept as an earlier version first, so nothing was overwritten: {}",
-                    file_error_text(&e)
-                ),
-            );
+        if req.force || req.reason.is_some() {
+            // Text is thrown away on purpose (conflict "Overwrite") or the whole note is
+            // replaced (a plugin or AI write): keep it first, or don't overwrite.
+            if let Err(e) = crate::history::snapshot(root, &rel, &old) {
+                return keep_first_failed(&e);
+            }
+        } else if let Err(e) = crate::history::snapshot_throttled(root, &rel, &old) {
+            // An ordinary save still goes ahead: refusing it would put the newest text at risk.
+            eprintln!("[history] couldn't keep an earlier version of a note: {e}");
         }
     }
     if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
@@ -1328,6 +1359,150 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
     }
     let content = editor_text(&req.content);
     let resp = note_response(&target, root, note_path, content, &bytes, None);
+    drop(_guard);
+    resp
+}
+
+fn keep_first_failed(e: &std::io::Error) -> Response {
+    err_resp(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        crate::tr!(
+            "덮어쓰기 전에 원래 내용을 보관하지 못해 저장하지 않았습니다: {}",
+            "The current text couldn't be kept as an earlier version first, so nothing was overwritten: {}",
+            file_error_text(e)
+        ),
+    )
+}
+
+fn root_changed_resp() -> Response {
+    (
+        StatusCode::PRECONDITION_FAILED,
+        Json(serde_json::json!({ "detail": root_changed_msg(), "reason": "root_changed" })),
+    )
+        .into_response()
+}
+
+fn version_missing() -> Response {
+    err_resp(StatusCode::NOT_FOUND, crate::tr!("이전 버전을 찾을 수 없습니다.", "That earlier version wasn't found."))
+}
+
+/// `GET /api/history?path=<note>`: the note's earlier versions, newest first.
+pub async fn list_history(State(state): State<Arc<AppState>>, Query(q): Query<HistoryQuery>) -> Response {
+    let root = get_notes_root(&state);
+    blocking(move || list_history_at(&root, q.path)).await
+}
+
+fn list_history_at(root: &Path, note_path: String) -> Response {
+    let target = match resolve_safe_note_path(&note_path, root) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let rel = rel_path(&target, root, note_path);
+    match crate::history::list(root, &rel) {
+        Ok(versions) => Json(serde_json::json!({ "path": rel, "versions": versions })).into_response(),
+        Err(e) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::tr!("이전 버전 목록을 읽지 못했습니다: {}", "Couldn't read the earlier versions: {}", file_error_text(&e)),
+        ),
+    }
+}
+
+/// `GET /api/history/version?path=<note>&id=<copy>`: one earlier version's text.
+pub async fn read_version(State(state): State<Arc<AppState>>, Query(q): Query<HistoryQuery>) -> Response {
+    let root = get_notes_root(&state);
+    blocking(move || read_version_at(&root, q.path, q.id.unwrap_or_default())).await
+}
+
+fn read_version_at(root: &Path, note_path: String, id: String) -> Response {
+    let target = match resolve_safe_note_path(&note_path, root) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let rel = rel_path(&target, root, note_path);
+    let raw = match crate::history::read_copy(root, &rel, &id) {
+        Ok(b) => b,
+        Err(_) => return version_missing(),
+    };
+    match std::str::from_utf8(&raw) {
+        Ok(text) => Json(serde_json::json!({ "id": id, "content": editor_text(text), "size": raw.len() })).into_response(),
+        Err(_) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, non_utf8_msg()),
+    }
+}
+
+/// `POST /api/history/restore`: puts an earlier version back as the note's text, like a save
+/// (same line breaks and BOM as the file has now). The current text is kept as an earlier
+/// version first; a note that changed since the window last saw it is refused (409).
+pub async fn restore_version(State(state): State<Arc<AppState>>, Json(req): Json<RestoreRequest>) -> Response {
+    let root = match notes_root_for_write(&state) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    blocking(move || restore_version_at(&root, req)).await
+}
+
+fn restore_version_at(root: &Path, req: RestoreRequest) -> Response {
+    if let Some(id) = &req.root_id {
+        if *id != root_id(root) {
+            return root_changed_resp();
+        }
+    }
+    let target = match resolve_safe_note_path(&req.path, root) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let rel = rel_path(&target, root, req.path.clone());
+    let copy = match crate::history::read_copy(root, &rel, &req.id) {
+        Ok(b) => b,
+        Err(_) => return version_missing(),
+    };
+    let Ok(text) = std::str::from_utf8(&copy) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, non_utf8_msg());
+    };
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let meta = match fs::metadata(&target) {
+        Ok(m) if m.is_file() => m,
+        _ => return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found.")),
+    };
+    if is_read_only(&meta) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "detail": read_only_msg(), "reason": "read_only" })),
+        )
+            .into_response();
+    }
+    let old = match fs::read(&target) {
+        Ok(b) => b,
+        Err(e) => {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 저장 실패: {}", "Couldn't save the note: {}", file_error_text(&e)));
+        }
+    };
+    let current_hash = sha256_hex(&old);
+    if let Some(base) = &req.base_hash {
+        if *base != current_hash {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "detail": crate::tr!(
+                        "다른 곳에서 이 노트가 바뀌어 되돌리지 않았습니다. 노트를 다시 연 뒤 해 주세요.",
+                        "This note was changed elsewhere, so nothing was restored. Open the note again, then try again."
+                    ),
+                    "current_hash": current_hash,
+                })),
+            )
+                .into_response();
+        }
+    }
+    let content = editor_text(text);
+    let bytes = bytes_for_file(&old, &content);
+    if bytes != old {
+        if let Err(e) = crate::history::snapshot(root, &rel, &old) {
+            return keep_first_failed(&e);
+        }
+        if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 저장 실패: {}", "Couldn't save the note: {}", file_error_text(&e)));
+        }
+    }
+    let resp = note_response(&target, root, req.path, content, &bytes, None);
     drop(_guard);
     resp
 }
@@ -1493,6 +1668,14 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
     };
 
     if dst != src {
+        // Keep the text under its old name first (a rename never loses text, so a failure
+        // here only gets logged).
+        let old_rel = rel_path(&src, root, note_path.to_string());
+        if let Ok(bytes) = fs::read(&src) {
+            if let Err(e) = crate::history::snapshot(root, &old_rel, &bytes) {
+                eprintln!("[history] couldn't keep an earlier version before a rename: {e}");
+            }
+        }
         // On case-insensitive file systems `dst` "exists" when only the letter case changes.
         let case_only = dst.exists() && is_same_file(&src, &dst);
         if dst.exists() && !case_only {
@@ -1516,6 +1699,10 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
                     return err_resp(StatusCode::CONFLICT, crate::tr!("이름 변경 실패: {}", "Couldn't rename the note: {}", rename_error_text(&e)));
                 }
             }
+        }
+        let new_rel = rel_path(&dst, root, new_name.clone());
+        if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
+            eprintln!("[history] couldn't move a note's earlier versions with it: {e}");
         }
     }
 
@@ -1611,6 +1798,13 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
     };
     if !target.is_file() {
         return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found."));
+    }
+    // The note goes to the trash whole; its history stays at its path for a restore.
+    if let Ok(bytes) = fs::read(&target) {
+        let rel = rel_path(&target, root, note_path.clone());
+        if let Err(e) = crate::history::snapshot(root, &rel, &bytes) {
+            eprintln!("[history] couldn't keep an earlier version before a delete: {e}");
+        }
     }
     if let Err(e) = move_to_trash(root, &target) {
         return err_resp(StatusCode::CONFLICT, crate::tr!("노트 삭제 실패: {}", "Couldn't delete the note: {}", file_error_text(&e)));
@@ -1711,7 +1905,7 @@ mod tests {
     }
 
     fn upd(content: &str, base_mtime: Option<i64>, force: bool) -> UpdateNoteRequest {
-        UpdateNoteRequest { content: content.into(), base_mtime, force, base_hash: None, root_id: None }
+        UpdateNoteRequest { content: content.into(), base_mtime, force, base_hash: None, root_id: None, reason: None }
     }
 
     fn case_insensitive(dir: &Path) -> bool {
@@ -1957,6 +2151,7 @@ mod tests {
             force,
             base_hash: base_hash.map(str::to_string),
             root_id: root.map(str::to_string),
+            reason: None,
         }
     }
 
@@ -1965,7 +2160,7 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(&dir)
             .map(|it| it.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
-        names.sort();
+        names.sort_by_key(|p| crate::history::copy_sort_key(&p.file_name().unwrap().to_string_lossy()));
         names.iter().map(|p| fs::read(p).unwrap()).collect()
     }
 
@@ -2255,5 +2450,111 @@ mod tests {
         let e = finish_link_rename(&a, &b, &mut |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))).unwrap_err();
         assert!(e.to_string().contains("a.md") && e.to_string().contains("b.md"), "{e}");
         assert_ne!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    // S-H2: ordinary saves keep the replaced text at most once per 10 minutes; a plugin or AI
+    // write (reason) always keeps it.
+    #[tokio::test]
+    async fn saves_keep_earlier_versions() {
+        let r = Root::new();
+        fs::write(r.p().join("n.md"), "v0").unwrap();
+        assert_eq!(parts(update_note_at(r.p(), "n".into(), upd("v1", None, false))).await.0, StatusCode::OK);
+        assert_eq!(history_copies(r.p(), "n.md"), vec![b"v0".to_vec()]);
+        assert_eq!(parts(update_note_at(r.p(), "n".into(), upd("v2", None, false))).await.0, StatusCode::OK);
+        assert_eq!(history_copies(r.p(), "n.md").len(), 1, "within 10 minutes: no new copy");
+        let req = UpdateNoteRequest { reason: Some("plugin".into()), ..upd("v3", None, false) };
+        assert_eq!(parts(update_note_at(r.p(), "n".into(), req)).await.0, StatusCode::OK);
+        assert_eq!(history_copies(r.p(), "n.md"), vec![b"v0".to_vec(), b"v2".to_vec()]);
+        // Saving the same text keeps nothing.
+        let req = UpdateNoteRequest { reason: Some("ai".into()), ..upd("v3", None, false) };
+        assert_eq!(parts(update_note_at(r.p(), "n".into(), req)).await.0, StatusCode::OK);
+        assert_eq!(history_copies(r.p(), "n.md").len(), 2);
+    }
+
+    // An ordinary save still saves when the history folder can't be used (the newest text
+    // matters most); a forced kind refuses (covered by no_overwrite_when_the_old_text_cannot_be_kept).
+    #[tokio::test]
+    async fn an_ordinary_save_is_not_blocked_by_a_broken_history_folder() {
+        let r = Root::new();
+        fs::write(r.p().join("n.md"), "v0").unwrap();
+        fs::write(r.p().join(crate::history::HISTORY_DIR), "not a folder").unwrap();
+        assert_eq!(parts(update_note_at(r.p(), "n".into(), upd("v1", None, false))).await.0, StatusCode::OK);
+        assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "v1");
+        let req = UpdateNoteRequest { reason: Some("plugin".into()), ..upd("v2", None, false) };
+        assert_eq!(parts(update_note_at(r.p(), "n".into(), req)).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "v1");
+    }
+
+    // S-H2: a rename keeps a copy and takes the history along; a delete keeps a copy and
+    // leaves the history where it is.
+    #[tokio::test]
+    async fn rename_moves_history_and_delete_keeps_it() {
+        let r = Root::new();
+        fs::write(r.p().join("a.md"), "text a").unwrap();
+        crate::history::snapshot(r.p(), "a.md", b"older").unwrap();
+        let (st, body) = parts(rename_note_at(r.p(), "a.md", "sub/b".into())).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(history_copies(r.p(), "a.md").is_empty());
+        assert_eq!(history_copies(r.p(), "sub/b.md"), vec![b"older".to_vec(), b"text a".to_vec()]);
+
+        let (st, _) = parts(delete_note_at(r.p(), "sub/b.md".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(history_copies(r.p(), "sub/b.md").len(), 2, "same text: no new copy, history stays");
+    }
+
+    // S-H2: list, read and restore earlier versions.
+    #[tokio::test]
+    async fn list_read_and_restore_versions() {
+        let r = Root::new();
+        let file = r.p().join("n.md");
+        fs::write(&file, b"\xEF\xBB\xBFnow\r\ntext").unwrap();
+        let old = crate::history::snapshot(r.p(), "n.md", b"old\ntext").unwrap();
+        let id = old.file_name().unwrap().to_string_lossy().to_string();
+
+        let (st, body) = parts(list_history_at(r.p(), "n".into())).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["versions"][0]["id"], id.as_str());
+        assert_eq!(body["versions"][0]["size"], 8);
+
+        let (st, body) = parts(read_version_at(r.p(), "n".into(), id.clone())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["content"], "old\ntext");
+        assert_eq!(parts(read_version_at(r.p(), "n".into(), "../n.md".into())).await.0, StatusCode::NOT_FOUND);
+
+        let hash = sha256_hex(&fs::read(&file).unwrap());
+        // A stale base: someone changed the note since it was shown. Nothing is written.
+        let req = RestoreRequest { path: "n.md".into(), id: id.clone(), base_hash: Some("stale".into()), root_id: None };
+        assert_eq!(parts(restore_version_at(r.p(), req)).await.0, StatusCode::CONFLICT);
+        assert_eq!(fs::read(&file).unwrap(), b"\xEF\xBB\xBFnow\r\ntext");
+        let req = RestoreRequest { path: "n.md".into(), id: id.clone(), base_hash: Some(hash.clone()), root_id: Some("other".into()) };
+        assert_eq!(parts(restore_version_at(r.p(), req)).await.0, StatusCode::PRECONDITION_FAILED);
+
+        let req = RestoreRequest { path: "n.md".into(), id: id.clone(), base_hash: Some(hash), root_id: Some(root_id(r.p())) };
+        let (st, body) = parts(restore_version_at(r.p(), req)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        // Written like a save: the file keeps its BOM and CRLF; the editor gets plain lines.
+        assert_eq!(fs::read(&file).unwrap(), b"\xEF\xBB\xBFold\r\ntext");
+        assert_eq!(body["content"], "old\ntext");
+        // The text it replaced is kept first.
+        let copies = history_copies(r.p(), "n.md");
+        assert!(copies.contains(&b"\xEF\xBB\xBFnow\r\ntext".to_vec()), "{copies:?}");
+
+        let req = RestoreRequest { path: "n.md".into(), id: "20000101-000000.md".into(), base_hash: None, root_id: None };
+        assert_eq!(parts(restore_version_at(r.p(), req)).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_refuses_a_read_only_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Root::new();
+        let file = r.p().join("n.md");
+        fs::write(&file, "now").unwrap();
+        let id = crate::history::snapshot(r.p(), "n.md", b"old").unwrap().file_name().unwrap().to_string_lossy().to_string();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        let req = RestoreRequest { path: "n.md".into(), id, base_hash: None, root_id: None };
+        assert_eq!(parts(restore_version_at(r.p(), req)).await.0, StatusCode::FORBIDDEN);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "now");
     }
 }

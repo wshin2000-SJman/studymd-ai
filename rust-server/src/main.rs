@@ -9,6 +9,7 @@ mod links;
 mod plugins;
 mod llm;
 mod history;
+mod trash;
 mod notes;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
@@ -32,7 +33,7 @@ use tokio::sync::Semaphore;
 
 #[cfg(windows)]
 use crate::config::no_console_window;
-use crate::config::{atomic_write_bytes, cleanup_stale_temp_files, ConfigManager};
+use crate::config::{atomic_write_bytes, cleanup_stale_temp_files, cleanup_stale_temp_files_tree, ConfigManager};
 use crate::notes::StatsCache;
 
 const CSP_HEADER: &str = "default-src 'self'; \
@@ -693,6 +694,18 @@ fn launch_app_window(url: &str) {
 }
 
 /// All routes behind the security middleware (Host, cross-site and token checks, CSP).
+/// Leftover temp files and the `.history` size check (see where it is scheduled in `main`).
+fn housekeeping(state: &AppState) {
+    let hour = Duration::from_secs(60 * 60);
+    let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
+    cleanup_stale_temp_files_tree(&notes_root, hour, 24);
+    cleanup_stale_temp_files(&state.config.data_dir, hour);
+    let pruned = history::prune_all(&notes_root);
+    if pruned > 0 {
+        eprintln!("[history] removed {pruned} old earlier versions");
+    }
+}
+
 fn build_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -718,7 +731,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/folders/*path", delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
         .route("/api/notes/assets/:filename", get(notes::get_asset))
+        .route("/api/history", get(notes::list_history))
+        .route("/api/history/version", get(notes::read_version))
         .route("/api/history/snapshot", post(notes::snapshot_note))
+        .route("/api/history/restore", post(notes::restore_version))
+        .route("/api/trash", get(trash::list_trash))
+        .route("/api/trash/restore", post(trash::restore_item))
+        .route("/api/trash/delete", post(trash::delete_item))
+        .route("/api/trash/empty", post(trash::empty_trash))
         .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
         .route(
             "/api/notes/*path",
@@ -875,18 +895,19 @@ async fn main() {
         spawn_idle_watchdog(Arc::clone(&state));
     }
 
-    // Leftover temp files from a crash or kill during a save (only the app's own
-    // `.<name>.<u32>.tmp`). In the background, so a large or slow folder never delays startup.
+    // Housekeeping at start and then every hour, in the background so a large or slow folder
+    // never delays anything: leftover temp files from a crash or kill during a save (only the
+    // app's own `.<name>.<u32>.tmp`, older than an hour, in every folder of the notes), and the
+    // earlier-versions size check (`history::prune_all`).
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let day = Duration::from_secs(24 * 60 * 60);
-                let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
-                cleanup_stale_temp_files(&notes_root, day)
-                    + cleanup_stale_temp_files(&state.config.data_dir, day)
-            })
-            .await;
+            let mut every_hour = tokio::time::interval(Duration::from_secs(60 * 60));
+            loop {
+                every_hour.tick().await;
+                let state = Arc::clone(&state);
+                let _ = tokio::task::spawn_blocking(move || housekeeping(&state)).await;
+            }
         });
     }
 
@@ -1361,6 +1382,40 @@ mod tests {
         assert!(!links.to_string().contains("secret-link"), "{links}");
         let folders = body_json(app.oneshot(auth("/api/notes/folders")).await.unwrap()).await;
         assert_eq!(folders, serde_json::json!([]));
+    }
+
+    // PR 2: earlier versions and the trash are reachable through the API (and need the token).
+    #[tokio::test]
+    async fn history_and_trash_routes() {
+        let t = TmpDir::new();
+        let notes = t.0.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("n.md"), "v0").unwrap();
+        let app = build_app(test_state(&t));
+        let call = |m: Method, uri: &str, body: serde_json::Value| json_req(m, uri, &body.to_string());
+        let r = app.clone().oneshot(call(Method::PUT, "/api/notes/n.md", serde_json::json!({ "content": "v1" }))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let list = body_json(app.clone().oneshot(authed(Method::GET, "/api/history?path=n.md").body(Body::empty()).unwrap()).await.unwrap()).await;
+        let id = list["versions"][0]["id"].as_str().unwrap().to_string();
+        let v = body_json(app.clone().oneshot(authed(Method::GET, &format!("/api/history/version?path=n.md&id={id}")).body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(v["content"], "v0");
+        let r = app.clone().oneshot(call(Method::POST, "/api/history/restore", serde_json::json!({ "path": "n.md", "id": id }))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(notes.join("n.md")).unwrap(), "v0");
+
+        let r = app.clone().oneshot(authed(Method::DELETE, "/api/notes/n.md").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let items = body_json(app.clone().oneshot(authed(Method::GET, "/api/trash").body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(items["items"][0]["original_path"], "n.md");
+        let tid = items["items"][0]["id"].as_str().unwrap().to_string();
+        let r = app.clone().oneshot(call(Method::POST, "/api/trash/restore", serde_json::json!({ "id": tid }))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(notes.join("n.md")).unwrap(), "v0");
+        let r = app.clone().oneshot(post_empty("/api/trash/empty")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // No token, no access.
+        let r = app.oneshot(get("/api/trash").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn post_empty(uri: &str) -> axum::http::Request<Body> {
