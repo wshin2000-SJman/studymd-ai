@@ -13,12 +13,12 @@ import zipfile
 
 ROOT, FAKE_PORT = sys.argv[1], sys.argv[2]
 
-# activate(): marks the page with its version; 0.3.0 reloads the page at once, every time (a
-# plugin that keeps the app from starting).
+# activate(): marks the page with its version; 0.3.0 throws an error and reloads the page before
+# it finishes loading, every time (a plugin that keeps the app from starting).
 SCRIPTS = {
     "0.1.0": "export function activate() { document.documentElement.dataset.hello = '0.1.0'; }",
     "0.2.0": "export function activate() { document.documentElement.dataset.hello = '0.2.0'; }",
-    "0.3.0": "export function activate() { location.reload(); return new Promise(() => {}); }",
+    "0.3.0": "export function activate() { setTimeout(() => { throw new Error('broken plugin'); }, 0); setTimeout(() => location.reload(), 300); return new Promise(() => {}); }",
     "0.3.1": "export function activate() { document.documentElement.dataset.hello = '0.3.1'; }",
 }
 MODES = {"good": "0.2.0", "bad": "0.2.0", "unsigned": "0.2.0", "old": "0.1.0", "loop": "0.3.0", "fixed": "0.3.1"}

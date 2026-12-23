@@ -143,6 +143,8 @@ def main() -> int:
         )
         page.goto(LAUNCH)
         page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
+        # "load" doesn't wait for boot()'s token exchange.
+        page.wait_for_function("() => sessionStorage.getItem('mtl_session_token')", timeout=30_000)
 
         # App settings through the API (with the page's session token): fake chat provider. The
         # voice block stays at its default (OpenAI, no key) for the first-use check below.

@@ -16,7 +16,7 @@ from playwright.sync_api import sync_playwright  # noqa: E402
 PHASE = os.environ["PHASE"]
 FAKE = f"http://host.docker.internal:{os.environ['FAKE_PORT']}"
 ORIGIN = f"http://127.0.0.1:{PORT}"
-SAFE_KO = "플러그인 때문에 앱이 시작되지 않아 플러그인을 끈 채로 열었습니다."
+SAFE_KO = "지난번 시작이 두 번 실패해 플러그인을 끈 채로 열었습니다."
 SAFE_URL_KO = "안전 모드: 플러그인을 끈 채로 열었습니다."
 GONE_KO = "앱이 종료되어 연결이 끊겼습니다"
 CHAT_KEY = "studymd_chat_history:launch.md"
@@ -135,8 +135,17 @@ def phase_a(browser):
     pump_until(page, lambda: page.evaluate("() => document.documentElement.dataset.hello") == "0.2.0", 15, "plugin 0.2.0 ran")
     pump_until(page, lambda: page.evaluate("() => localStorage.getItem('studymd_plugin_start_failures')") == "0", 25, "count back to 0")
     print("ok: plugin 0.2.0 loaded and the start counted as good")
+    # Quick reloads (a quick look, the user pressing reload) are not failed starts.
+    for _ in range(3):
+        page.reload()
+        page.wait_for_load_state("load")
+    app_loaded(page)
+    pump_until(page, lambda: page.evaluate("() => document.documentElement.dataset.hello") == "0.2.0", 15, "plugin ran after quick reloads")
+    assert page.get_by_test_id("plugin-safe-mode-banner").count() == 0
+    pump_until(page, lambda: page.evaluate("() => localStorage.getItem('studymd_plugin_start_failures')") == "0", 25, "count 0 after quick reloads")
+    print("ok: quick reloads don't count as failed starts")
 
-    # S-L5: 0.3.0 reloads the page on every start; after two such starts the app opens without plugins.
+    # S-L5: 0.3.0 errors and reloads the page on every start; after two such starts the app opens without plugins.
     mode("loop")
     st, body = api(page, "POST", "/api/plugins/install", {"id": "mtl-hello"})
     assert st == 200 and body["version"] == "0.3.0", (st, body)

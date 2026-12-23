@@ -35,7 +35,6 @@ import {
   setHistoryWarningHandler,
   setRelaunchGuard,
   openPresence,
-  putUiState,
   snapshotNote,
   type SaveReason,
   listDrafts,
@@ -89,15 +88,8 @@ import {
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
 import { Presence, browserPresenceLock } from './utils/presence';
-import {
-  START_FAILURES_KEY,
-  STARTED_AFTER_MS,
-  markPluginStart,
-  markStarted,
-  safeModeReason,
-  withoutSafe,
-  type SafeModeReason,
-} from './utils/safeMode';
+import { PluginStartWatch, pluginsChanged, safeModeReason, withoutSafe, type SafeModeReason } from './utils/safeMode';
+import { pluginStartStorage, sharePluginStartCount } from './utils/pluginStart';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import {
@@ -161,24 +153,6 @@ function noteNameOf(path: string): string {
 type SaveOptions = { force?: boolean; manual?: boolean; reason?: SaveReason };
 
 /** localStorage for the plugin start count, or null when the browser blocks it. */
-function pluginStartStorage(): Storage | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-/** Puts the plugin start count on the server too (ui-state), waiting at most 2 s. */
-async function sharePluginStartCount(store: Storage | null): Promise<void> {
-  const value = store?.getItem(START_FAILURES_KEY);
-  if (value == null) return;
-  await Promise.race([
-    putUiState({ [START_FAILURES_KEY]: { value, at: Date.now() } }).catch(() => undefined),
-    new Promise((r) => setTimeout(r, 2_000)),
-  ]);
-}
-
 export default function App() {
   const lang = useLang();
   const tr = useT();
@@ -384,7 +358,13 @@ export default function App() {
           setPluginSafeMode(reason);
           return;
         }
-        markPluginStart(store);
+        const watch = new PluginStartWatch(store, (keepalive) => void sharePluginStartCount(store, keepalive));
+        const onError = () => watch.error();
+        const onLeave = () => watch.leave();
+        window.addEventListener('error', onError);
+        window.addEventListener('unhandledrejection', onError);
+        window.addEventListener('pagehide', onLeave);
+        watch.begin();
         // Also on the server, before any plugin code runs (a hang stops this page for good).
         await sharePluginStartCount(store);
         await loadPlugins(
@@ -432,10 +412,9 @@ export default function App() {
           }
         );
         // Still running a while after the plugins loaded: this start counts as good.
-        setTimeout(() => {
-          markStarted(store);
-          void sharePluginStartCount(store);
-        }, STARTED_AFTER_MS);
+        window.removeEventListener('error', onError);
+        window.removeEventListener('unhandledrejection', onError);
+        watch.finish();
       })
       .catch(() => {});
   }, [pluginSlots, showToast]);
@@ -444,7 +423,7 @@ export default function App() {
   /** "Turn back on" on the safe-mode banner: clear the count and start again with plugins. */
   const handleReenablePlugins = useCallback(async () => {
     const store = pluginStartStorage();
-    markStarted(store);
+    pluginsChanged(store);
     await sharePluginStartCount(store);
     window.location.replace(withoutSafe(window.location.href));
   }, []);
