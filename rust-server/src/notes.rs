@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
-use crate::config::{atomic_write_bytes, file_error_text, is_transient_lock, retry_win_io, file_locked_msg, settings_busy_msg};
+use crate::config::{atomic_write_bytes, file_error_text, file_problem, retry_win_io, settings_busy_msg, FileProblem};
 use crate::llm::err_resp;
 use crate::AppState;
 
@@ -1649,9 +1649,10 @@ fn rename_via_temp(
 
 /// Friendly (language-aware) text for the usual rename errors; anything else keeps the OS text.
 fn rename_error_text(e: &std::io::Error) -> String {
-    // Windows: PermissionDenied / 32 / 33 mean another program has the file open.
-    if is_transient_lock(e) {
-        return file_locked_msg().into();
+    // Windows: 32 / 33 mean another program has the file open; access denied gets the
+    // permission text (read-only, Controlled folder access).
+    if cfg!(windows) && file_problem(e, true) != FileProblem::Other {
+        return file_error_text(e);
     }
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => crate::tr!("파일 권한이 없어 바꿀 수 없습니다.", "You don't have permission to change this file."),
@@ -1969,11 +1970,18 @@ mod tests {
         fs::write(&file, "v1").unwrap();
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
         let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v2", None, true))).await;
+        // Replacing a file another program holds open is reported by Windows as either a
+        // sharing violation or "access denied"; both texts name the other program (S-L4).
+        let either = |d: &serde_json::Value, head: &str| {
+            [crate::config::file_locked_msg(), crate::config::no_permission_msg()]
+                .iter()
+                .any(|m| d == &serde_json::Value::String(format!("{head}{m}")))
+        };
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["detail"], format!("노트 저장 실패: {}", file_locked_msg()));
+        assert!(either(&body["detail"], "노트 저장 실패: "), "{}", body["detail"]);
         let (st, body) = parts(delete_note_at(r.p(), "n".into())).await;
         assert_eq!(st, StatusCode::CONFLICT);
-        assert_eq!(body["detail"], format!("노트 삭제 실패: {}", file_locked_msg()));
+        assert!(either(&body["detail"], "노트 삭제 실패: "), "{}", body["detail"]);
         drop(lock);
         assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
     }
@@ -1984,7 +1992,8 @@ mod tests {
         assert_eq!(file_error_text(&e), "disk full");
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         if cfg!(windows) {
-            assert_eq!(file_error_text(&denied), file_locked_msg());
+            assert_eq!(file_error_text(&denied), crate::config::no_permission_msg());
+            assert_eq!(file_error_text(&std::io::Error::from_raw_os_error(32)), crate::config::file_locked_msg());
         } else {
             assert_eq!(file_error_text(&denied), denied.to_string());
         }
@@ -2122,7 +2131,7 @@ mod tests {
             rename_failure_message(&RenameFailure { error: std::io::Error::from(kind), stranded }, r.p())
         };
         let denied = if cfg!(windows) {
-            "다른 프로그램이 파일을 쓰고 있습니다."
+            crate::config::no_permission_msg()
         } else {
             "파일 권한이 없어 바꿀 수 없습니다."
         };

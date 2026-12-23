@@ -462,16 +462,54 @@ pub(crate) fn is_transient_lock(e: &std::io::Error) -> bool {
 }
 
 pub(crate) fn file_locked_msg() -> &'static str {
-    crate::i18n::tr("다른 프로그램이 파일을 쓰고 있습니다.", "Another program is using the file.")
+    crate::i18n::tr(
+        "다른 프로그램이 이 파일을 쓰고 있습니다. 그 프로그램을 닫고 다시 해 보세요.",
+        "Another program is using this file. Close that program and try again.",
+    )
 }
 
-/// Text for a file error shown to the user: a lock by another program (still there after
-/// `retry_win_io`) gets plain words; anything else keeps the OS text.
+/// Windows "access denied" that is still there after the retries (S-L4): a read-only file or
+/// folder, or Windows Security's Controlled folder access (it guards Documents, where the notes
+/// folder usually is). Antivirus or sync holding the file can look the same, so that is said too.
+pub(crate) fn no_permission_msg() -> &'static str {
+    crate::i18n::tr(
+        "이 파일을 바꿀 권한이 없습니다. 파일이나 폴더가 읽기 전용이거나, Windows 보안의 '랜섬웨어 방지 → 제어된 폴더 액세스'가 이 폴더를 막고 있을 수 있습니다. 그런 설정이 없다면 백신·동기화 프로그램이 잠시 잡고 있는 것일 수 있으니 잠시 뒤 다시 해 보세요.",
+        "You don't have permission to change this file. The file or folder may be read-only, or Windows Security's \"Ransomware protection → Controlled folder access\" may be blocking this folder. If neither is the case, antivirus or sync software may be holding it for a moment: try again shortly.",
+    )
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum FileProblem {
+    /// Another program has the file open (Windows sharing / lock violation).
+    InUse,
+    /// Access denied.
+    NoPermission,
+    Other,
+}
+
+/// What kind of file error this is. `windows` is a parameter so both mappings are tested on
+/// every platform (`raw_os_error` numbers mean different things elsewhere).
+pub(crate) fn file_problem(e: &std::io::Error, windows: bool) -> FileProblem {
+    if windows && matches!(e.raw_os_error(), Some(32) | Some(33)) {
+        return FileProblem::InUse;
+    }
+    if e.kind() == std::io::ErrorKind::PermissionDenied || (windows && e.raw_os_error() == Some(5)) {
+        return FileProblem::NoPermission;
+    }
+    FileProblem::Other
+}
+
+/// Text for a file error shown to the user, after `retry_win_io` gave up. On Windows a lock by
+/// another program and a missing permission get plain words; anything else keeps the OS text.
 pub(crate) fn file_error_text(e: &std::io::Error) -> String {
-    if is_transient_lock(e) {
-        file_locked_msg().into()
-    } else {
-        e.to_string()
+    file_error_text_for(e, cfg!(windows))
+}
+
+pub(crate) fn file_error_text_for(e: &std::io::Error, windows: bool) -> String {
+    match (file_problem(e, windows), windows) {
+        (FileProblem::InUse, _) => file_locked_msg().into(),
+        (FileProblem::NoPermission, true) => no_permission_msg().into(),
+        _ => e.to_string(),
     }
 }
 
@@ -1628,6 +1666,32 @@ mod tests {
         assert!(cm.load_with(&backup_then_change).is_err(), "writers must refuse");
         assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ bad 3");
         assert_eq!(cm.take_reset_notice().map(|n| n.backup), None);
+    }
+
+    #[test]
+    fn file_problems_tell_permission_from_another_program() {
+        use std::io::{Error, ErrorKind};
+        // Windows: 5 = access denied, 32 = sharing violation, 33 = lock violation.
+        assert_eq!(file_problem(&Error::from_raw_os_error(5), true), FileProblem::NoPermission);
+        assert_eq!(file_problem(&Error::from(ErrorKind::PermissionDenied), true), FileProblem::NoPermission);
+        assert_eq!(file_problem(&Error::from_raw_os_error(32), true), FileProblem::InUse);
+        assert_eq!(file_problem(&Error::from_raw_os_error(33), true), FileProblem::InUse);
+        assert_eq!(file_problem(&Error::from(ErrorKind::NotFound), true), FileProblem::Other);
+        // Elsewhere the same numbers mean other things; only PermissionDenied counts.
+        assert_eq!(file_problem(&Error::from(ErrorKind::PermissionDenied), false), FileProblem::NoPermission);
+        assert_eq!(file_problem(&Error::new(ErrorKind::Other, "x"), false), FileProblem::Other);
+
+        crate::i18n::set_current(crate::i18n::Lang::Ko);
+        let perm = file_error_text_for(&Error::from(ErrorKind::PermissionDenied), true);
+        assert!(perm.starts_with("이 파일을 바꿀 권한이 없습니다"), "{perm}");
+        assert!(perm.contains("제어된 폴더 액세스"), "{perm}");
+        let busy = file_error_text_for(&Error::from_raw_os_error(32), true);
+        assert!(busy.starts_with("다른 프로그램이 이 파일을 쓰고 있습니다"), "{busy}");
+        assert_ne!(perm, busy);
+        // Not Windows: the system's own words stay.
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(file_error_text_for(&denied, false), denied.to_string());
+        assert_eq!(file_error_text_for(&Error::new(ErrorKind::Other, "disk full"), true), "disk full");
     }
 
     #[test]
