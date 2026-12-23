@@ -51,6 +51,12 @@ jobs:
         working-directory: rust-server
         run: cargo test --locked
 
+      # Native window (egui). Needs no extra system packages: winit loads X11/Wayland at run time,
+      # and the screen tests (egui_kittest) draw nothing.
+      - name: Test Rust server with the native window
+        working-directory: rust-server
+        run: cargo test --locked --features native-ui
+
   # The only place the #[cfg(windows)] code is compiled and the Windows (case-insensitive file name) tests run.
   windows:
     name: Windows - Rust tests
@@ -89,3 +95,23 @@ jobs:
       - name: Check release build
         working-directory: rust-server
         run: cargo check --release --locked
+
+      - name: Test Rust server with the native window
+        working-directory: rust-server
+        run: cargo test --locked --features native-ui
+
+      # Test build for the user to try the native window on a real Windows PC (not a release).
+      - name: Build native-window test exe
+        working-directory: rust-server
+        shell: bash
+        run: |
+          cargo build --release --locked --features native-ui
+          cp target/release/MyTinyLibrary.exe target/release/MyTinyLibrary-native-test.exe
+
+      - name: Upload native-window test exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MyTinyLibrary-native-test
+          path: rust-server/target/release/MyTinyLibrary-native-test.exe
+          if-no-files-found: error
+          retention-days: 7
