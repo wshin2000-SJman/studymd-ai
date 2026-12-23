@@ -2,6 +2,7 @@
 // and stops by itself a few minutes after its window is closed.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod audio;
 mod config;
 mod i18n;
 mod links;
