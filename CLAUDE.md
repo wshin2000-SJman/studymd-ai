@@ -36,3 +36,8 @@
 - 창이 닫힐 때 서버 사본은 keepalive 요청(세션 토큰은 메모리의 것)으로 보내는데, 브라우저가 64 KB까지만 받아 주므로 그보다 큰 글은 IndexedDB 사본에만 기댄다(`KEEPALIVE_MAX_BYTES`).
 - Playwright 동기 API는 `time.sleep` 동안 route 처리기를 돌리지 않는다. 막아 둔 요청이 멈춰 있다가 나중에 그대로 서버로 가 버리므로, route를 건 동안은 `page.wait_for_timeout`으로 기다린다(`e2e/drafts/browser_check.py`의 `pump_until`).
 - 페이지를 닫거나 새로 고치면 아직 끝나지 않은 IndexedDB 쓰기·지우기가 잘릴 수 있고, 닫힌 페이지의 마지막 쓰기가 조금 늦게 들어오기도 한다. 브라우저 확인에서는 IndexedDB 상태가 바뀐 것을 확인한 뒤에 다음 단계로 간다(`e2e/drafts`).
+- 앱 기록은 `<data_dir>/logs/app.log`(1 MB마다 넘겨 5개 보관, `rust-server/src/applog.rs`)이다. 서버 경고·오류는 `eprintln!` 말고 `applog::warn/info/error(영역, 글)`로 쓴다(Windows 릴리스에는 콘솔이 없다). 모든 줄은 `applog::redact`로 키·토큰을 가린다. 새 비밀값이 생기면 `applog::register_secret`에 넣고, 노트 글·보관 글은 기록에 넣지 않는다(경로·크기만). 패닉은 `install_panic_hook`이 위치·백트레이스(80줄까지)와 함께 남긴다(릴리스는 `panic = "abort"`라 남긴 뒤 꺼진다).
+- 화면 오류(`window.onerror`·`unhandledrejection`·ErrorBoundary)는 `utils/clientLog.ts` → `POST /api/client-log`(서버가 분당 20줄, 4 KB, 주소는 경로만)로 기록에 들어간다. 큰 패널(목록·편집기·채팅)은 `ErrorBoundary name=… fallback={panelFallback}`으로 감싼다. 앱 정보 창(로고 누르기)의 "진단 정보 복사"는 `GET /api/diagnostics`(버전·OS·폴더 경로·플러그인·최근 200줄)다. 앱에 폴더 열기 기능은 아직 없다.
+- 패널을 일부러 망가뜨리는 시험 장치 `TestCrash`는 `MTL_TEST_HOOKS=1`로 만든 화면에만 들어간다(`__MTL_TEST_HOOKS__`). `e2e/diagnosis/run.sh`는 끝날 때 장치 없이 화면을 다시 빌드한다. 중간에 끊겼으면 `npm run build`를 다시 하고 나서 릴리스를 만든다(`grep -l mtl-test-crash frontend/dist/assets/*.js`가 비어 있어야 한다).
+- 도커 안에서 맥이 계속 덧붙여 쓰는 파일(app.log)을 읽으면 옛 내용이 보일 수 있다. 브라우저 확인은 서버 API(`/api/diagnostics`)로 읽고, 원래 파일은 run.sh가 맥에서 검사한다.
+- Windows 파일 오류 문구: 32·33(다른 프로그램이 씀)은 `file_locked_msg`, 접근 거부(5)는 `no_permission_msg`(읽기 전용·"제어된 폴더 액세스")다(`config::file_problem`). 다만 Windows는 다른 프로그램이 연 파일 위로 이름 바꾸기도 5로 알려 줄 때가 있어, 권한 문구에 백신·동기화 프로그램 가능성도 적어 두었다. 재시도(`retry_win_io`)는 예전처럼 5에도 한다.
