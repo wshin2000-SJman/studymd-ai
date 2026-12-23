@@ -1332,7 +1332,8 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
                 .into_response();
         }
     }
-    let target = match resolve_safe_note_path(&req.name, root) {
+    // Strict name; an existing folder with an awkward name may hold it (like rename).
+    let target = match resolve_rename_target(&req.name, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1997,6 +1998,22 @@ mod tests {
         assert!(resolve_rename_target("Q&A: x/new?.md", r.p()).is_err());
         assert!(resolve_rename_target("missing: y/new.md", r.p()).is_err());
         assert!(resolve_rename_target("plain/new.md", r.p()).is_ok());
+    }
+
+    // Review M-5: a new note may go into a folder that is already there with an awkward name.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn new_note_in_an_awkward_folder() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join("Q&A: x")).unwrap();
+        let req = |name: &str| CreateNoteRequest { name: name.into(), content: String::new(), root_id: None };
+        let (st, _) = parts(create_note_at(r.p(), req("Q&A: x/new"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(r.p().join("Q&A: x/new.md").is_file());
+        // The new name itself stays strict, and a missing awkward folder isn't made.
+        assert_ne!(parts(create_note_at(r.p(), req("Q&A: x/new?"))).await.0, StatusCode::OK);
+        assert_ne!(parts(create_note_at(r.p(), req("missing: y/new"))).await.0, StatusCode::OK);
+        assert!(!r.p().join("missing: y").exists());
     }
 
     // S-L3: a note that can't be read is counted as 0 but not remembered, so it counts once readable.

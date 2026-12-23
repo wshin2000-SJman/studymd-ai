@@ -261,9 +261,17 @@ fn remove_leftovers(dir: &Path) {
 
 /// Refuses a version lower than the installed one (the same version is a repair and is fine).
 fn refuse_downgrade(plugins_dir: &Path, id: &str, offered: &str) -> Result<(), PluginError> {
-    match read_installed(plugins_dir).into_iter().find(|e| e.id == id) {
-        Some(e) if version_cmp(offered, &e.version) == Ordering::Less => {
-            Err(PluginError::Downgrade { installed: e.version, offered: offered.to_string() })
+    // The list and the package on disk both say what is installed; the higher one counts, so a
+    // lost or broken installed.json doesn't open the door to an older version.
+    let listed = read_installed(plugins_dir).into_iter().find(|e| e.id == id).map(|e| e.version);
+    let on_disk = read_manifest(plugins_dir, id).map(|m| m.version);
+    let installed = match (listed, on_disk) {
+        (Some(a), Some(b)) => Some(if version_cmp(&a, &b) == Ordering::Less { b } else { a }),
+        (a, b) => a.or(b),
+    };
+    match installed {
+        Some(v) if version_cmp(offered, &v) == Ordering::Less => {
+            Err(PluginError::Downgrade { installed: v, offered: offered.to_string() })
         }
         _ => Ok(()),
     }
@@ -527,7 +535,29 @@ async fn download_capped(client: &reqwest::Client, url: &str, max: u64) -> Resul
     read_capped(resp, max).await
 }
 
+/// The list and its `.sig` are uploaded one after the other, so a read in between sees a new list
+/// with the old signature. A bad signature is therefore read once more after a short wait.
+const BAD_SIGNATURE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn retry_bad_signature<T, F, Fut>(mut attempt: F, wait: std::time::Duration) -> Result<T, PluginError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, PluginError>>,
+{
+    match attempt().await {
+        Err(PluginError::BadSignature) => {
+            tokio::time::sleep(wait).await;
+            attempt().await
+        }
+        other => other,
+    }
+}
+
 async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<CatalogEntry>, PluginError> {
+    retry_bad_signature(|| fetch_catalog_once(client), BAD_SIGNATURE_RETRY).await
+}
+
+async fn fetch_catalog_once(client: &reqwest::Client) -> Result<Vec<CatalogEntry>, PluginError> {
     let url = index_url();
     if !download_url_ok(&url, allow_loopback_http()) {
         return Err(PluginError::Network(format!("bad index url {url}")));
@@ -952,6 +982,9 @@ pub(crate) mod tests {
         assert!(matches!(check_not_downgrade(&root, &entry_for("hello", "0.1.9", &v1)), Err(PluginError::Downgrade { .. })));
         assert_eq!(check_not_downgrade(&root, &entry_for("hello", "0.2.0", &v2)), Ok(()));
         assert_eq!(check_not_downgrade(&root, &entry_for("other", "0.0.1", &v2)), Ok(()));
+        // Review M-6: a lost installed.json still knows the version from the package on disk.
+        fs::remove_file(root.join("installed.json")).unwrap();
+        assert!(matches!(check_not_downgrade(&root, &entry_for("hello", "0.1.9", &v1)), Err(PluginError::Downgrade { .. })));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1162,6 +1195,44 @@ pub(crate) mod tests {
         assert!(matches!(remove_plugin(&root, "hello"), Err(PluginError::Io(_))));
         assert_eq!(read_installed(&root).len(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_bad_signature_is_read_once_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let got = retry_bad_signature(
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 { Err(PluginError::BadSignature) } else { Ok(7) }
+            },
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(got, Ok(7));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Still bad the second time: the error stands. Other errors are not retried.
+        let calls = AtomicUsize::new(0);
+        let got: Result<u8, _> = retry_bad_signature(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(PluginError::BadSignature)
+            },
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(got, Err(PluginError::BadSignature));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let calls = AtomicUsize::new(0);
+        let got: Result<u8, _> = retry_bad_signature(
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(PluginError::Unsigned)
+            },
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(got, Err(PluginError::Unsigned));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 
