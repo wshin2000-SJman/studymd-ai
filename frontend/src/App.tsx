@@ -31,6 +31,10 @@ import {
   listPlugins,
   getPluginConfig,
   setPluginConfig,
+  streamChat,
+  transcribeAudio,
+  speakText,
+  updateSettings,
 } from './api/client';
 import { createHost } from './plugins/host';
 import { loadPlugins, type PluginModule } from './plugins/loader';
@@ -72,6 +76,7 @@ import type {
   NoteSummary,
   SearchMatch,
   TocItem,
+  VoiceSettings,
 } from './types';
 
 const FollowUpModal = lazyWithRetry(() =>
@@ -210,7 +215,17 @@ export default function App() {
   const [pluginSlots] = useState(() => ({
     topBar: document.createElement('div'),
     overlay: document.createElement('div'),
+    header: document.createElement('div'),
   }));
+  const attachHeaderSlot = useCallback(
+    (el: HTMLDivElement | null) => {
+      if (el) el.appendChild(pluginSlots.header);
+    },
+    [pluginSlots]
+  );
+  // Set every render: the handlers are defined further down.
+  const openNoteForPluginRef = useRef<(path: string) => Promise<void>>(async () => {});
+  const refreshNotesForPluginRef = useRef<() => Promise<void>>(async () => {});
   const attachOverlay = useCallback(
     (el: HTMLDivElement | null) => {
       if (el) el.appendChild(pluginSlots.overlay);
@@ -220,6 +235,7 @@ export default function App() {
   const pluginsStartedRef = useRef(false);
   useEffect(() => {
     pluginSlots.topBar.className = 'flex shrink-0 items-center gap-1';
+    pluginSlots.header.className = 'flex shrink-0 items-center gap-1';
     if (pluginsStartedRef.current) return;
     pluginsStartedRef.current = true;
     listPlugins()
@@ -231,6 +247,29 @@ export default function App() {
             createHost(p.id, {
               appVersion: res.app_version,
               slots: pluginSlots,
+              openNote: (path) => openNoteForPluginRef.current(path),
+              refreshNotes: () => refreshNotesForPluginRef.current(),
+              api: {
+                createNote: (name, content) => createNote(name, content),
+                saveNote: (path, content, baseMtime) => saveNote(path, content, { baseMtime }),
+                streamChat: (params, cb, signal) => streamChat(params, cb, signal),
+                transcribe: transcribeAudio,
+                speak: speakText,
+                getVoiceSettings: async () => {
+                  const s = await getSettings();
+                  return {
+                    voice: s.voice as VoiceSettings,
+                    hasLocalKey: s.has_api_keys?.voice_local === true,
+                    hasKey: s.has_api_keys ?? {},
+                  };
+                },
+                setVoiceSettings: async (voice, localKey) => {
+                  await updateSettings({
+                    voice,
+                    ...(localKey !== undefined ? { api_keys: { voice_local: localKey } } : {}),
+                  });
+                },
+              },
               notify: showToast,
               currentNote: () => {
                 const path = activeNotePathRef.current;
@@ -1111,6 +1150,13 @@ export default function App() {
     setFollowUpSelection(selection);
   }, []);
 
+  openNoteForPluginRef.current = async (path) => {
+    await handleSelectNote(path);
+  };
+  refreshNotesForPluginRef.current = async () => {
+    await refreshNotes(false);
+  };
+
   const handleOpenSettings = useCallback(async () => {
     if (!settings) {
       try {
@@ -1158,6 +1204,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          <div ref={attachHeaderSlot} className="flex shrink-0 items-center" />
           <LibraryRankBadge stats={libraryStats} />
           <button
             type="button"

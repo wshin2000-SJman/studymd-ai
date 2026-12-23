@@ -7,10 +7,24 @@ function plugin(id: string, entry: string): InstalledPlugin {
   return { id, name: { ko: 'a', en: 'a' }, version: '0.1.0', enabled: true, kind: 'web', entry };
 }
 
+const HEADER = {} as HTMLElement;
+
 function deps(calls: string[]): HostDeps {
   return {
     appVersion: '1.0.4',
-    slots: { topBar: {} as HTMLElement, overlay: {} as HTMLElement },
+    slots: { topBar: {} as HTMLElement, overlay: {} as HTMLElement, header: HEADER },
+    openNote: async (p) => {
+      calls.push(`open:${p}`);
+    },
+    refreshNotes: async () => {
+      calls.push('refresh');
+    },
+    api: {
+      createNote: async (name, content) => {
+        calls.push(`create:${name}:${content}`);
+        return { path: name, name, content, mtime: 1 } as never;
+      },
+    } as unknown as HostDeps['api'],
     notify: () => {},
     currentNote: () => null,
     getConfig: async (id) => {
@@ -52,4 +66,20 @@ test('includeNoteInChat follows the chat checkbox (default on)', () => {
   assert.equal(host.includeNoteInChat(), false);
   stubStorage('1');
   assert.equal(host.includeNoteInChat(), true);
+});
+
+test('createHost exposes header slot and api', async () => {
+  const calls: string[] = [];
+  const host = createHost('p', deps(calls));
+  assert.equal(host.slots.header, HEADER);
+  await host.api.createNote('n', 'body');
+  assert.deepEqual(calls, ['create:n:body']);
+});
+
+test('createHost openNote and refreshNotes call deps', async () => {
+  const calls: string[] = [];
+  const host = createHost('p', deps(calls));
+  await host.openNote('a/b.md');
+  await host.refreshNotes();
+  assert.deepEqual(calls, ['open:a/b.md', 'refresh']);
 });
