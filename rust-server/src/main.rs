@@ -2028,6 +2028,18 @@ mod tests {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
         assert!(v["log_dir"].as_str().unwrap().ends_with("logs"));
+
+        // A panic pushed out of the last 200 lines by later lines is still included.
+        let mut log = String::from("2026-12-24T09:00:00Z ERROR panic: the app hit an internal error (panic) at src/x.rs:1:1: boom\n  0: frame\n");
+        for i in 0..250 {
+            log.push_str(&format!("2026-12-24T09:01:00Z ERROR ui: page noise {i}\n"));
+        }
+        std::fs::write(logs.join("app.log"), log).unwrap();
+        let resp = send(&t, authed(Method::GET, "/api/diagnostics").body(Body::empty()).unwrap()).await;
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains("earlier panics (1):\n2026-12-24T09:00:00Z ERROR panic:"), "{text}");
+        assert!(text.contains("last 200 log lines:") && !text.contains("page noise 49\n") && text.contains("page noise 50\n"), "{text}");
     }
 
     #[test]

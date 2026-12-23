@@ -61,10 +61,12 @@ pub fn register_secret(s: &str) {
     }
 }
 
-/// Key prefixes of the usual AI providers (OpenAI, Anthropic, OpenRouter: `sk-`; Google: `AIza`; …).
-const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "AIza", "gsk_", "xai-", "ghp_", "github_pat_", "hf_"];
+/// Key prefixes of the usual AI providers (OpenAI, Anthropic, OpenRouter: `sk-`; Google: `AIza`;
+/// Replicate: `r8_`; …).
+const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "AIza", "gsk_", "xai-", "ghp_", "github_pat_", "hf_", "r8_"];
 
-/// Field names whose value is a secret (`name=value`, `"name": "value"`, `name: value`).
+/// Field names whose value is a secret (`name=value`, `"name": "value"`, `name: value`,
+/// `name%3Dvalue`, `\"name\":\"value\"`).
 const SECRET_FIELDS: &[&str] = &[
     "api_key",
     "api-key",
@@ -87,6 +89,19 @@ const SECRET_FIELDS: &[&str] = &[
 
 fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// `hay[i..]` starts with the ASCII `needle` (compared as given; pass a lowercased `hay` for a
+/// case-insensitive match). No allocation: `redact` runs on every log line.
+fn at(hay: &[char], i: usize, needle: &str) -> bool {
+    let mut k = i;
+    for n in needle.chars() {
+        if k >= hay.len() || hay[k] != n {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 /// Masks keys and tokens in one log line (or entry). Applied to everything the log writes,
@@ -117,13 +132,12 @@ fn mask_prefixed_keys(s: &str) -> String {
         let boundary = i == 0 || !is_key_char(chars[i - 1]);
         if boundary {
             for p in KEY_PREFIXES {
-                let pc: Vec<char> = p.chars().collect();
-                if chars[i..].starts_with(&pc) {
-                    let mut j = i + pc.len();
+                if at(&chars, i, p) {
+                    let mut j = i + p.len();
                     while j < chars.len() && is_key_char(chars[j]) {
                         j += 1;
                     }
-                    if j - i - pc.len() >= 8 {
+                    if j - i - p.len() >= 8 {
                         out.push_str(p);
                         out.push_str("***");
                         i = j;
@@ -138,6 +152,43 @@ fn mask_prefixed_keys(s: &str) -> String {
     out
 }
 
+fn skip_blanks(chars: &[char], mut j: usize) -> usize {
+    while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+        j += 1;
+    }
+    j
+}
+
+/// An optional `"`, `'`, `\"` or `\'` at `j`.
+fn skip_quote(chars: &[char], mut j: usize) -> usize {
+    if j < chars.len() && chars[j] == '\\' && j + 1 < chars.len() && (chars[j + 1] == '"' || chars[j + 1] == '\'') {
+        j += 1;
+    }
+    if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+        j += 1;
+    }
+    j
+}
+
+/// The separator after a field name: `=`, `:`, or URL-encoded `%3D` / `%3A`. Answers the index
+/// after it.
+fn separator(lower: &[char], j: usize) -> Option<usize> {
+    if j < lower.len() && (lower[j] == '=' || lower[j] == ':') {
+        return Some(j + 1);
+    }
+    if at(lower, j, "%3d") || at(lower, j, "%3a") {
+        return Some(j + 3);
+    }
+    None
+}
+
+fn value_end(chars: &[char], mut j: usize) -> usize {
+    while j < chars.len() && !is_value_end(chars[j]) {
+        j += 1;
+    }
+    j
+}
+
 fn mask_secret_fields(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
@@ -147,18 +198,11 @@ fn mask_secret_fields(s: &str) -> String {
         let boundary = i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
         let mut done = false;
         if boundary {
-            // "Bearer <token>"
-            let bearer: Vec<char> = "bearer ".chars().collect();
-            if lower[i..].starts_with(&bearer) {
-                let mut j = i + bearer.len();
-                while j < chars.len() && chars[j] == ' ' {
-                    j += 1;
-                }
-                let start = j;
-                while j < chars.len() && !is_value_end(chars[j]) {
-                    j += 1;
-                }
-                if j > start {
+            // "Bearer <token>" (space or tab)
+            if at(&lower, i, "bearer") && i + 6 < chars.len() && (chars[i + 6] == ' ' || chars[i + 6] == '\t') {
+                let start = skip_blanks(&chars, i + 6);
+                let j = value_end(&chars, start);
+                if j > start && !at(&chars, start, MASK) {
                     out.extend(&chars[i..start]);
                     out.push_str("***");
                     i = j;
@@ -167,47 +211,38 @@ fn mask_secret_fields(s: &str) -> String {
             }
             if !done {
                 for name in SECRET_FIELDS {
-                    let nc: Vec<char> = name.chars().collect();
-                    if !lower[i..].starts_with(&nc) {
+                    if !at(&lower, i, name) {
                         continue;
                     }
-                    let mut j = i + nc.len();
+                    let mut j = i + name.len();
                     // The name must end here (`keyboard` is not `key`).
                     if j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-') {
                         continue;
                     }
-                    if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
-                        j += 1;
-                    }
-                    while j < chars.len() && chars[j] == ' ' {
-                        j += 1;
-                    }
-                    if j >= chars.len() || (chars[j] != '=' && chars[j] != ':') {
-                        continue;
-                    }
-                    j += 1;
-                    while j < chars.len() && chars[j] == ' ' {
-                        j += 1;
-                    }
-                    if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
-                        j += 1;
-                    }
-                    let lower_rest: String = lower[j..].iter().take(7).collect();
-                    if lower_rest == "bearer " {
-                        j += 7;
-                    }
-                    let start = j;
-                    let mask: Vec<char> = MASK.chars().collect();
-                    if chars[start..].starts_with(&mask) {
+                    j = skip_blanks(&chars, skip_quote(&chars, j));
+                    let Some(after) = separator(&lower, j) else { continue };
+                    let start = skip_quote(&chars, skip_blanks(&chars, after));
+                    if at(&chars, start, MASK) {
                         break; // already masked (a registered secret)
                     }
-                    while j < chars.len() && !is_value_end(chars[j]) {
-                        j += 1;
-                    }
-                    if j > start {
+                    let end = if *name == "authorization" {
+                        // Any scheme ("Basic …", "Bearer …"): everything to the end of the line.
+                        let mut e = start;
+                        while e < chars.len() && chars[e] != '\n' && chars[e] != '"' && chars[e] != '\\' {
+                            e += 1;
+                        }
+                        e
+                    } else {
+                        let mut v = start;
+                        if at(&lower, v, "bearer") && v + 6 < chars.len() && (chars[v + 6] == ' ' || chars[v + 6] == '\t') {
+                            v = skip_blanks(&chars, v + 6);
+                        }
+                        value_end(&chars, v)
+                    };
+                    if end > start {
                         out.extend(&chars[i..start]);
                         out.push_str("***");
-                        i = j;
+                        i = end;
                         done = true;
                     }
                     break;
@@ -223,11 +258,12 @@ fn mask_secret_fields(s: &str) -> String {
 }
 
 fn is_value_end(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | '}' | ']' | ')' | '<' | '>')
+    c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '&' | ',' | ';' | '}' | ']' | ')' | '<' | '>')
 }
 
-/// A run of 32+ key characters that is all lowercase hex (tokens, hashes) or mixes upper case,
-/// lower case and digits (most API keys). Ordinary words and folder names are left alone.
+/// A run of 32+ key characters that looks like a token: all hex (tokens, hashes), upper + lower
+/// case + digits (most API keys), or letters and digits with no `-`/`_` at all. Ordinary words and
+/// folder names are left alone, and so is a note file name (`….md`).
 fn mask_long_tokens(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -239,13 +275,15 @@ fn mask_long_tokens(s: &str) -> String {
                 j += 1;
             }
             let run = &chars[i..j];
-            let alnum: Vec<&char> = run.iter().filter(|c| c.is_ascii_alphanumeric()).collect();
-            let hex = alnum.len() >= 32 && alnum.iter().all(|c| c.is_ascii_digit() || ('a'..='f').contains(*c) || ('A'..='F').contains(*c));
-            let mixed = run.len() >= 32
-                && run.iter().any(|c| c.is_ascii_uppercase())
-                && run.iter().any(|c| c.is_ascii_lowercase())
-                && run.iter().any(|c| c.is_ascii_digit());
-            if hex || mixed {
+            let alnum = run.iter().filter(|c| c.is_ascii_alphanumeric()).count();
+            let hex = alnum >= 32 && run.iter().all(|c| c.is_ascii_hexdigit() || *c == '-' || *c == '_');
+            let upper = run.iter().any(|c| c.is_ascii_uppercase());
+            let lower = run.iter().any(|c| c.is_ascii_lowercase());
+            let digit = run.iter().any(|c| c.is_ascii_digit());
+            let mixed = run.len() >= 32 && upper && lower && digit;
+            let plain = run.len() >= 32 && (upper || lower) && digit && !run.iter().any(|c| *c == '-' || *c == '_');
+            let file_name = at(&chars, j, ".md");
+            if (hex || mixed || plain) && !file_name {
                 out.push_str(MASK);
             } else {
                 out.extend(run);
@@ -284,7 +322,16 @@ pub struct LogFile {
     file: Option<File>,
     size: u64,
     max_bytes: u64,
+    /// Rotation failed (another program holds app.log open on Windows): don't try again before this.
+    blocked_until: Option<Instant>,
+    /// The one "log full" line has been written while rotation is blocked.
+    full_noted: bool,
+    /// `fs::rename`, replaceable in tests.
+    pub(crate) rename: fn(&Path, &Path) -> std::io::Result<()>,
 }
+
+/// While rotation is blocked, wait this long before trying again.
+const ROTATE_RETRY: Duration = Duration::from_secs(60);
 
 impl LogFile {
     pub fn open(dir: &Path) -> Self {
@@ -292,7 +339,15 @@ impl LogFile {
     }
 
     pub fn with_limit(dir: &Path, max_bytes: u64) -> Self {
-        let mut lf = LogFile { dir: dir.to_path_buf(), file: None, size: 0, max_bytes };
+        let mut lf = LogFile {
+            dir: dir.to_path_buf(),
+            file: None,
+            size: 0,
+            max_bytes,
+            blocked_until: None,
+            full_noted: false,
+            rename: |a, b| fs::rename(a, b),
+        };
         lf.reopen();
         lf
     }
@@ -301,47 +356,89 @@ impl LogFile {
         self.dir.join(LOG_FILE)
     }
 
+    fn numbered(&self, n: usize) -> PathBuf {
+        if n == 0 {
+            self.dir.join(LOG_FILE)
+        } else {
+            self.dir.join(format!("{LOG_FILE}.{n}"))
+        }
+    }
+
     fn reopen(&mut self) {
         let _ = fs::create_dir_all(&self.dir);
         self.file = OpenOptions::new().create(true).append(true).open(self.path()).ok();
         self.size = fs::metadata(self.path()).map(|m| m.len()).unwrap_or(0);
     }
 
-    /// `app.log.3` -> `.4`, … , `app.log` -> `app.log.1`; the oldest falls off.
-    fn rotate(&mut self) {
+    /// `app.log` is moved aside first (`app.log.rotating`). Only when that worked are the older
+    /// files shifted (`.3` -> `.4`, …, the oldest falls off) and `.rotating` becomes `.1`. If
+    /// `app.log` can't be moved (another program has it open), nothing else is touched.
+    fn rotate(&mut self) -> bool {
         self.file = None;
-        let name = |n: usize| {
-            if n == 0 {
-                self.dir.join(LOG_FILE)
-            } else {
-                self.dir.join(format!("{LOG_FILE}.{n}"))
-            }
-        };
-        let _ = fs::remove_file(name(KEEP_FILES - 1));
-        for n in (0..KEEP_FILES - 1).rev() {
-            let from = name(n);
+        let rotating = self.dir.join(format!("{LOG_FILE}.rotating"));
+        let _ = fs::remove_file(&rotating);
+        if (self.rename)(&self.path(), &rotating).is_err() {
+            self.reopen();
+            return false;
+        }
+        let _ = fs::remove_file(self.numbered(KEEP_FILES - 1));
+        for n in (1..KEEP_FILES - 1).rev() {
+            let from = self.numbered(n);
             if from.exists() {
-                let to = name(n + 1);
+                let to = self.numbered(n + 1);
                 let _ = fs::remove_file(&to); // Windows: rename does not replace
-                let _ = fs::rename(&from, &to);
+                let _ = (self.rename)(&from, &to);
             }
         }
+        let _ = (self.rename)(&rotating, &self.numbered(1));
         self.reopen();
+        true
     }
 
-    /// Appends an already formatted (and redacted) entry. False when it could not be written.
+    /// Appends an already formatted (and redacted) entry. False when it was not written.
     pub fn write_entry(&mut self, entry: &str) -> bool {
+        self.write_entry_at(entry, Instant::now())
+    }
+
+    pub(crate) fn write_entry_at(&mut self, entry: &str, now: Instant) -> bool {
         let len = entry.len() as u64;
         if self.size > 0 && self.size + len > self.max_bytes {
-            self.rotate();
+            let may_try = self.blocked_until.map_or(true, |t| now >= t);
+            if may_try {
+                if self.rotate() {
+                    self.blocked_until = None;
+                    self.full_noted = false;
+                } else {
+                    self.blocked_until = Some(now + ROTATE_RETRY);
+                }
+            }
+            // Rotation blocked: let app.log grow to twice the limit, then drop new lines after
+            // one line that says so.
+            if self.blocked_until.is_some() && self.size + len > self.max_bytes * 2 {
+                if !self.full_noted {
+                    self.full_noted = true;
+                    let note = format_entry(
+                        &now_stamp(),
+                        Level::Warn,
+                        "log",
+                        "log full, rotation blocked: app.log could not be renamed (another program may have it open); new lines are dropped until it can be",
+                    );
+                    self.append(&note);
+                }
+                return false;
+            }
         }
+        self.append(entry)
+    }
+
+    fn append(&mut self, entry: &str) -> bool {
         if self.file.is_none() {
             self.reopen();
         }
         let Some(f) = self.file.as_mut() else { return false };
         match f.write_all(entry.as_bytes()) {
             Ok(()) => {
-                self.size += len;
+                self.size += entry.len() as u64;
                 true
             }
             Err(_) => {
@@ -360,16 +457,42 @@ struct Sink {
 
 const MAX_PENDING: usize = 200;
 
-static LOG: Mutex<Sink> = Mutex::new(Sink { file: None, pending: Vec::new() });
+impl Sink {
+    const fn new() -> Self {
+        Sink { file: None, pending: Vec::new() }
+    }
+
+    /// True when written to the file; before `start` the entry is kept for later.
+    fn write(&mut self, entry: &str) -> bool {
+        match self.file.as_mut() {
+            Some(lf) => lf.write_entry(entry),
+            None => {
+                if self.pending.len() < MAX_PENDING {
+                    self.pending.push(entry.to_string());
+                }
+                false
+            }
+        }
+    }
+
+    fn start(&mut self, mut lf: LogFile) {
+        for e in std::mem::take(&mut self.pending) {
+            lf.write_entry(&e);
+        }
+        self.file = Some(lf);
+    }
+
+    fn started(&self) -> bool {
+        self.file.is_some()
+    }
+}
+
+static LOG: Mutex<Sink> = Mutex::new(Sink::new());
 
 /// Starts writing to `<data_dir>/logs/app.log`, beginning with the entries made before.
 pub fn init(data_dir: &Path) {
-    let mut lf = LogFile::open(&data_dir.join(LOG_DIR));
-    let mut g = LOG.lock().unwrap_or_else(|p| p.into_inner());
-    for e in std::mem::take(&mut g.pending) {
-        lf.write_entry(&e);
-    }
-    g.file = Some(lf);
+    let lf = LogFile::open(&data_dir.join(LOG_DIR));
+    LOG.lock().unwrap_or_else(|p| p.into_inner()).start(lf);
 }
 
 pub fn log_dir(data_dir: &Path) -> PathBuf {
@@ -400,16 +523,35 @@ fn write_global(entry: &str, wait: bool) {
             }
         }
     };
+    let mut started = true;
     if let Some(mut g) = guard {
-        let sink = &mut *g;
-        match sink.file.as_mut() {
-            Some(lf) => written = lf.write_entry(entry),
-            None if sink.pending.len() < MAX_PENDING => sink.pending.push(entry.to_string()),
-            None => {}
-        }
+        written = g.write(entry);
+        started = g.started();
+    }
+    if !started && !wait {
+        // A panic before the data folder is known: with `panic = "abort"` the buffer above would
+        // be lost, so it also goes to a file next to the app or in the temp folder.
+        write_early_panic(entry);
     }
     if !written || cfg!(debug_assertions) || cfg!(not(windows)) {
         to_stderr(entry);
+    }
+}
+
+pub const EARLY_PANIC_FILE: &str = "MyTinyLibrary-startup-panic.log";
+
+fn write_early_panic(entry: &str) {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    for dir in exe_dir.into_iter().chain(std::iter::once(std::env::temp_dir())) {
+        let ok = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(EARLY_PANIC_FILE))
+            .and_then(|mut f| f.write_all(entry.as_bytes()))
+            .is_ok();
+        if ok {
+            return;
+        }
     }
 }
 
@@ -432,35 +574,84 @@ pub fn error(area: &str, message: &str) {
 // ---------------------------------------------------------------------------
 // Panics
 
-/// The log entry for a panic: message, where it happened, and the backtrace.
-/// The backtrace is cut to `PANIC_BACKTRACE_LINES` lines, so "Copy diagnostic info" (the last 200
-/// log lines) still shows the panic line itself.
-pub fn panic_message(payload: &str, location: Option<String>, backtrace: &str) -> String {
+/// The panic payload as text.
+pub fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".into())
+}
+
+pub const PANIC_PAYLOAD_CHARS: usize = 300;
+const TEXT_HIDDEN: &str = "[text hidden]";
+
+/// Std's panic texts quote the data involved (`… of \`<the string>\``, `'가'`, Debug output in
+/// `unwrap`/`expect`), and that can be note text. Every quoted span (`…`, '…', "…") becomes
+/// `[text hidden]` (an unclosed quote hides the rest), then the text is cut to 300 characters.
+pub fn sanitize_panic_payload(payload: &str) -> String {
+    let chars: Vec<char> = payload.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '`' || c == '\'' || c == '"' {
+            let close = chars[i + 1..].iter().position(|x| *x == c).map(|p| i + 1 + p);
+            out.push_str(TEXT_HIDDEN);
+            i = match close {
+                Some(e) => e + 1,
+                None => chars.len(),
+            };
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    if out.chars().count() > PANIC_PAYLOAD_CHARS {
+        let cut: String = out.chars().take(PANIC_PAYLOAD_CHARS).collect();
+        return format!("{cut}…(cut)");
+    }
+    out
+}
+
+/// Backtrace lines kept: 80 in debug builds; 20 in release, whose frames have no names
+/// (`strip = true`).
+pub fn backtrace_cap(debug: bool) -> usize {
+    if debug {
+        PANIC_BACKTRACE_LINES
+    } else {
+        20
+    }
+}
+
+/// The log entry for a panic: message, where it happened, and the backtrace (frames without a
+/// name are left out, at most `cap` lines), so "Copy diagnostic info" (the last 200 log lines)
+/// still shows the panic line itself.
+pub fn panic_message(payload: &str, location: Option<String>, backtrace: &str, cap: usize) -> String {
     let at = location.unwrap_or_else(|| "unknown place".into());
-    let lines: Vec<&str> = backtrace.lines().collect();
-    let mut bt = lines.iter().take(PANIC_BACKTRACE_LINES).copied().collect::<Vec<_>>().join("\n");
-    if lines.len() > PANIC_BACKTRACE_LINES {
-        bt.push_str(&format!("\n…({} more backtrace lines)", lines.len() - PANIC_BACKTRACE_LINES));
+    let lines: Vec<&str> = backtrace
+        .lines()
+        .filter(|l| !l.trim_end().ends_with("<unknown>") && !l.trim().is_empty())
+        .collect();
+    let mut bt = lines.iter().take(cap).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > cap {
+        bt.push_str(&format!("\n…({} more backtrace lines)", lines.len() - cap));
     }
     format!("the app hit an internal error (panic) at {at}: {payload}\n{bt}")
 }
 
 pub const PANIC_BACKTRACE_LINES: usize = 80;
 
-/// Writes every panic (message, location, backtrace) to the log, then runs the default hook.
-/// Release builds use `panic = "abort"`: the hook still runs first, then the process stops.
+/// Writes every panic (message without quoted data, location, backtrace) to the log, then runs
+/// the default hook. Release builds use `panic = "abort"`: the hook still runs first, then the
+/// process stops.
 pub fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(no message)".into());
+        let payload = sanitize_panic_payload(&payload_text(info.payload()));
         let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
         let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let msg = panic_message(&payload, location, &bt);
+        let msg = panic_message(&payload, location, &bt, backtrace_cap(cfg!(debug_assertions)));
         write_global(&format_entry(&now_stamp(), Level::Error, "panic", &msg), false);
         default(info);
     }));
@@ -469,24 +660,47 @@ pub fn install_panic_hook() {
 // ---------------------------------------------------------------------------
 // Reading back ("Copy diagnostic info")
 
-/// The last `n` lines of the log (older files first when `app.log` alone has fewer), redacted
-/// once more in case an older version wrote something unmasked.
+/// The last `n` lines of the log (across the numbered files), redacted.
+#[cfg(test)]
 pub fn tail(dir: &Path, n: usize) -> Vec<String> {
+    tail_with_panics(dir, n, 0).1
+}
+
+/// All lines of the log files, oldest first.
+fn all_lines(dir: &Path) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for k in 0..KEEP_FILES {
-        if lines.len() >= n {
-            break;
-        }
+    for k in (0..KEEP_FILES).rev() {
         let p = if k == 0 { dir.join(LOG_FILE) } else { dir.join(format!("{LOG_FILE}.{k}")) };
-        let Ok(bytes) = fs::read(&p) else { continue };
-        let text = String::from_utf8_lossy(&bytes);
-        let mut older: Vec<String> = text.lines().map(str::to_string).collect();
-        older.append(&mut lines);
-        lines = older;
+        if let Ok(bytes) = fs::read(&p) {
+            lines.extend(String::from_utf8_lossy(&bytes).lines().map(str::to_string));
+        }
     }
+    lines
+}
+
+/// The last `n` lines, plus up to `panics` of the newest panic entries (each with its indented
+/// lines) that start before those `n` lines, so page errors can't push a panic out of
+/// "Copy diagnostic info". Everything is redacted.
+pub fn tail_with_panics(dir: &Path, n: usize, panics: usize) -> (Vec<Vec<String>>, Vec<String>) {
+    let lines = all_lines(dir);
     let skip = lines.len().saturating_sub(n);
-    // Only the kept lines are redacted (a full 1 MB file would be slow to scan).
-    lines.split_off(skip).iter().map(|l| redact(l)).collect()
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut i = skip;
+    while i > 0 && blocks.len() < panics {
+        i -= 1;
+        if lines[i].contains(" ERROR panic: ") {
+            let mut block = vec![redact(&lines[i])];
+            let mut j = i + 1;
+            while j < skip && lines[j].starts_with("  ") {
+                block.push(redact(&lines[j]));
+                j += 1;
+            }
+            blocks.push(block);
+        }
+    }
+    blocks.reverse();
+    let tail = lines[skip..].iter().map(|l| redact(l)).collect();
+    (blocks, tail)
 }
 
 // ---------------------------------------------------------------------------
@@ -563,15 +777,29 @@ pub fn path_only(url: &str) -> String {
 }
 
 /// The message of one browser log line (stack on the following lines).
+/// A page stack keeps at most this many lines (a few page errors must not push a server panic
+/// out of the last 200 lines).
+pub const CLIENT_STACK_LINES: usize = 20;
+
+/// Line breaks a log viewer might show that `lines()` does not split on.
+fn flatten_breaks(s: &str) -> String {
+    s.replace(['\r', '\u{2028}', '\u{2029}', '\u{0085}'], " ")
+}
+
+/// The message of one browser log line (stack on the following lines).
 pub fn client_message(message: &str, stack: Option<&str>, url: Option<&str>) -> String {
-    let one_line = cap(message, CLIENT_MAX_MESSAGE).replace(['\r', '\n'], " ");
-    let mut out = one_line;
+    let mut out = flatten_breaks(&cap(message, CLIENT_MAX_MESSAGE)).replace('\n', " ");
     if let Some(u) = url.filter(|u| !u.is_empty()) {
-        out.push_str(&format!(" (page {})", path_only(u)));
+        out.push_str(&format!(" (page {})", flatten_breaks(&path_only(u))));
     }
     if let Some(st) = stack.filter(|s| !s.trim().is_empty()) {
+        let st = flatten_breaks(&cap(st, CLIENT_MAX_STACK));
+        let lines: Vec<&str> = st.lines().collect();
         out.push('\n');
-        out.push_str(&cap(st, CLIENT_MAX_STACK));
+        out.push_str(&lines.iter().take(CLIENT_STACK_LINES).copied().collect::<Vec<_>>().join("\n"));
+        if lines.len() > CLIENT_STACK_LINES {
+            out.push_str(&format!("\n…({} more lines)", lines.len() - CLIENT_STACK_LINES));
+        }
     }
     out
 }
@@ -708,13 +936,153 @@ mod tests {
 
     #[test]
     fn panic_entry_has_message_location_and_backtrace() {
-        let m = panic_message("index out of bounds", Some("src/x.rs:1:2".into()), "   0: frame_one\n   1: frame_two");
+        let m = panic_message("index out of bounds", Some("src/x.rs:1:2".into()), "   0: frame_one\n   1: frame_two", 80);
         let e = format_entry("2026-12-24T10:00:00Z", Level::Error, "panic", &m);
         assert!(e.starts_with("2026-12-24T10:00:00Z ERROR panic: the app hit an internal error (panic) at src/x.rs:1:2: index out of bounds\n"), "{e}");
         assert!(e.contains("\n     0: frame_one\n"), "{e}");
         let long: String = (0..200).map(|i| format!("  {i}: f\n")).collect();
-        let m = panic_message("x", None, &long);
+        let m = panic_message("x", None, &long, PANIC_BACKTRACE_LINES);
         assert_eq!(m.lines().count(), 1 + PANIC_BACKTRACE_LINES + 1);
         assert!(m.ends_with("…(120 more backtrace lines)"), "{m}");
+    }
+
+    // ---- Fix round 1 ----
+
+    #[test]
+    fn panic_payload_hides_quoted_text_and_is_capped() {
+        // A real std panic: slicing inside a character quotes the string being sliced.
+        let note = "가나다 secret diary line";
+        let caught = std::panic::catch_unwind(|| {
+            let s = std::hint::black_box(note);
+            s[0..1].len()
+        });
+        let raw = payload_text(&*caught.unwrap_err());
+        assert!(raw.contains('가'), "std quotes the character: {raw}");
+        let safe = sanitize_panic_payload(&raw);
+        assert!(!safe.contains('가'), "{safe}");
+        assert!(safe.contains("is not a char boundary") && safe.contains("[text hidden]"), "{safe}");
+        // unwrap() on an Err quotes its Debug text, which can be a whole line of a note.
+        let caught = std::panic::catch_unwind(|| {
+            let r: Result<(), String> = Err(std::hint::black_box(note).to_string());
+            r.unwrap()
+        });
+        let raw = payload_text(&*caught.unwrap_err());
+        assert!(raw.contains("secret diary"), "{raw}");
+        let safe = sanitize_panic_payload(&raw);
+        assert!(!safe.contains("secret diary") && !safe.contains('가'), "{safe}");
+        assert!(safe.starts_with("called `Result::unwrap()` on an `Err` value") || safe.contains("[text hidden]"), "{safe}");
+        let m = panic_message(&safe, Some("src/links.rs:10:5".into()), "", 80);
+        assert!(m.contains("at src/links.rs:10:5:"), "{m}");
+        // All three quote kinds; an unclosed quote hides the rest.
+        assert_eq!(sanitize_panic_payload("a `x` b 'y' c \"z\" d"), "a [text hidden] b [text hidden] c [text hidden] d");
+        assert_eq!(sanitize_panic_payload("open `never closed"), "open [text hidden]");
+        let long = sanitize_panic_payload(&"x".repeat(1000));
+        assert!(long.chars().count() <= PANIC_PAYLOAD_CHARS + 10 && long.ends_with("…(cut)"), "{long}");
+    }
+
+    static FAIL_RENAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn flaky_rename(a: &Path, b: &Path) -> std::io::Result<()> {
+        if FAIL_RENAME.load(std::sync::atomic::Ordering::SeqCst) && a.file_name().map(|n| n == LOG_FILE).unwrap_or(false) {
+            return Err(std::io::Error::from_raw_os_error(32));
+        }
+        fs::rename(a, b)
+    }
+
+    #[test]
+    fn blocked_rotation_keeps_old_files_and_caps_growth() {
+        let dir = tmp("blocked");
+        for n in 1..KEEP_FILES {
+            fs::write(dir.join(format!("{LOG_FILE}.{n}")), format!("old {n}\n")).unwrap();
+        }
+        let mut lf = LogFile::with_limit(&dir, 100);
+        lf.rename = flaky_rename;
+        FAIL_RENAME.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t0 = Instant::now();
+        let line = format!("{}\n", "x ".repeat(14)); // 29 bytes
+        let mut t = t0;
+        for _ in 0..40 {
+            lf.write_entry_at(&line, t);
+            t += Duration::from_millis(100);
+        }
+        for n in 1..KEEP_FILES {
+            assert_eq!(fs::read_to_string(dir.join(format!("{LOG_FILE}.{n}"))).unwrap(), format!("old {n}\n"), "app.log.{n} kept");
+        }
+        let current = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert!(current.len() as u64 <= 200 + 200, "capped near 2 x the limit: {}", current.len());
+        assert_eq!(current.matches("rotation blocked").count(), 1, "{current}");
+        // A minute later, with the file free again, it rotates.
+        FAIL_RENAME.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(lf.write_entry_at(&line, t0 + Duration::from_secs(61)));
+        assert!(fs::read_to_string(dir.join(format!("{LOG_FILE}.1"))).unwrap().contains("rotation blocked"));
+        assert_eq!(fs::read_to_string(dir.join(format!("{LOG_FILE}.2"))).unwrap(), "old 1\n");
+        assert!(!dir.join(format!("{LOG_FILE}.5")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redaction_gaps_from_review_are_closed() {
+        let cases = [
+            ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpw"),
+            (r#"{\"api_key\":\"lowercasekeyvalue1\"}"#, "lowercasekeyvalue1"),
+            ("Bearer\tabc.def.ghi", "abc.def"),
+            ("url?token%3Dsecretvalue99", "secretvalue99"),
+            ("tok abcdefghijklmnopqrstuvwxyz0123456789ab", "abcdefghijklmnop"),
+            ("r8_AbCdEfGh12345678", "AbCdEfGh"),
+        ];
+        for (line, secret) in cases {
+            let r = redact(line);
+            assert!(!r.contains(secret), "{line} -> {r}");
+        }
+        // A long CamelCase note name stays readable.
+        let p = "notes/MyStudyNotesAboutChapter2026Summary.md";
+        assert_eq!(redact(p), p);
+    }
+
+    #[test]
+    fn client_stack_is_capped_to_twenty_lines_without_lone_cr() {
+        let stack: String = (0..50).map(|i| format!("at f{i}\r")).collect::<Vec<_>>().join("\n");
+        let m = client_message("boom\u{2028}x", Some(&stack), None);
+        assert!(!m.contains('\r') && !m.contains('\u{2028}'), "{m:?}");
+        assert_eq!(m.lines().count(), 1 + CLIENT_STACK_LINES + 1, "{m}");
+        assert!(m.ends_with("…(30 more lines)"), "{m}");
+    }
+
+    #[test]
+    fn release_backtrace_is_short_and_skips_unknown_frames() {
+        let bt = "   0: <unknown>\n   1: my_tiny_library::f\n             at src/x.rs:1:1\n   2: <unknown>\n";
+        let m = panic_message("p", None, bt, 20);
+        assert!(!m.contains("<unknown>"), "{m}");
+        assert!(m.contains("my_tiny_library::f"), "{m}");
+        assert_eq!(backtrace_cap(false), 20);
+        assert_eq!(backtrace_cap(true), PANIC_BACKTRACE_LINES);
+    }
+
+    #[test]
+    fn tail_keeps_earlier_panics() {
+        let dir = tmp("panics");
+        let mut text = String::new();
+        for k in 0..4 {
+            text.push_str(&format!("2026-12-24T10:00:0{k}Z ERROR panic: the app hit an internal error (panic) at a.rs:{k}:1: p{k}\n  frame {k}\n"));
+        }
+        for i in 0..300 {
+            text.push_str(&format!("2026-12-24T10:01:00Z INFO x: line {i}\n"));
+        }
+        fs::write(dir.join(LOG_FILE), text).unwrap();
+        let (panics, lines) = tail_with_panics(&dir, 200, 3);
+        assert_eq!(lines.len(), 200);
+        assert_eq!(panics.len(), 3, "{panics:?}");
+        assert!(panics[0][0].contains("a.rs:1:1") && panics[2][0].contains("a.rs:3:1"), "{panics:?}");
+        assert_eq!(panics[0][1], "  frame 1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_before_init_are_kept_and_written_on_init() {
+        let dir = tmp("pending");
+        let mut sink = Sink::new();
+        assert!(!sink.write("early panic\n"));
+        sink.start(LogFile::open(&dir));
+        assert_eq!(fs::read_to_string(dir.join(LOG_FILE)).unwrap(), "early panic\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

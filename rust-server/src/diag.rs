@@ -16,6 +16,8 @@ use crate::AppState;
 /// Bigger bodies are refused before they are read (the message is capped at 4 KB anyway).
 pub const CLIENT_LOG_MAX_BODY: usize = 32 * 1024;
 pub const DIAG_LOG_LINES: usize = 200;
+/// Panics older than the last 200 lines are added too (newest 3).
+pub const DIAG_EARLIER_PANICS: usize = 3;
 
 #[derive(Deserialize)]
 pub struct ClientLog {
@@ -88,7 +90,16 @@ pub fn diagnostic_text(state: &AppState) -> String {
             out.push_str(&format!("  {} {} ({})\n", p.id, p.version, if p.enabled { "on" } else { "off" }));
         }
     }
-    let lines = applog::tail(&log_dir, DIAG_LOG_LINES);
+    let (panics, lines) = applog::tail_with_panics(&log_dir, DIAG_LOG_LINES, DIAG_EARLIER_PANICS);
+    if !panics.is_empty() {
+        out.push_str(&format!("\nearlier panics ({}):\n", panics.len()));
+        for block in panics {
+            for l in block {
+                out.push_str(&l);
+                out.push('\n');
+            }
+        }
+    }
     out.push_str(&format!("\nlast {} log lines:\n", lines.len()));
     for l in lines {
         out.push_str(&l);
