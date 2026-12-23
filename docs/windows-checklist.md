@@ -10,7 +10,7 @@ Windows PC에서 저장소를 받은 뒤 이 순서대로 확인하고, 끝난 �
 | 저장소 받기 | `git clone https://github.com/wshin2000-SJman/studymd-ai.git` |
 | Rust 설치 | https://rustup.rs 에서 `rustup-init.exe` (1.100 이상) |
 | Node 설치 | https://nodejs.org 의 22 LTS |
-| 화면 빌드 | `cd frontend` → `npm ci` → `npm run build` |
+| 화면 빌드 | `cd frontend` → `npm ci --ignore-scripts` → `npm run build` |
 
 ## 1. 자동 시험 (맥에서 한 번도 안 돌아간 코드)
 
