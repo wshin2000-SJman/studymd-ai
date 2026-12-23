@@ -1419,7 +1419,8 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
     }
 
     let raw = fs::read(&dst).unwrap_or_default();
-    let content = editor_text(&String::from_utf8_lossy(&raw));
+    // Never a lossy text for a non-UTF-8 note (same as opening it: refused, so empty here).
+    let content = std::str::from_utf8(&raw).map(editor_text).unwrap_or_default();
     note_response(&dst, root, new_name, content, &raw, None)
 }
 
@@ -2040,5 +2041,27 @@ mod tests {
         assert!(!gone.exists(), "never re-created");
         fs::write(r.p().join("file"), "x").unwrap();
         assert_eq!(probe_root(&r.p().join("file")), "unreadable");
+        #[cfg(unix)]
+        {
+            // No permission (like macOS "Don't Allow" for Documents).
+            use std::os::unix::fs::PermissionsExt;
+            let locked = r.p().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_dir(&locked).is_err() {
+                assert_eq!(probe_root(&locked), "unreadable");
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_of_a_non_utf8_note_never_returns_lossy_text() {
+        let r = Root::new();
+        fs::write(r.p().join("old.md"), [0xC7u8, 0xD1, 0xB1, 0xDB]).unwrap();
+        let (st, body) = parts(rename_note_at(r.p(), "old.md", "new".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["content"], "");
+        assert_eq!(fs::read(r.p().join("new.md")).unwrap(), vec![0xC7u8, 0xD1, 0xB1, 0xDB]);
     }
 }
