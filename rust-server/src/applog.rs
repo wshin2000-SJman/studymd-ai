@@ -480,12 +480,13 @@ pub fn tail(dir: &Path, n: usize) -> Vec<String> {
         let p = if k == 0 { dir.join(LOG_FILE) } else { dir.join(format!("{LOG_FILE}.{k}")) };
         let Ok(bytes) = fs::read(&p) else { continue };
         let text = String::from_utf8_lossy(&bytes);
-        let mut older: Vec<String> = text.lines().map(redact).collect();
+        let mut older: Vec<String> = text.lines().map(str::to_string).collect();
         older.append(&mut lines);
         lines = older;
     }
     let skip = lines.len().saturating_sub(n);
-    lines.split_off(skip)
+    // Only the kept lines are redacted (a full 1 MB file would be slow to scan).
+    lines.split_off(skip).iter().map(|l| redact(l)).collect()
 }
 
 // ---------------------------------------------------------------------------
