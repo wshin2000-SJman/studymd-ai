@@ -40,7 +40,7 @@ def main() -> int:
         page = ctx.new_page()
         page.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
         page.goto(LAUNCH)
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         page.get_by_text("hist", exact=True).first.wait_for(timeout=15000)
 
         # S-H2: an edit keeps the earlier text; it shows in "Previous versions" with a diff.

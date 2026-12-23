@@ -102,7 +102,7 @@ def main() -> int:
         page = ctx.new_page()
         page.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
         page.goto(LAUNCH)
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         page.get_by_text("crash", exact=True).first.wait_for(timeout=15000)
         block_saves(page, "crash.md")
         open_note(page, "crash")
@@ -208,7 +208,7 @@ def main() -> int:
         time.sleep(3)
         assert not server_drafts(), server_drafts()
         page.reload()
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         time.sleep(3)
         assert page.get_by_test_id("draft-recovery").count() == 0, "no recovery for saved text"
         print("ok: saved text leaves no draft")
@@ -269,7 +269,7 @@ def main() -> int:
         pump_until(page_c, lambda: not any(p == "twotab.md" for p, _ in page_c.evaluate(idb_rows)), 10,
                    "discarded in IndexedDB")
         page_c.reload()
-        page_c.wait_for_load_state("networkidle")
+        page_c.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         page_c.wait_for_timeout(3000)
         assert page_c.get_by_test_id("draft-recovery").count() == 0, "discarded text does not come back"
         assert read("twotab.md") == b"twotab base + B!"

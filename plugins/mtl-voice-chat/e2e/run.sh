@@ -31,7 +31,8 @@ docker run --rm -v "$REPO":/repo -v "$NM_VOLUME":/repo/plugins/mtl-voice-chat/no
       const entry = { ...r.entry, min_app_version: \"\", url: \"http://127.0.0.1:\" + process.env.FAKE_PORT + \"/\" + r.file };
       writeFileSync(\"/work/index/entry.json\", JSON.stringify(entry));
     " &&
-    node /repo/scripts/plugins/update-index.mjs /work/index/plugins-index.json /work/index/entry.json'
+    node /repo/scripts/plugins/update-index.mjs /work/index/plugins-index.json /work/index/entry.json &&
+    node /repo/e2e/sign_test_index.mjs /work/key /work/index/plugins-index.json'
 
 # 2. Debug server in its own folder (its data/ and notes/ live next to the binary).
 "$CARGO" build --manifest-path "$REPO/rust-server/Cargo.toml" >/dev/null
@@ -54,7 +55,9 @@ PY
 # 4. Fake servers and the app.
 python3 "$HERE/fake_servers.py" --port "$FAKE_PORT" --static "$WORK/index" >"$WORK/fake.log" 2>&1 &
 FAKE_PID=$!
-MTL_PLUGIN_INDEX_URL="http://127.0.0.1:$FAKE_PORT/plugins-index.json" "$WORK/app/MyTinyLibrary" --no-browser >"$WORK/app.log" 2>&1 &
+# The index is signed with a throwaway key (SEC-M1); debug builds accept its public key here.
+MTL_PLUGIN_INDEX_URL="http://127.0.0.1:$FAKE_PORT/plugins-index.json" \
+  MTL_PLUGIN_INDEX_PUBKEY="$(cat "$WORK/key/public.b64")" "$WORK/app/MyTinyLibrary" --no-browser >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 trap 'kill $APP_PID $FAKE_PID 2>/dev/null || true' EXIT
 LAUNCH=""
