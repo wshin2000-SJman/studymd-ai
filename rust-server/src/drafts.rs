@@ -199,9 +199,12 @@ fn enforce_cap(dir: &Path, keep: &Path, max: usize) {
         }
         if fs::remove_file(&p).is_ok() {
             extra -= 1;
-            eprintln!(
-                "[drafts] more than {max} unsaved-text copies: dropped the oldest ({})",
-                p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            crate::applog::warn(
+                "drafts",
+                &format!(
+                    "more than {max} unsaved-text copies: dropped the oldest ({})",
+                    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                ),
             );
         }
     }

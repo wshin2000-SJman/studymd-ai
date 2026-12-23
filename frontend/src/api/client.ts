@@ -16,6 +16,7 @@ import type {
   VoiceSettings,
 } from '../types';
 import type { Draft, DraftMeta, DraftStore } from '../utils/drafts.ts';
+import type { ClientLogEntry } from '../utils/clientLog.ts';
 
 // Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
 const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
@@ -832,4 +833,21 @@ export async function getPluginConfig(id: string): Promise<unknown> {
 
 export async function setPluginConfig(id: string, value: unknown): Promise<void> {
   await apiJson(`/api/plugins/${encodeURIComponent(id)}/config`, jsonInit('PUT', value));
+}
+
+/** One line for the app's log file (fire-and-forget: a failed send is dropped quietly). */
+export function postClientLog(entry: ClientLogEntry): void {
+  void withTimeout(undefined, 10_000, (signal) =>
+    apiFetch('/api/client-log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entry),
+      signal,
+    })
+  ).catch(() => {});
+}
+
+/** The text behind "Copy diagnostic info" (version, OS, paths, plugins, last log lines). */
+export async function getDiagnostics(): Promise<{ text: string; log_dir: string }> {
+  return apiJson<{ text: string; log_dir: string }>('/api/diagnostics');
 }

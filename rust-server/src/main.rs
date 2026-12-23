@@ -2,8 +2,10 @@
 // and stops by itself a few minutes after its window is closed.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod applog;
 mod audio;
 mod config;
+mod diag;
 mod i18n;
 mod links;
 mod plugins;
@@ -134,6 +136,7 @@ fn spawn_idle_watchdog(state: Arc<AppState>) {
             let idle = state.started.elapsed().saturating_sub(seen);
             if idle_limit_reached(idle, state.had_client.load(Ordering::Relaxed)) {
                 println!("{}", both!("창이 닫혀 있어 My Tiny Library를 종료합니다.", "The window is closed, so My Tiny Library is exiting."));
+                applog::info("app", "the window is closed: exiting");
                 std::process::exit(0);
             }
         }
@@ -625,6 +628,7 @@ fn show_startup_error_dialog(text: &str) {
 fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
     let msg = format!("{STARTUP_FAIL_HEAD}\n\n{detail}");
     eprintln!("{msg}");
+    applog::error("app", &format!("could not start: {detail}"));
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -704,13 +708,22 @@ fn housekeeping(state: &AppState) {
     drafts::cleanup(&state.config.data_dir);
     let pruned = history::prune_all(&notes_root);
     if pruned > 0 {
-        eprintln!("[history] removed {pruned} old earlier versions");
+        applog::info("history", &format!("removed {pruned} old earlier versions"));
     }
 }
 
 fn build_app(state: Arc<AppState>) -> Router {
-    Router::new()
+    let router = Router::new();
+    // Debug builds only: lets the browser check see a panic reach the log.
+    #[cfg(debug_assertions)]
+    let router = router.route("/api/debug/panic", post(diag::debug_panic));
+    router
         .route("/api/health", get(health))
+        .route(
+            "/api/client-log",
+            post(diag::client_log).layer(DefaultBodyLimit::max(diag::CLIENT_LOG_MAX_BODY)),
+        )
+        .route("/api/diagnostics", get(diag::diagnostics))
         .route("/api/session", get(get_session))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
         .route("/api/models/fetch", post(llm::fetch_live_models))
@@ -764,6 +777,8 @@ fn build_app(state: Arc<AppState>) -> Router {
 
 #[tokio::main]
 async fn main() {
+    // First, so a panic anywhere (also while starting) is written to the log.
+    applog::install_panic_hook();
     let no_browser = std::env::args().any(|a| a == "--no-browser");
     let dev_mode = std::env::var("MTL_DEV").map(|v| v.trim() == "1").unwrap_or(false);
     // Blocking file work (and on Windows icacls) stays off the async runtime.
@@ -794,12 +809,14 @@ async fn main() {
         );
     }
     let data_dir = config.data_dir.clone();
+    applog::init(&data_dir);
 
     // Single instance: if an earlier copy is still running, just open its window.
     let instance_path = config.data_dir.join("instance.json");
     let previous = read_instance(&instance_path);
     if let Some(prev) = &previous {
         if !prev.launch_secret.is_empty() && instance_alive(prev.port).await {
+            applog::info("app", &format!("already running on port {}: opening its window", prev.port));
             println!(
                 "{}",
                 both!(
@@ -834,6 +851,10 @@ async fn main() {
     });
 
     let launch_secret = generate_token();
+    let session_token = generate_token();
+    // Never in the log, also not by accident (`applog::redact`).
+    applog::register_secret(&launch_secret);
+    applog::register_secret(&session_token);
     let info = InstanceInfo {
         port,
         launch_secret: launch_secret.clone(),
@@ -845,11 +866,11 @@ async fn main() {
                 tokio::task::spawn_blocking(move || atomic_write_bytes(&path, &bytes, true)).await;
             match written {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("{}", both!("[경고] 실행 정보 파일(instance.json)을 저장하지 못했습니다: {e}", "[warning] Could not save the run-info file (instance.json): {e}")),
-                Err(e) => eprintln!("{}", both!("[경고] 실행 정보 파일(instance.json) 저장 작업이 멈췄습니다: {e}", "[warning] Saving the run-info file (instance.json) stalled: {e}")),
+                Ok(Err(e)) => applog::warn("app", &format!("could not save the run-info file (instance.json): {e}")),
+                Err(e) => applog::warn("app", &format!("saving the run-info file (instance.json) stalled: {e}")),
             }
         }
-        Err(e) => eprintln!("{}", both!("[경고] 실행 정보를 만들지 못했습니다: {e}", "[warning] Could not create the run info: {e}")),
+        Err(e) => applog::warn("app", &format!("could not create the run info: {e}")),
     }
 
     let http_client = reqwest::Client::builder()
@@ -881,7 +902,7 @@ async fn main() {
         stats_cache: Arc::new(RwLock::new(HashMap::new())),
         links_cache: Arc::new(RwLock::new(HashMap::new())),
         http_client,
-        session_token: generate_token(),
+        session_token,
         launch_secret: launch_secret.clone(),
         dev_mode,
         port,
@@ -915,6 +936,16 @@ async fn main() {
         });
     }
 
+    applog::info(
+        "app",
+        &format!(
+            "started: My Tiny Library {} on {}/{}, portable={}, port={port}, dev_mode={dev_mode}, no_browser={no_browser}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            state.config.portable,
+        ),
+    );
     let app = build_app(state);
 
     let url = format!("http://127.0.0.1:{port}");
@@ -943,7 +974,7 @@ async fn main() {
     }
 
     if let Err(e) = axum::serve(listener, app).await {
-        eprintln!("{}", both!("서버 오류: {e}", "Server error: {e}"));
+        applog::error("app", &format!("server error: {e}"));
     }
 }
 
@@ -1943,6 +1974,72 @@ mod tests {
 
     fn t_save(t: &TmpDir, s: &crate::config::AppSettings) {
         ConfigManager::for_test(&t.0).save(s).unwrap();
+    }
+
+    // ---- Diagnosis (S-M5) ----
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_log_needs_the_token_and_caps_the_body() {
+        let t = TmpDir::new();
+        let body = r#"{"level":"error","message":"boom","url":"http://127.0.0.1:8000/?launch=x"}"#;
+        let no_token = get("/api/client-log")
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(send(&t, no_token).await.status(), StatusCode::UNAUTHORIZED);
+        let resp = send(&t, json_req(Method::POST, "/api/client-log", body)).await;
+        assert!(matches!(resp.status(), StatusCode::OK | StatusCode::TOO_MANY_REQUESTS), "{}", resp.status());
+        let huge = format!(r#"{{"message":"{}"}}"#, "x".repeat(diag::CLIENT_LOG_MAX_BODY + 10));
+        assert_eq!(send(&t, json_req(Method::POST, "/api/client-log", &huge)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_has_version_paths_and_log_but_no_keys_or_token() {
+        let t = TmpDir::new();
+        let mut s = t_settings(&t);
+        s.api_keys.insert("gemini".into(), "plain-gemini-key-for-test-01".into());
+        t_save(&t, &s);
+        let logs = t.0.join("data").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("app.log"),
+            format!(
+                "2026-12-24T10:00:00Z WARN x: key plain-gemini-key-for-test-01 token {TOKEN} secret {SECRET}\n2026-12-24T10:00:01Z INFO app: last line\n"
+            ),
+        )
+        .unwrap();
+        let resp = send(&t, authed(Method::GET, "/api/diagnostics").body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains(&format!("version: {}", env!("CARGO_PKG_VERSION"))), "{text}");
+        assert!(text.contains(&format!("os: {}/", std::env::consts::OS)), "{text}");
+        assert!(text.contains("portable: false"), "{text}");
+        assert!(text.contains(&t.0.join("data").display().to_string()), "{text}");
+        assert!(text.contains("INFO app: last line"), "{text}");
+        assert!(text.contains("plugins: none"), "{text}");
+        for secret in ["plain-gemini-key-for-test-01", TOKEN, SECRET] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(v["log_dir"].as_str().unwrap().ends_with("logs"));
+
+        // A panic pushed out of the last 200 lines by later lines is still included.
+        let mut log = String::from("2026-12-24T09:00:00Z ERROR panic: the app hit an internal error (panic) at src/x.rs:1:1: boom\n  0: frame\n");
+        for i in 0..250 {
+            log.push_str(&format!("2026-12-24T09:01:00Z ERROR ui: page noise {i}\n"));
+        }
+        std::fs::write(logs.join("app.log"), log).unwrap();
+        let resp = send(&t, authed(Method::GET, "/api/diagnostics").body(Body::empty()).unwrap()).await;
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains("earlier panics (1):\n2026-12-24T09:00:00Z ERROR panic:"), "{text}");
+        assert!(text.contains("last 200 log lines:") && !text.contains("page noise 49\n") && text.contains("page noise 50\n"), "{text}");
     }
 
     #[test]

@@ -75,7 +75,8 @@ import {
   type Recoverable,
 } from './utils/drafts';
 import { idbDraftStore } from './utils/draftStoreIdb';
-import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
+import { ErrorBoundary, panelFallback, TestCrash } from './components/ErrorBoundary';
+import { reportClientError } from './utils/clientLog';
 import {
   applyFollowUpToMarkdown,
   extractToc,
@@ -380,6 +381,7 @@ export default function App() {
             }),
           (p, err) => {
             console.error(`plugin ${p.id}`, err);
+            reportClientError(err, `plugin ${p.id} ${p.version} failed to start`);
             showToast(t().pluginLoadFailed(p.name[getLang()] || p.id));
           }
         )
@@ -2009,7 +2011,8 @@ export default function App() {
             mobileTab === 'sidebar' ? 'flex w-full' : 'hidden'
           } ${showLeftPane ? 'md:flex md:w-64 lg:w-72' : 'md:hidden'} shrink-0`}
         >
-          <ErrorBoundary fallback={panelFallback}>
+          <ErrorBoundary name="sidebar" fallback={panelFallback}>
+          <TestCrash panel="sidebar" />
           <Sidebar
             notes={notes}
             folders={folders}
@@ -2039,11 +2042,12 @@ export default function App() {
           } min-w-0 flex-1 md:flex`}
         >
           <ErrorBoundary
-            title={tr.noteRenderFailedTitle}
-            description={tr.noteRenderFailedDesc}
+            name="workspace"
+            fallback={(reset, error) => panelFallback(reset, error, tr.panelTextKept)}
             resetKey={activeNotePath}
             onError={retryEditorLoad}
           >
+            <TestCrash panel="workspace" />
             <NoteWorkspace
               notePath={activeNotePath}
               editorKey={noteSessionKey}
@@ -2088,7 +2092,8 @@ export default function App() {
             mobileTab === 'chat' ? 'flex w-full' : 'hidden'
           } ${showRightPane ? 'md:flex md:w-[360px] lg:w-[420px]' : 'md:hidden'} shrink-0`}
         >
-          <ErrorBoundary fallback={panelFallback}>
+          <ErrorBoundary name="chat" fallback={panelFallback}>
+          <TestCrash panel="chat" />
           <ChatPanel
             activeModel={activeModel}
             settings={settings ?? FALLBACK_SETTINGS}
@@ -2143,6 +2148,7 @@ export default function App() {
       {/* Follow-up Modal (Lazy-loaded) */}
       {followUpSelection && (
         <ErrorBoundary
+          name="follow-up"
           fallback={() => null}
           onError={handleFollowUpCrash}
         >
@@ -2169,7 +2175,7 @@ export default function App() {
 
       {/* Previous versions of the open note */}
       {historyOpen && activeNotePath && (
-        <ErrorBoundary fallback={() => null} resetKey={activeNotePath}>
+        <ErrorBoundary name="history" fallback={() => null} resetKey={activeNotePath}>
           <HistoryModal
             notePath={activeNotePath}
             noteName={activeNoteName}
@@ -2183,7 +2189,7 @@ export default function App() {
 
       {/* Trash */}
       {trashOpen && (
-        <ErrorBoundary fallback={() => null}>
+        <ErrorBoundary name="trash" fallback={() => null}>
           <TrashModal
             onRestored={handleTrashRestored}
             onNotify={showToast}
@@ -2195,6 +2201,7 @@ export default function App() {
       {/* Note links graph (Lazy-loaded; links feature) */}
       {graphOpen && linksOn && (
         <ErrorBoundary
+          name="graph"
           fallback={() => null}
           onError={() => { GraphModal.retryAfterFailure(); setGraphOpen(false); showToast(t().graphOpenFailed); }}
         >
@@ -2213,6 +2220,7 @@ export default function App() {
       {/* Settings Modal (Lazy-loaded) */}
       {showSettings && (
         <ErrorBoundary
+          name="settings"
           fallback={() => null}
           onError={() => { SettingsModal.retryAfterFailure(); setShowSettings(false); showToast(t().settingsOpenFailed); }}
         >

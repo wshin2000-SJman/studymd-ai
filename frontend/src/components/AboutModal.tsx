@@ -1,7 +1,94 @@
-import React, { useEffect } from 'react';
-import { X, ExternalLink, User, Globe } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { X, ExternalLink, User, Globe, ClipboardCopy } from 'lucide-react';
 import logo192 from '../assets/logo-192.png';
 import { useT } from '../i18n/useT.ts';
+import { getDiagnostics } from '../api/client.ts';
+
+type DiagState =
+  | { kind: 'idle' }
+  | { kind: 'busy' }
+  | { kind: 'copied'; logDir: string }
+  | { kind: 'manual'; text: string; logDir: string }
+  | { kind: 'failed'; message: string };
+
+/** Clipboard API first, then the old select-and-copy way (some app windows refuse the API). */
+async function copyText(text: string, area: HTMLTextAreaElement | null): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    /* fall through */
+  }
+  if (!area) return false;
+  try {
+    area.value = text;
+    area.focus();
+    area.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  }
+}
+
+/** "진단 정보 복사 / Copy diagnostic info": version, OS, paths, plugins and the last log lines. */
+function DiagnosticsButton() {
+  const tr = useT();
+  const [state, setState] = useState<DiagState>({ kind: 'idle' });
+  const scratch = useRef<HTMLTextAreaElement>(null);
+  const run = async () => {
+    setState({ kind: 'busy' });
+    let d: { text: string; log_dir: string };
+    try {
+      d = await getDiagnostics();
+    } catch (err) {
+      setState({ kind: 'failed', message: (err as Error).message });
+      return;
+    }
+    const ok = await copyText(d.text, scratch.current);
+    setState(ok ? { kind: 'copied', logDir: d.log_dir } : { kind: 'manual', text: d.text, logDir: d.log_dir });
+  };
+  return (
+    <div className="mt-4 text-left">
+      <button
+        type="button"
+        data-testid="diag-copy"
+        onClick={() => void run()}
+        disabled={state.kind === 'busy'}
+        title={tr.diagCopyTip}
+        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-700 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-60"
+      >
+        <ClipboardCopy className="h-3.5 w-3.5" />
+        {state.kind === 'busy' ? tr.diagCopying : tr.diagCopy}
+      </button>
+      <p className="mt-1 text-[11px] leading-snug text-slate-500">{tr.diagCopyTip}</p>
+      {/* Off-screen helper for the fallback copy. */}
+      <textarea ref={scratch} readOnly aria-hidden tabIndex={-1} className="pointer-events-none fixed -left-[9999px] h-px w-px opacity-0" />
+      {state.kind === 'copied' && (
+        <p data-testid="diag-status" className="mt-2 text-[11px] text-emerald-400">{tr.diagCopied}</p>
+      )}
+      {state.kind === 'failed' && (
+        <p data-testid="diag-status" className="mt-2 text-[11px] text-rose-400">{tr.diagLoadFailed(state.message)}</p>
+      )}
+      {state.kind === 'manual' && (
+        <>
+          <p data-testid="diag-status" className="mt-2 text-[11px] text-amber-300">{tr.diagCopyFailed}</p>
+          <textarea
+            data-testid="diag-text"
+            readOnly
+            value={state.text}
+            onFocus={(e) => e.currentTarget.select()}
+            className="mt-1 h-32 w-full resize-none rounded-md border border-slate-700 bg-slate-950 p-2 font-mono text-[10px] text-slate-200"
+          />
+        </>
+      )}
+      {(state.kind === 'copied' || state.kind === 'manual') && (
+        <p className="mt-1 break-all text-[11px] text-slate-500">
+          {tr.diagLogFolder}: <span className="font-mono">{state.logDir}</span>
+        </p>
+      )}
+    </div>
+  );
+}
 
 interface AboutModalProps {
   onClose: () => void;
@@ -82,6 +169,8 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
             </a>
           </div>
         </div>
+
+        <DiagnosticsButton />
 
         <button
           type="button"

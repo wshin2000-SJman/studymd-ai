@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
-use crate::config::{atomic_write_bytes, file_error_text, is_transient_lock, retry_win_io, file_locked_msg, settings_busy_msg};
+use crate::config::{atomic_write_bytes, file_error_text, file_problem, retry_win_io, settings_busy_msg, FileProblem};
 use crate::llm::err_resp;
 use crate::AppState;
 
@@ -863,7 +863,7 @@ pub(crate) fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathB
     // this small note can't be written (it then restores to the top folder by name).
     let id = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if let Err(e) = crate::trash::record(&trash, &id, &original, is_dir) {
-        eprintln!("[trash] couldn't record where a deleted item came from: {e}");
+        crate::applog::warn("trash", &format!("couldn't record where a deleted item came from ({id}): {e}"));
     }
     Ok(dest)
 }
@@ -1371,7 +1371,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         } else if let Err(e) = crate::history::snapshot_throttled(root, &rel, &old) {
             // An ordinary save still goes ahead (refusing it would put the newest text at
             // risk), but the window is told so it can say so.
-            eprintln!("[history] couldn't keep an earlier version of a note: {e}");
+            crate::applog::warn("history", &format!("couldn't keep an earlier version of {rel}: {e}"));
             history_warning = true;
         }
     }
@@ -1649,9 +1649,10 @@ fn rename_via_temp(
 
 /// Friendly (language-aware) text for the usual rename errors; anything else keeps the OS text.
 fn rename_error_text(e: &std::io::Error) -> String {
-    // Windows: PermissionDenied / 32 / 33 mean another program has the file open.
-    if is_transient_lock(e) {
-        return file_locked_msg().into();
+    // Windows: 32 / 33 mean another program has the file open; access denied gets the
+    // permission text (read-only, Controlled folder access).
+    if cfg!(windows) && file_problem(e, true) != FileProblem::Other {
+        return file_error_text(e);
     }
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => crate::tr!("파일 권한이 없어 바꿀 수 없습니다.", "You don't have permission to change this file."),
@@ -1705,7 +1706,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         let old_rel = rel_path(&src, root, note_path.to_string());
         if let Ok(bytes) = fs::read(&src) {
             if let Err(e) = crate::history::snapshot(root, &old_rel, &bytes) {
-                eprintln!("[history] couldn't keep an earlier version before a rename: {e}");
+                crate::applog::warn("history", &format!("couldn't keep an earlier version of {old_rel} before a rename: {e}"));
                 history_warning = true;
             }
         }
@@ -1730,7 +1731,7 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         }
         let new_rel = rel_path(&dst, root, new_name.clone());
         if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
-            eprintln!("[history] couldn't move a note's earlier versions with it: {e}");
+            crate::applog::warn("history", &format!("couldn't move the earlier versions of {old_rel} to {new_rel}: {e}"));
             history_warning = true;
         }
     }
@@ -1834,7 +1835,7 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
     if let Ok(bytes) = fs::read(&target) {
         let rel = rel_path(&target, root, note_path.clone());
         if let Err(e) = crate::history::snapshot(root, &rel, &bytes) {
-            eprintln!("[history] couldn't keep an earlier version before a delete: {e}");
+            crate::applog::warn("history", &format!("couldn't keep an earlier version of {rel} before a delete: {e}"));
             history_warning = true;
         }
     }
@@ -1969,11 +1970,18 @@ mod tests {
         fs::write(&file, "v1").unwrap();
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
         let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v2", None, true))).await;
+        // Replacing a file another program holds open is reported by Windows as either a
+        // sharing violation or "access denied"; both texts name the other program (S-L4).
+        let either = |d: &serde_json::Value, head: &str| {
+            [crate::config::file_locked_msg(), crate::config::no_permission_msg()]
+                .iter()
+                .any(|m| d == &serde_json::Value::String(format!("{head}{m}")))
+        };
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["detail"], format!("노트 저장 실패: {}", file_locked_msg()));
+        assert!(either(&body["detail"], "노트 저장 실패: "), "{}", body["detail"]);
         let (st, body) = parts(delete_note_at(r.p(), "n".into())).await;
         assert_eq!(st, StatusCode::CONFLICT);
-        assert_eq!(body["detail"], format!("노트 삭제 실패: {}", file_locked_msg()));
+        assert!(either(&body["detail"], "노트 삭제 실패: "), "{}", body["detail"]);
         drop(lock);
         assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
     }
@@ -1984,7 +1992,8 @@ mod tests {
         assert_eq!(file_error_text(&e), "disk full");
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         if cfg!(windows) {
-            assert_eq!(file_error_text(&denied), file_locked_msg());
+            assert_eq!(file_error_text(&denied), crate::config::no_permission_msg());
+            assert_eq!(file_error_text(&std::io::Error::from_raw_os_error(32)), crate::config::file_locked_msg());
         } else {
             assert_eq!(file_error_text(&denied), denied.to_string());
         }
@@ -2122,7 +2131,7 @@ mod tests {
             rename_failure_message(&RenameFailure { error: std::io::Error::from(kind), stranded }, r.p())
         };
         let denied = if cfg!(windows) {
-            "다른 프로그램이 파일을 쓰고 있습니다."
+            crate::config::no_permission_msg()
         } else {
             "파일 권한이 없어 바꿀 수 없습니다."
         };
