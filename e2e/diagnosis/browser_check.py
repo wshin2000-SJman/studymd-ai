@@ -41,7 +41,7 @@ def api(page, method, path, body=None):
     """A call with the session token, like the app's own client (status, text)."""
     return page.evaluate(
         """async ([method, path, body]) => {
-            const s = await (await fetch('/api/session')).json();
+            const s = { token: sessionStorage.getItem('mtl_session_token') };  // kept by the page
             const r = await fetch(path, { method, headers: { 'X-StudyMD-Token': s.token,
               'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
             return [r.status, await r.text(), s.token];

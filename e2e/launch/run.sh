@@ -1,6 +1,6 @@
 #!/bin/bash
 # Launch link browser check (PR 5 of the 2026-12-24 hardening, SEC-L1…L3): a launch link works
-# once and for 60 s, reuse shows the "already used or expired" page, the cookie alone is not API
+# once and for 120 s, reuse shows the "already used or expired" page, the cookie alone is not API
 # auth, a second start of the app gets a fresh link from the running copy, and an instance.json
 # from an older version starts a new copy instead of failing.
 # Reuses the helpers of e2e/note-safety/browser_check.py.

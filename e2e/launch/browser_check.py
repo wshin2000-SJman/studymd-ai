@@ -38,24 +38,52 @@ def main() -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch()
 
-        # 1. The launch link opens the app and sets an HttpOnly cookie named with the port.
+        # 1. The launch link opens the app: the page trades the code for the token (kept in this
+        #    tab's sessionStorage) and an HttpOnly file cookie named with the port.
         ctx = browser.new_context(locale="ko-KR")
         page = ctx.new_page()
         resp = page.goto(LAUNCH)
         assert resp is not None and resp.status == 200, resp and resp.status
-        assert page.url == f"{ORIGIN}/", page.url  # the code is gone from the address bar
         app_loaded(page)
+        assert page.url == f"{ORIGIN}/", page.url  # the code is gone from the address bar
         cookies = ctx.cookies(ORIGIN)
         assert [c["name"] for c in cookies] == [f"mtl_session_{PORT}"], cookies
         c = cookies[0]
         assert c["httpOnly"] and c["sameSite"] == "Strict" and c["path"] == "/", c
-        token = page.evaluate("async () => (await (await fetch('/api/session')).json()).token")
-        assert len(token) == 64 and token != c["value"], "the cookie is not the API token"
+        token = page.evaluate("() => sessionStorage.getItem('mtl_session_token')")
+        assert token and len(token) == 64 and token != c["value"], "the cookie is not the API token"
         assert page.evaluate("() => document.cookie") == "", "the page script cannot read the cookie"
-        # The cookie alone is not API auth; the token is.
+        # The cookie alone is not API auth, and it does not give out the token either.
         assert status_of(page, "/api/notes") == 401
         assert status_of(page, "/api/notes", token) == 200
-        print("ok: launch link opens the app; HttpOnly cookie differs from the token; cookie alone is 401")
+        assert status_of(page, "/api/session") == 405, "no GET exchange any more"
+        no_code = page.evaluate("""async () => (await fetch('/api/session', { method: 'POST',
+            headers: { 'Content-Type': 'application/json' }, body: '{}' })).status""")
+        assert no_code == 401, no_code
+        print("ok: launch link opens the app; HttpOnly cookie differs from the token; cookie alone gets neither API nor token")
+
+        # A reload keeps working (the token is kept in this tab).
+        page.reload()
+        app_loaded(page)
+        assert status_of(page, "/api/notes", token) == 200
+        print("ok: reload keeps the app working")
+
+        # The used link in the same tab: the expired page, whose button goes back to the app.
+        resp = page.goto(LAUNCH)
+        assert resp is not None and resp.status == 403, resp and resp.status
+        page.get_by_role("link", name="앱으로 돌아가기 / Back to the app").click()
+        page.wait_for_url(f"{ORIGIN}/")
+        app_loaded(page)
+        print("ok: the expired page's button goes back to the app in a tab that has its token")
+
+        # A tab opened by hand at / (cookie, but no token of its own): asks to start the app again.
+        hand = ctx.new_page()
+        hand.goto(f"{ORIGIN}/")
+        hand.wait_for_url(f"{ORIGIN}/relaunch", timeout=15000)
+        hand.get_by_text("앱 아이콘으로 다시 열어 주세요", exact=False).first.wait_for(timeout=15000)
+        hand.screenshot(path=os.path.join(WORK, "tab-without-token.png"))
+        hand.close()
+        print("ok: a tab without its own token goes to the 'reopen the app' page")
 
         # 2. The same link again, in a fresh browser profile: the expired page, no cookie.
         ctx2 = browser.new_context(locale="ko-KR")
@@ -65,13 +93,14 @@ def main() -> int:
         body = page2.inner_text("body")
         assert EXPIRED_KO in body and EXPIRED_EN in body, body
         assert ctx2.cookies(ORIGIN) == [], ctx2.cookies(ORIGIN)
+        assert page2.get_by_role("link", name="앱으로 돌아가기 / Back to the app").count() == 1
         page2.screenshot(path=os.path.join(WORK, "expired-page.png"))
         # Without the cookie and the token, the API and the page are closed.
         assert status_of(page2, "/api/notes") == 401
         assert status_of(page2, "/api/settings") == 401
-        assert status_of(page2, "/api/session") == 401
+        assert status_of(page2, "/api/session") == 405
         assert page2.goto(f"{ORIGIN}/").status == 403
-        print("ok: used link shows the expired page; no cookie -> API 401, session 401, page 403")
+        print("ok: used link shows the expired page; no cookie -> API 401, page 403")
 
         # 3. The link from a second start works once.
         page3 = ctx2.new_page()
@@ -80,8 +109,8 @@ def main() -> int:
         app_loaded(page3)
         print("ok: second start's link opens the app")
 
-        # 4. An unused link stops working after 60 s.
-        wait = 62 - (time.time() - STARTED)
+        # 4. An unused link stops working after 120 s.
+        wait = 122 - (time.time() - STARTED)
         if wait > 0:
             time.sleep(wait)
         ctx3 = browser.new_context(locale="ko-KR")
@@ -90,7 +119,7 @@ def main() -> int:
         assert resp is not None and resp.status == 403, resp and resp.status
         assert EXPIRED_KO in page4.inner_text("body")
         assert ctx3.cookies(ORIGIN) == []
-        print("ok: an unused link has expired after 60 s")
+        print("ok: an unused link has expired after 120 s")
 
         # The window opened in step 1 keeps working (its cookie and token stay valid).
         assert status_of(page, "/api/notes", token) == 200

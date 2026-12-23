@@ -70,6 +70,13 @@ while kill -0 "$CHECK_PID" 2>/dev/null; do
     echo "app restarted: $(echo "$LAUNCH" | sed -E 's#\?launch=.*##')"
     echo "$LAUNCH" > "$WORK/relaunch.txt"
   fi
+  if [ -f "$WORK/req-link" ]; then
+    # A second start: it gets a fresh link from the running copy, prints it and exits.
+    rm -f "$WORK/req-link"
+    "$WORK/app/MyTinyLibrary" --no-browser >"$WORK/second-start.log" 2>&1 || true
+    grep -o 'http://127.0.0.1:[0-9]*/?launch=[A-Za-z0-9_-]*' "$WORK/second-start.log" | head -1 > "$WORK/link.tmp" || true
+    mv "$WORK/link.tmp" "$WORK/link.txt"
+  fi
   sleep 0.3
 done
 wait "$CHECK_PID"

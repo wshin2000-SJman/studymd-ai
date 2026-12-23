@@ -211,8 +211,8 @@ def main() -> int:
         # S-M3: a configured notes folder that disappears shows a banner, is not re-created,
         # and the library is back after "Check again".
         other = os.path.join(WORK, "app", "usb-notes")
-        # The session cookie is not API auth (SEC-L3): send the token like the app does.
-        token = page.evaluate("async () => (await (await fetch('/api/session')).json()).token")
+        # The session cookie is not API auth (SEC-L3): send the token the page keeps, like the app does.
+        token = page.evaluate("() => sessionStorage.getItem('mtl_session_token')")
         api = page.request
         r = api.put(f"{ORIGIN}/api/settings", data=json.dumps({"notes_dir": other}),
                     headers={"Content-Type": "application/json", "X-StudyMD-Token": token})

@@ -146,7 +146,7 @@ def main() -> int:
 
         # App settings through the API (with the page's session token): fake chat provider. The
         # voice block stays at its default (OpenAI, no key) for the first-use check below.
-        AUTH["X-StudyMD-Token"] = page.evaluate("async () => (await (await fetch('/api/session')).json()).token")
+        AUTH["X-StudyMD-Token"] = page.evaluate("() => sessionStorage.getItem('mtl_session_token')")
         api = page.request
         put_settings(api, {
             "provider": "custom",
@@ -326,7 +326,7 @@ def main() -> int:
         assert len(note_files()) == 1, "a chat with no speech makes no note"
 
         # A launch link works only once (SEC-L1): the second browser below reuses this
-        # window's session cookie instead of the link.
+        # window's file cookie and its token (sessionStorage, like a reopened tab) instead.
         saved_session = ctx.storage_state()
         browser.close()
 
@@ -336,6 +336,7 @@ def main() -> int:
             # so the refusal a real browser gives (NotAllowedError) is simulated in the page.
             b2 = p.chromium.launch(args=["--use-fake-device-for-media-stream"])
             c2 = b2.new_context(locale="ko-KR", timezone_id="Asia/Seoul", storage_state=saved_session)
+            c2.add_init_script("sessionStorage.setItem('mtl_session_token', %s);" % json.dumps(AUTH["X-StudyMD-Token"]))
             c2.add_init_script(
                 "navigator.mediaDevices.getUserMedia = () =>"
                 " Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));"
