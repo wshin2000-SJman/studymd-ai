@@ -619,7 +619,8 @@ pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
 }
 
 /// `cleanup_stale_temp_files` in `dir` and every folder below it, down to `max_depth` levels
-/// (hidden ones like `.trash` and `.history` too). Links are never followed. Returns how many
+/// (hidden ones like `.trash` and `.history` too, but not `.git`/`node_modules`). Links are
+/// never followed. Returns how many
 /// files were removed.
 pub fn cleanup_stale_temp_files_tree(dir: &Path, max_age: Duration, max_depth: usize) -> usize {
     let mut removed = 0;
@@ -636,7 +637,11 @@ pub fn cleanup_stale_temp_files_tree(dir: &Path, max_age: Duration, max_depth: u
         }
         let Ok(entries) = fs::read_dir(&d) else { continue };
         for e in entries.flatten() {
-            // file_type() never follows a link.
+            // file_type() never follows a link. Repositories and packages hold no notes.
+            let name = e.file_name();
+            if matches!(name.to_str(), Some(".git" | "node_modules")) {
+                continue;
+            }
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 stack.push((e.path(), depth + 1));
             }
@@ -1959,6 +1964,20 @@ mod tests {
         // The depth limit holds.
         write_aged(&t.0.join("a/b/c/.deep.md.6.tmp"), old);
         assert_eq!(cleanup_stale_temp_files_tree(&t.0, hour, 2), 0);
+    }
+
+    // Fix round 1 (M9): repository and package folders are skipped.
+    #[test]
+    fn temp_cleanup_skips_git_and_node_modules() {
+        let t = TmpDir::new();
+        let old = Duration::from_secs(7200);
+        for d in [".git/objects", "node_modules/x", "notes"] {
+            fs::create_dir_all(t.0.join(d)).unwrap();
+            write_aged(&t.0.join(d).join(".f.md.1.tmp"), old);
+        }
+        assert_eq!(cleanup_stale_temp_files_tree(&t.0, Duration::from_secs(3600), 5), 1);
+        assert!(t.0.join(".git/objects/.f.md.1.tmp").exists());
+        assert!(t.0.join("node_modules/x/.f.md.1.tmp").exists());
     }
 
     #[test]

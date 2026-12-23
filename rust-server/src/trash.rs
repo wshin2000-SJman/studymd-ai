@@ -4,7 +4,8 @@
 //! restore to the top folder by name.
 //!
 //! Restore never replaces anything: a taken path gets ` (복원됨|restored)`, ` (… 2)`, ...
-//! Deleting for good (one item, or "Empty trash") is only done after the user confirmed it.
+//! Deleting for good (one item, or "Empty trash" of the listed items) is only done after the
+//! user confirmed it, and takes the items' earlier versions (`.history`) with them.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -46,13 +47,19 @@ pub struct TrashItem {
     pub known_path: bool,
     pub deleted_at: String,
     pub kind: &'static str,
-    /// Bytes for a note; number of notes inside for a folder.
+    /// Bytes for a note or file; number of notes inside for a folder.
     pub size: u64,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TrashIdRequest {
     pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmptyRequest {
+    /// The items the user saw in the list (only these are deleted).
+    pub ids: Vec<String>,
 }
 
 fn meta_path(trash: &Path, id: &str) -> PathBuf {
@@ -96,9 +103,26 @@ fn read_meta(trash: &Path, id: &str) -> Option<Meta> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// A trash item name the user may act on: directly inside `.trash`, never a record or a link.
+/// A trash item name the user may act on: exactly one plain file name, on every platform (no
+/// separators, no drive or stream `:`, no control characters, not a hidden record).
+pub(crate) fn valid_id(id: &str) -> bool {
+    if id.is_empty()
+        || id.starts_with('.')
+        || id.contains(['/', '\\', ':'])
+        || id.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let mut parts = Path::new(id).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(id)
+    )
+}
+
+/// The item `id` directly inside `.trash`, never a record or a link.
 fn checked_item(trash: &Path, id: &str) -> Option<(PathBuf, fs::Metadata)> {
-    if id.is_empty() || id.starts_with('.') || id.contains(['/', '\\']) || id == ".." {
+    if !valid_id(id) {
         return None;
     }
     let p = trash.join(id);
@@ -107,6 +131,39 @@ fn checked_item(trash: &Path, id: &str) -> Option<(PathBuf, fs::Metadata)> {
         return None;
     }
     Some((p, m))
+}
+
+/// `folder`, `note`, or `file` (something the app didn't put there: never restored as a note).
+fn kind_of(id: &str, m: &fs::Metadata, meta: Option<&Meta>) -> &'static str {
+    if m.is_dir() {
+        "folder"
+    } else if meta.is_some() || id.to_lowercase().ends_with(".md") {
+        "note"
+    } else {
+        "file"
+    }
+}
+
+/// The note paths the trash still refers to (`history::prune_all` keeps their history).
+pub(crate) struct References(Vec<(String, bool)>);
+
+impl References {
+    pub(crate) fn refers_to(&self, rel: &str) -> bool {
+        let rel = rel.to_lowercase();
+        self.0.iter().any(|(p, folder)| {
+            rel == *p || (*folder && rel.len() > p.len() && rel.starts_with(p.as_str()) && rel.as_bytes()[p.len()] == b'/')
+        })
+    }
+}
+
+pub(crate) fn references(root: &Path) -> References {
+    References(
+        list_items(root)
+            .into_iter()
+            .filter(|i| i.kind != "file")
+            .map(|i| (i.original_path.to_lowercase(), i.kind == "folder"))
+            .collect(),
+    )
 }
 
 fn count_notes(dir: &Path) -> u64 {
@@ -138,7 +195,7 @@ pub(crate) fn list_items(root: &Path) -> Vec<TrashItem> {
         let id = e.file_name().to_string_lossy().to_string();
         let Some((path, m)) = checked_item(&trash, &id) else { continue };
         let meta = read_meta(&trash, &id);
-        let folder = m.is_dir();
+        let kind = kind_of(&id, &m, meta.as_ref());
         let deleted_at = match &meta {
             Some(meta) => meta.deleted_at.clone(),
             None => stamp_of(&id)
@@ -151,8 +208,8 @@ pub(crate) fn list_items(root: &Path) -> Vec<TrashItem> {
             original_path: meta.as_ref().map(|m| m.path.clone()).unwrap_or_else(|| legacy_name(&id)),
             known_path: meta.is_some(),
             deleted_at,
-            kind: if folder { "folder" } else { "note" },
-            size: if folder { count_notes(&path) } else { m.len() },
+            kind,
+            size: if kind == "folder" { count_notes(&path) } else { m.len() },
             id,
         });
     }
@@ -186,66 +243,96 @@ fn not_found() -> Response {
     err_resp(StatusCode::NOT_FOUND, crate::tr!("휴지통에서 찾을 수 없습니다.", "That item isn't in the trash."))
 }
 
+fn restore_failed(e: &std::io::Error) -> Response {
+    err_resp(
+        StatusCode::CONFLICT,
+        crate::tr!("되돌리기 실패: {}", "Couldn't restore it: {}", file_error_text(e)),
+    )
+}
+
 pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(trash) = trash_dir(root) else { return not_found() };
     let Some((src, m)) = checked_item(&trash, id) else { return not_found() };
-    let folder = m.is_dir();
     let meta = read_meta(&trash, id);
-    // The recorded path, if it is still a valid place for a note; else the top folder by name.
-    let wanted = meta
-        .as_ref()
-        .map(|m| m.path.clone())
-        .filter(|p| resolve(root, p, folder).is_some())
-        .unwrap_or_else(|| legacy_name(id));
-    if resolve(root, &wanted, folder).is_none() {
+    let kind = kind_of(id, &m, meta.as_ref());
+    if kind == "file" {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            crate::tr!(
+                "앱이 지운 노트가 아니라 되살리지 않습니다. 노트 폴더 안 .trash 폴더에서 직접 꺼내 주세요.",
+                "This isn't a note the app deleted, so it isn't restored here. Take it out of the .trash folder inside your notes folder yourself."
+            ),
+        );
+    }
+    let folder = kind == "folder";
+    // The recorded path first; the top folder by name if that path can't be used (invalid,
+    // or a parent folder is now a file).
+    let recorded = meta.as_ref().map(|m| m.path.clone());
+    let mut places: Vec<String> = recorded.iter().filter(|p| resolve(root, p, folder).is_some()).cloned().collect();
+    let by_name = legacy_name(id);
+    if !places.contains(&by_name) && resolve(root, &by_name, folder).is_some() {
+        places.push(by_name);
+    }
+    if places.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
             crate::tr!("이 항목은 원래 이름으로 되돌릴 수 없습니다.", "This item can't be restored under its name."),
         );
     }
-    for n in 0..1000u32 {
-        let candidate = if n == 0 { wanted.clone() } else { restored_name(&wanted, folder, n) };
-        let Some(dst) = resolve(root, &candidate, folder) else { break };
-        if fs::symlink_metadata(&dst).is_ok() {
-            continue;
-        }
-        if let Some(parent) = dst.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                return err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    crate::tr!("되돌리기 실패: {}", "Couldn't restore it: {}", file_error_text(&e)),
-                );
+    let mut last_error = None;
+    for wanted in &places {
+        for n in 0..1000u32 {
+            let candidate = if n == 0 { wanted.clone() } else { restored_name(wanted, folder, n) };
+            let Some(dst) = resolve(root, &candidate, folder) else { break };
+            if fs::symlink_metadata(&dst).is_ok() {
+                continue;
             }
-        }
-        match rename_no_replace(&src, &dst) {
-            Ok(()) => {
-                let _ = fs::remove_file(meta_path(&trash, id));
-                let path = dst
-                    .strip_prefix(root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or(candidate);
-                return Json(serde_json::json!({
-                    "restored": true,
-                    "path": path,
-                    "kind": if folder { "folder" } else { "note" },
-                    "renamed": n > 0,
-                }))
-                .into_response();
+            if let Some(parent) = dst.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    last_error = Some(e);
+                    break; // try the next place
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return err_resp(
-                    StatusCode::CONFLICT,
-                    crate::tr!("되돌리기 실패: {}", "Couldn't restore it: {}", file_error_text(&e)),
-                )
+            match rename_no_replace(&src, &dst) {
+                Ok(()) => {
+                    let _ = fs::remove_file(meta_path(&trash, id));
+                    let path = dst
+                        .strip_prefix(root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or(candidate);
+                    // Under another name: the note's earlier versions come along, unless a
+                    // note lives at the old path now (then they may be that note's).
+                    if let Some(old) = recorded.as_deref() {
+                        if !folder && old != path && !crate::history::note_lives(root, old) {
+                            if let Err(e) = crate::history::move_history(root, old, &path) {
+                                eprintln!("[trash] couldn't move earlier versions with a restored note: {e}");
+                            }
+                        }
+                    }
+                    return Json(serde_json::json!({
+                        "restored": true,
+                        "path": path,
+                        "kind": kind,
+                        "renamed": n > 0 || (recorded.is_some() && Some(wanted) != recorded.as_ref()),
+                    }))
+                    .into_response();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    last_error = Some(e);
+                    break;
+                }
             }
         }
     }
-    err_resp(
-        StatusCode::CONFLICT,
-        crate::tr!("되돌릴 이름을 정하지 못했습니다.", "Couldn't find a free name to restore it under."),
-    )
+    match last_error {
+        Some(e) => restore_failed(&e),
+        None => err_resp(
+            StatusCode::CONFLICT,
+            crate::tr!("되돌릴 이름을 정하지 못했습니다.", "Couldn't find a free name to restore it under."),
+        ),
+    }
 }
 
 fn remove_item(path: &Path, m: &fs::Metadata) -> std::io::Result<()> {
@@ -257,38 +344,67 @@ fn remove_item(path: &Path, m: &fs::Metadata) -> std::io::Result<()> {
     }
 }
 
+/// After items were deleted for good: their earlier versions go too, except where a note lives
+/// now or another trash item still refers to the path. Items without a record keep theirs.
+fn forget_histories(root: &Path, gone: &[Meta]) {
+    if gone.is_empty() {
+        return;
+    }
+    let refs = references(root);
+    for meta in gone {
+        crate::history::forget(root, &meta.path, meta.folder, &|p: &str| refs.refers_to(p));
+    }
+}
+
+/// Deletes one item for good. Returns its record, if it had one.
+fn delete_one(trash: &Path, id: &str) -> Option<std::io::Result<Option<Meta>>> {
+    let (path, m) = checked_item(trash, id)?;
+    let meta = read_meta(trash, id).map(|mut meta| {
+        meta.folder = meta.folder || m.is_dir();
+        meta
+    });
+    Some(remove_item(&path, &m).map(|_| {
+        let _ = fs::remove_file(meta_path(trash, id));
+        meta
+    }))
+}
+
 pub(crate) fn delete_at(root: &Path, id: &str) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(trash) = trash_dir(root) else { return not_found() };
-    let Some((path, m)) = checked_item(&trash, id) else { return not_found() };
-    if let Err(e) = remove_item(&path, &m) {
-        return err_resp(
+    match delete_one(&trash, id) {
+        None => not_found(),
+        Some(Err(e)) => err_resp(
             StatusCode::CONFLICT,
             crate::tr!("영구 삭제 실패: {}", "Couldn't delete it for good: {}", file_error_text(&e)),
-        );
+        ),
+        Some(Ok(meta)) => {
+            forget_histories(root, &meta.into_iter().collect::<Vec<_>>());
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
     }
-    let _ = fs::remove_file(meta_path(&trash, id));
-    Json(serde_json::json!({ "deleted": true })).into_response()
 }
 
-/// Everything inside `.trash` (items and their records), not `.trash` itself.
-pub(crate) fn empty_at(root: &Path) -> Response {
+/// "Empty trash": deletes for good exactly the items the user saw (`ids`); anything trashed
+/// since stays. Ids that aren't in the trash any more are skipped.
+pub(crate) fn empty_at(root: &Path, ids: &[String]) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(trash) = trash_dir(root) else {
         return Json(serde_json::json!({ "removed": 0, "failed": 0 })).into_response();
     };
     let (mut removed, mut failed) = (0u32, 0u32);
-    if let Ok(entries) = fs::read_dir(&trash) {
-        for e in entries.flatten() {
-            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
-            let is_record = e.file_name().to_string_lossy().ends_with(META_SUFFIX);
-            match remove_item(&e.path(), &m) {
-                Ok(()) if !is_record => removed += 1,
-                Ok(()) => {}
-                Err(_) => failed += 1,
+    let mut gone = Vec::new();
+    for id in ids {
+        match delete_one(&trash, id) {
+            None => {}
+            Some(Ok(meta)) => {
+                removed += 1;
+                gone.extend(meta);
             }
+            Some(Err(_)) => failed += 1,
         }
     }
+    forget_histories(root, &gone);
     if failed > 0 {
         return err_resp(
             StatusCode::CONFLICT,
@@ -323,12 +439,12 @@ pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<Tra
     blocking(move || delete_at(&root, &req.id)).await
 }
 
-pub async fn empty_trash(State(state): State<Arc<AppState>>) -> Response {
+pub async fn empty_trash(State(state): State<Arc<AppState>>, Json(req): Json<EmptyRequest>) -> Response {
     let root = match notes_root_for_write(&state) {
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || empty_at(&root)).await
+    blocking(move || empty_at(&root, &req.ids)).await
 }
 
 #[cfg(test)]
@@ -479,13 +595,14 @@ mod tests {
         assert!(!r.p().join(".trash").join(&a).exists());
         assert!(!meta_path(&r.p().join(".trash"), &a).exists());
         assert_eq!(list_items(r.p()).len(), 2);
-        let (st, body) = parts(empty_at(r.p())).await;
+        let ids: Vec<String> = list_items(r.p()).into_iter().map(|i| i.id).collect();
+        let (st, body) = parts(empty_at(r.p(), &ids)).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["removed"], 2);
         assert!(list_items(r.p()).is_empty());
         assert_eq!(fs::read_dir(r.p().join(".trash")).unwrap().count(), 0);
         // An empty or missing trash is fine.
-        assert_eq!(parts(empty_at(r.p())).await.0, StatusCode::OK);
+        assert_eq!(parts(empty_at(r.p(), &[])).await.0, StatusCode::OK);
     }
 
     #[test]
@@ -496,5 +613,134 @@ mod tests {
         assert!(n.ends_with(" 3).md"), "{n}");
         let n = restored_name("dir", true, 2);
         assert!(n.starts_with("dir (") && n.ends_with(" 2)"), "{n}");
+    }
+
+    // Fix round 1 (I1): an id is exactly one plain name, on every platform.
+    #[test]
+    fn ids_must_be_one_plain_name() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "C:", "C:foo", "a:b", "\\\\server\\x", "/etc/passwd", "/", "a\0b", "a\nb", ".hidden", "x.md:stream"] {
+            assert!(!valid_id(bad), "{bad:?}");
+        }
+        assert!(valid_id("20261224-101500-note.md"));
+        assert!(valid_id("20261224-101500-2-한글 노트.md"));
+    }
+
+    fn history_of(root: &Path, rel: &str) -> bool {
+        root.join(".history").join(rel).exists()
+    }
+
+    // Fix round 1 (I2): deleting for good removes the note's earlier versions too, unless a
+    // note lives at that path now or another trash item still refers to it.
+    #[tokio::test]
+    async fn deleting_for_good_removes_earlier_versions() {
+        let r = Root::new();
+        crate::history::snapshot(r.p(), "a.md", b"old a").unwrap();
+        let a = trash_note(r.p(), "a.md", "a");
+        assert!(history_of(r.p(), "a.md"));
+        assert_eq!(parts(delete_at(r.p(), &a)).await.0, StatusCode::OK);
+        assert!(!history_of(r.p(), "a.md"));
+
+        // A live note at the path keeps its history.
+        crate::history::snapshot(r.p(), "b.md", b"old b").unwrap();
+        let b = trash_note(r.p(), "b.md", "b");
+        fs::write(r.p().join("b.md"), "a new b").unwrap();
+        assert_eq!(parts(delete_at(r.p(), &b)).await.0, StatusCode::OK);
+        assert!(history_of(r.p(), "b.md"));
+
+        // Deleted twice: removing one item keeps the history for the other.
+        crate::history::snapshot(r.p(), "c.md", b"old c").unwrap();
+        let c1 = trash_note(r.p(), "c.md", "c1");
+        let c2 = trash_note(r.p(), "c.md", "c2");
+        assert_eq!(parts(delete_at(r.p(), &c1)).await.0, StatusCode::OK);
+        assert!(history_of(r.p(), "c.md"));
+        assert_eq!(parts(delete_at(r.p(), &c2)).await.0, StatusCode::OK);
+        assert!(!history_of(r.p(), "c.md"));
+
+        // Old items without a record: history left alone.
+        crate::history::snapshot(r.p(), "old.md", b"x").unwrap();
+        fs::write(r.p().join(".trash/20250101-090000-old.md"), "old").unwrap();
+        assert_eq!(parts(delete_at(r.p(), "20250101-090000-old.md")).await.0, StatusCode::OK);
+        assert!(history_of(r.p(), "old.md"));
+    }
+
+    #[tokio::test]
+    async fn empty_trash_removes_earlier_versions_of_what_it_deletes() {
+        let r = Root::new();
+        crate::history::snapshot(r.p(), "f/n.md", b"x").unwrap();
+        crate::history::snapshot(r.p(), "f/live.md", b"x").unwrap();
+        crate::history::snapshot(r.p(), "m.md", b"x").unwrap();
+        fs::create_dir_all(r.p().join("f")).unwrap();
+        fs::write(r.p().join("f/n.md"), "n").unwrap();
+        let f = crate::notes::move_to_trash(r.p(), &r.p().join("f")).unwrap();
+        let f = f.file_name().unwrap().to_string_lossy().to_string();
+        fs::create_dir_all(r.p().join("f")).unwrap();
+        fs::write(r.p().join("f/live.md"), "live").unwrap();
+        let m = trash_note(r.p(), "m.md", "m");
+        let (st, _) = parts(empty_at(r.p(), &[f, m])).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!history_of(r.p(), "f/n.md"));
+        assert!(history_of(r.p(), "f/live.md"));
+        assert!(!history_of(r.p(), "m.md"));
+    }
+
+    // Fix round 1 (M1): "Empty trash" deletes only the items the user saw.
+    #[tokio::test]
+    async fn empty_trash_deletes_only_the_listed_items() {
+        let r = Root::new();
+        let a = trash_note(r.p(), "a.md", "a");
+        let b = trash_note(r.p(), "b.md", "b");
+        let (st, body) = parts(empty_at(r.p(), &[a.clone(), "../evil".into(), "missing".into()])).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], 1);
+        let left: Vec<String> = list_items(r.p()).into_iter().map(|i| i.id).collect();
+        assert_eq!(left, vec![b]);
+    }
+
+    // Fix round 1 (M4): restored under a free name, the note takes its history along when no
+    // note lives at the old path.
+    #[tokio::test]
+    async fn a_note_restored_under_a_new_name_takes_its_history() {
+        let r = Root::new();
+        crate::history::snapshot(r.p(), "n.md", b"older").unwrap();
+        let id = trash_note(r.p(), "n.md", "text");
+        fs::create_dir_all(r.p().join("n.md")).unwrap(); // a folder took the name
+        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let new = body["path"].as_str().unwrap().to_string();
+        assert!(history_of(r.p(), &new), "{new}");
+        assert_eq!(crate::history::list(r.p(), "n.md").unwrap().len(), 0);
+        // A live note at the old path keeps the history there.
+        crate::history::snapshot(r.p(), "k.md", b"older").unwrap();
+        let id = trash_note(r.p(), "k.md", "text");
+        fs::write(r.p().join("k.md"), "live").unwrap();
+        let (_, body) = parts(restore_at(r.p(), &id)).await;
+        assert!(history_of(r.p(), "k.md"));
+        assert!(!history_of(r.p(), body["path"].as_str().unwrap()));
+    }
+
+    // Fix round 1 (M6): a recorded folder that is now a file falls back to the top folder.
+    #[tokio::test]
+    async fn a_blocked_recorded_path_falls_back_to_the_top_folder() {
+        let r = Root::new();
+        let id = trash_note(r.p(), "sub/n.md", "text");
+        fs::remove_dir(r.p().join("sub")).unwrap();
+        fs::write(r.p().join("sub"), "now a file").unwrap();
+        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], "n.md");
+        assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "text");
+    }
+
+    // Fix round 1 (M7): a file the app didn't put there is listed but never restored as a note.
+    #[tokio::test]
+    async fn foreign_files_are_listed_but_not_restored() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join(".trash")).unwrap();
+        fs::write(r.p().join(".trash/photo.jpg"), "jpg").unwrap();
+        let items = list_items(r.p());
+        assert_eq!(items[0].kind, "file");
+        assert_eq!(parts(restore_at(r.p(), "photo.jpg")).await.0, StatusCode::BAD_REQUEST);
+        assert!(r.p().join(".trash/photo.jpg").exists());
+        assert!(!r.p().join("photo.jpg.md").exists());
     }
 }

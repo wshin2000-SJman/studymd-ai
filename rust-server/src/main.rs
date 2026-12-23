@@ -1411,7 +1411,7 @@ mod tests {
         let r = app.clone().oneshot(call(Method::POST, "/api/trash/restore", serde_json::json!({ "id": tid }))).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(std::fs::read_to_string(notes.join("n.md")).unwrap(), "v0");
-        let r = app.clone().oneshot(post_empty("/api/trash/empty")).await.unwrap();
+        let r = app.clone().oneshot(call(Method::POST, "/api/trash/empty", serde_json::json!({ "ids": [] }))).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         // No token, no access.
         let r = app.oneshot(get("/api/trash").body(Body::empty()).unwrap()).await.unwrap();

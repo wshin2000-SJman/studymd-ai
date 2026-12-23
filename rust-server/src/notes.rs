@@ -67,6 +67,10 @@ pub struct NoteContent {
     pub root_id: String,
     /// The file is read-only: the app shows it but never saves over it.
     pub read_only: bool,
+    /// The change was made, but the text it replaced couldn't be kept as an earlier version
+    /// (`.history` can't be used). Only present when true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_warning: bool,
 }
 
 /// Whether the notes folder can be used: `ok`, `missing` (not there: drive unplugged,
@@ -1056,6 +1060,19 @@ fn note_response(
     raw: &[u8],
     meta: Option<&fs::Metadata>,
 ) -> Response {
+    note_response_warn(target, root, fallback, content, raw, meta, false)
+}
+
+/// `note_response` with `history_warning` (see `NoteContent`).
+fn note_response_warn(
+    target: &Path,
+    root: &Path,
+    fallback: String,
+    content: String,
+    raw: &[u8],
+    meta: Option<&fs::Metadata>,
+    history_warning: bool,
+) -> Response {
     let fresh;
     let meta = match meta {
         Some(m) => Some(m),
@@ -1077,6 +1094,7 @@ fn note_response(
         hash: sha256_hex(raw),
         root_id: root_id(root),
         read_only,
+        history_warning,
     })
     .into_response()
 }
@@ -1341,6 +1359,7 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
         }
     }
     let bytes = bytes_for_file(&old, &req.content);
+    let mut history_warning = false;
     if bytes != old {
         let rel = rel_path(&target, root, note_path.clone());
         if req.force || req.reason.is_some() {
@@ -1350,15 +1369,17 @@ fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Res
                 return keep_first_failed(&e);
             }
         } else if let Err(e) = crate::history::snapshot_throttled(root, &rel, &old) {
-            // An ordinary save still goes ahead: refusing it would put the newest text at risk.
+            // An ordinary save still goes ahead (refusing it would put the newest text at
+            // risk), but the window is told so it can say so.
             eprintln!("[history] couldn't keep an earlier version of a note: {e}");
+            history_warning = true;
         }
     }
     if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("노트 저장 실패: {}", "Couldn't save the note: {}", file_error_text(&e)));
     }
     let content = editor_text(&req.content);
-    let resp = note_response(&target, root, note_path, content, &bytes, None);
+    let resp = note_response_warn(&target, root, note_path, content, &bytes, None, history_warning);
     drop(_guard);
     resp
 }
@@ -1667,19 +1688,21 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         Err(r) => return r,
     };
 
+    let mut history_warning = false;
     if dst != src {
-        // Keep the text under its old name first (a rename never loses text, so a failure
-        // here only gets logged).
-        let old_rel = rel_path(&src, root, note_path.to_string());
-        if let Ok(bytes) = fs::read(&src) {
-            if let Err(e) = crate::history::snapshot(root, &old_rel, &bytes) {
-                eprintln!("[history] couldn't keep an earlier version before a rename: {e}");
-            }
-        }
         // On case-insensitive file systems `dst` "exists" when only the letter case changes.
         let case_only = dst.exists() && is_same_file(&src, &dst);
         if dst.exists() && !case_only {
             return err_resp(StatusCode::CONFLICT, crate::tr!("대상 이름의 노트가 이미 존재합니다.", "A note with the target name already exists."));
+        }
+        // Keep the text under its old name first (a rename never loses text, so a failure
+        // here doesn't stop it; the window is told).
+        let old_rel = rel_path(&src, root, note_path.to_string());
+        if let Ok(bytes) = fs::read(&src) {
+            if let Err(e) = crate::history::snapshot(root, &old_rel, &bytes) {
+                eprintln!("[history] couldn't keep an earlier version before a rename: {e}");
+                history_warning = true;
+            }
         }
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
@@ -1703,13 +1726,14 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         let new_rel = rel_path(&dst, root, new_name.clone());
         if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
             eprintln!("[history] couldn't move a note's earlier versions with it: {e}");
+            history_warning = true;
         }
     }
 
     let raw = fs::read(&dst).unwrap_or_default();
     // Never a lossy text for a non-UTF-8 note (same as opening it: refused, so empty here).
     let content = std::str::from_utf8(&raw).map(editor_text).unwrap_or_default();
-    note_response(&dst, root, new_name, content, &raw, None)
+    note_response_warn(&dst, root, new_name, content, &raw, None, history_warning)
 }
 
 /// Renames `src` to `dst`, failing with `AlreadyExists` instead of replacing a file at `dst`
@@ -1800,16 +1824,22 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
         return err_resp(StatusCode::NOT_FOUND, crate::tr!("노트를 찾을 수 없습니다.", "Note not found."));
     }
     // The note goes to the trash whole; its history stays at its path for a restore.
+    let mut history_warning = false;
     if let Ok(bytes) = fs::read(&target) {
         let rel = rel_path(&target, root, note_path.clone());
         if let Err(e) = crate::history::snapshot(root, &rel, &bytes) {
             eprintln!("[history] couldn't keep an earlier version before a delete: {e}");
+            history_warning = true;
         }
     }
     if let Err(e) = move_to_trash(root, &target) {
         return err_resp(StatusCode::CONFLICT, crate::tr!("노트 삭제 실패: {}", "Couldn't delete the note: {}", file_error_text(&e)));
     }
-    Json(serde_json::json!({ "deleted": true, "path": note_path, "moved_to_trash": true })).into_response()
+    let mut body = serde_json::json!({ "deleted": true, "path": note_path, "moved_to_trash": true });
+    if history_warning {
+        body["history_warning"] = serde_json::Value::Bool(true);
+    }
+    Json(body).into_response()
 }
 
 #[cfg(test)]
@@ -2556,5 +2586,42 @@ mod tests {
         assert_eq!(parts(restore_version_at(r.p(), req)).await.0, StatusCode::FORBIDDEN);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "now");
+    }
+
+    // Fix round 1 (I3, M10): when `.history` can't be used, ordinary saves, renames and
+    // deletes still happen and say so (`history_warning`); nothing is said when it works.
+    #[tokio::test]
+    async fn a_broken_history_folder_is_reported_but_does_not_block() {
+        let r = Root::new();
+        fs::write(r.p().join("n.md"), "v0").unwrap();
+        let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v1", None, false))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.get("history_warning").is_none(), "{body}");
+
+        let r = Root::new();
+        fs::write(r.p().join("n.md"), "v0").unwrap();
+        fs::write(r.p().join("m.md"), "m").unwrap();
+        fs::write(r.p().join(crate::history::HISTORY_DIR), "not a folder").unwrap();
+        let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v1", None, false))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["history_warning"], true, "{body}");
+        let (st, body) = parts(rename_note_at(r.p(), "n.md", "renamed".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["history_warning"], true, "{body}");
+        assert_eq!(fs::read_to_string(r.p().join("renamed.md")).unwrap(), "v1");
+        let (st, body) = parts(delete_note_at(r.p(), "m.md".into())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["history_warning"], true, "{body}");
+        assert!(!r.p().join("m.md").exists());
+    }
+
+    // Fix round 1 (M3): a refused rename keeps no copy.
+    #[tokio::test]
+    async fn a_refused_rename_keeps_no_copy() {
+        let r = Root::new();
+        fs::write(r.p().join("a.md"), "a").unwrap();
+        fs::write(r.p().join("b.md"), "b").unwrap();
+        assert_eq!(parts(rename_note_at(r.p(), "a.md", "b".into())).await.0, StatusCode::CONFLICT);
+        assert!(history_copies(r.p(), "a.md").is_empty());
     }
 }
