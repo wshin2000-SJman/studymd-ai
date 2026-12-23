@@ -135,10 +135,12 @@ def phase_a(browser):
     pump_until(page, lambda: page.evaluate("() => document.documentElement.dataset.hello") == "0.2.0", 15, "plugin 0.2.0 ran")
     pump_until(page, lambda: page.evaluate("() => localStorage.getItem('studymd_plugin_start_failures')") == "0", 25, "count back to 0")
     print("ok: plugin 0.2.0 loaded and the start counted as good")
-    # Quick reloads (a quick look, the user pressing reload) are not failed starts.
+    # Quick reloads after the plugins loaded (a quick look, the user pressing reload) are not
+    # failed starts. (Leaving while they still load does count.)
     for _ in range(3):
         page.reload()
         page.wait_for_load_state("load")
+        pump_until(page, lambda: page.evaluate("() => document.documentElement.dataset.hello") == "0.2.0", 15, "plugin loaded")
     app_loaded(page)
     pump_until(page, lambda: page.evaluate("() => document.documentElement.dataset.hello") == "0.2.0", 15, "plugin ran after quick reloads")
     assert page.get_by_test_id("plugin-safe-mode-banner").count() == 0

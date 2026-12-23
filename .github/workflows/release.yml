@@ -84,11 +84,17 @@ jobs:
       # release has a valid plugins-index.json.sig would break plugin install/update for everyone,
       # so stop here. Fix: run the "Plugin release" workflow by hand ("Re-sign the plugin index"),
       # see docs/plugin-index-signing.md. Needs no secret: it only checks with the public key.
+      # Only tag runs (the ones that publish) are checked.
       - name: Check the plugin index is signed with the app's key
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Only a run that publishes a release (tag push) is gated; manual test builds just say so.
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "::notice::Not a release run (no v* tag): plugin index signature check skipped."
+            exit 0
+          fi
           mkdir -p plugin-index-check
           if ! gh release download plugins-index --repo "$GITHUB_REPOSITORY" --dir plugin-index-check \
               --pattern plugins-index.json --pattern plugins-index.json.sig; then
