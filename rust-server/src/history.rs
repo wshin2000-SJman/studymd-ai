@@ -140,9 +140,7 @@ fn snapshot_at(
 ) -> std::io::Result<Option<PathBuf>> {
     let dir = note_history_dir(root, rel_path)?;
     if let Some(newest) = newest_copy(&dir) {
-        if fs::read(&newest).ok().as_deref() == Some(bytes) {
-            return Ok(Some(newest));
-        }
+        // The time first: an autosave every few seconds then never reads the copy.
         if throttle {
             let name = newest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if let Some(t) = copy_time(&name) {
@@ -150,6 +148,9 @@ fn snapshot_at(
                     return Ok(None);
                 }
             }
+        }
+        if fs::read(&newest).ok().as_deref() == Some(bytes) {
+            return Ok(Some(newest));
         }
     }
     fs::create_dir_all(&dir)?;
