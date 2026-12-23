@@ -8,6 +8,7 @@ mod i18n;
 mod links;
 mod plugins;
 mod llm;
+mod history;
 mod notes;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
@@ -717,6 +718,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/folders/*path", delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
         .route("/api/notes/assets/:filename", get(notes::get_asset))
+        .route("/api/history/snapshot", post(notes::snapshot_note))
+        .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
         .route(
             "/api/notes/*path",
             get(notes::read_note)
@@ -1243,6 +1246,191 @@ mod tests {
         assert!(t.0.join("data").join(&name).is_file());
         let second = body_json(app.oneshot(req()).await.unwrap()).await;
         assert!(second.get("settings_reset_backup").is_none(), "{second}");
+    }
+
+    // S-M3: a configured notes folder that disappeared is reported, never shown as an empty
+    // library and never re-created.
+    #[tokio::test]
+    async fn missing_notes_folder_is_reported_and_not_recreated() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let gone = t.0.join("usb-notes");
+        std::fs::write(
+            t.0.join("data/settings.json"),
+            serde_json::json!({ "notes_dir": gone.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let app = build_app(test_state(&t));
+        let auth = |b: axum::http::request::Builder| b.header("x-studymd-token", TOKEN);
+
+        let resp = app.clone().oneshot(auth(get("/api/notes")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(resp).await;
+        assert_eq!(body["notes_folder"]["status"], "missing");
+        assert!(body["detail"].as_str().unwrap().contains("노트는 지워지지 않았습니다"), "{body}");
+
+        let req = auth(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/notes")
+                .header(header::HOST, "127.0.0.1:8000")
+                .header(header::CONTENT_TYPE, "application/json"),
+        )
+        .body(Body::from(r#"{"name":"new"}"#))
+        .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let settings = body_json(app.clone().oneshot(auth(get("/api/settings")).body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(settings["notes_folder"]["status"], "missing");
+        assert_eq!(settings["notes_folder"]["path"], gone.to_string_lossy().as_ref());
+        assert!(!gone.exists(), "the missing folder must not be re-created empty");
+
+        // Plugged back in: everything works again.
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("a.md"), "x").unwrap();
+        let resp = app.clone().oneshot(auth(get("/api/notes")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let settings = body_json(app.oneshot(auth(get("/api/settings")).body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(settings["notes_folder"]["status"], "ok");
+    }
+
+    fn put_json(uri: &str, body: serde_json::Value) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    // Fix round 1 (I-1): saving other settings (model, voice) while the configured notes folder
+    // is missing never re-creates it; picking a folder does create it.
+    #[tokio::test]
+    async fn saving_other_settings_keeps_a_missing_notes_folder_missing() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let gone = t.0.join("usb-notes");
+        std::fs::write(
+            t.0.join("data/settings.json"),
+            serde_json::json!({ "notes_dir": gone.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let app = build_app(test_state(&t));
+        let path = gone.to_string_lossy().to_string();
+        for body in [
+            serde_json::json!({ "model": "gemini/other" }),
+            serde_json::json!({ "voice": { "engine": "openai", "voice": "", "speed": 1.0, "local_base": "",
+                "stt_model": "", "tts_model": "", "barge_in": true } }),
+            // The settings window always sends the folder, unchanged.
+            serde_json::json!({ "model": "gemini/third", "notes_dir": path }),
+        ] {
+            let resp = app.clone().oneshot(put_json("/api/settings", body.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{body}");
+            let json = body_json(resp).await;
+            assert_eq!(json["notes_folder"]["status"], "missing", "{body}");
+            assert!(!gone.exists(), "re-created by {body}");
+        }
+        let elsewhere = t.0.join("new-notes");
+        let resp = app
+            .oneshot(put_json("/api/settings", serde_json::json!({ "notes_dir": elsewhere.to_string_lossy() })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(elsewhere.is_dir(), "a folder the user picks is created");
+    }
+
+    // Fix round 1 (m-6): earlier versions in .history never show up in search, stats or links.
+    #[tokio::test]
+    async fn history_copies_stay_out_of_search_stats_and_links() {
+        let t = TmpDir::new();
+        let notes = t.0.join("notes");
+        std::fs::create_dir_all(notes.join(".history/n.md")).unwrap();
+        std::fs::write(notes.join("n.md"), "plain").unwrap();
+        std::fs::write(notes.join(".history/n.md/20261224-101500.md"), "findme [[secret-link]]").unwrap();
+        let app = build_app(test_state(&t));
+        let auth = |uri: &str| get(uri).header("x-studymd-token", TOKEN).body(Body::empty()).unwrap();
+        let search = body_json(app.clone().oneshot(auth("/api/notes/search?q=findme")).await.unwrap()).await;
+        assert_eq!(search, serde_json::json!([]));
+        let stats = body_json(app.clone().oneshot(auth("/api/notes/stats")).await.unwrap()).await;
+        assert_eq!(stats["total_notes"], 1);
+        assert_eq!(stats["total_folders"], 0);
+        let links = body_json(app.clone().oneshot(auth("/api/notes/links")).await.unwrap()).await;
+        assert!(!links.to_string().contains("secret-link"), "{links}");
+        let folders = body_json(app.oneshot(auth("/api/notes/folders")).await.unwrap()).await;
+        assert_eq!(folders, serde_json::json!([]));
+    }
+
+    fn post_empty(uri: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    // Fix round 2 (N-2): the user may ask for an empty folder at the configured place; exactly
+    // that folder is created, never its missing parents, never during a fallback.
+    #[tokio::test]
+    async fn recreate_notes_folder_creates_exactly_the_configured_folder() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let settings = t.0.join("data/settings.json");
+        let gone = t.0.join("usb-notes");
+        std::fs::write(&settings, serde_json::json!({ "notes_dir": gone.to_string_lossy() }).to_string()).unwrap();
+        let app = build_app(test_state(&t));
+        let resp = app.clone().oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["notes_folder"]["status"], "ok");
+        assert!(gone.is_dir());
+        assert_eq!(std::fs::read_dir(&gone).unwrap().count(), 0, "an empty folder, nothing else");
+        // Already there: fine, nothing changes.
+        std::fs::write(gone.join("a.md"), "x").unwrap();
+        let resp = app.clone().oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(gone.join("a.md").exists());
+
+        // The parent is missing too (a drive that isn't plugged in): refused, nothing created.
+        let deep = t.0.join("unplugged-drive/Notes");
+        std::fs::write(&settings, serde_json::json!({ "notes_dir": deep.to_string_lossy() }).to_string()).unwrap();
+        let app = build_app(test_state(&t));
+        let resp = app.oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(!t.0.join("unplugged-drive").exists());
+
+        // During a fallback the folder in use isn't the configured one: refused.
+        std::fs::write(&settings, r#"{"notes_dir":"relative/notes"}"#).unwrap();
+        let app = build_app(test_state(&t));
+        let resp = app.oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(!t.0.join("notes").exists());
+    }
+
+    #[tokio::test]
+    async fn notes_folder_fallback_is_reported() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        std::fs::write(t.0.join("data/settings.json"), r#"{"notes_dir":"relative/notes"}"#).unwrap();
+        let resp = send(&t, get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap()).await;
+        let settings = body_json(resp).await;
+        assert_eq!(settings["notes_folder"]["status"], "fallback");
+        assert_eq!(settings["notes_folder"]["configured"], "relative/notes");
+    }
+
+    #[tokio::test]
+    async fn partly_broken_settings_report_the_reset_fields() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        std::fs::write(t.0.join("data/settings.json"), r#"{"provider":"openai","model":3}"#).unwrap();
+        let resp = send(&t, get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap()).await;
+        let settings = body_json(resp).await;
+        assert_eq!(settings["provider"], "openai");
+        assert_eq!(settings["settings_reset_fields"], serde_json::json!(["model"]));
+        assert!(settings["settings_reset_backup"].as_str().unwrap().starts_with("settings.json.bak-"));
     }
 
     // ---- Startup error log ----

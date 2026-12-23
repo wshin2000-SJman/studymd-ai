@@ -259,6 +259,69 @@ pub struct PublicSettings {
     /// the backup's file name, e.g. `settings.json.bak-20261221-101500`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_reset_backup: Option<String>,
+    /// With `settings_reset_backup`: the fields that were invalid and now use their default
+    /// (e.g. `model`, `api_keys.openai`). Empty = the whole file was unreadable and reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_reset_fields: Option<Vec<String>>,
+    /// Whether the notes folder can be used (GET/PUT /api/settings).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_folder: Option<crate::notes::NotesFolderStatus>,
+}
+
+/// A broken settings.json was backed up: `backup` is the copy's file name, `fields` the
+/// settings that use their default now (empty = the whole file was reset).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetNotice {
+    pub backup: String,
+    pub fields: Vec<String>,
+}
+
+/// Parses settings.json. One invalid field (or one invalid entry of a map such as `api_keys`)
+/// only drops that field to its default; every other setting, the notes folder above all, is
+/// kept. Returns the settings and the dropped field names (sorted), or None if the text is not
+/// a JSON object at all.
+fn parse_settings_lenient(text: &str) -> Option<(AppSettings, Vec<String>)> {
+    use serde_json::{Map, Value};
+    if let Ok(s) = serde_json::from_str::<AppSettings>(text) {
+        return Some((s, Vec::new()));
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) else {
+        return None;
+    };
+    let fits = |k: &str, v: &Value| {
+        let mut one = Map::new();
+        one.insert(k.to_string(), v.clone());
+        serde_json::from_value::<AppSettings>(Value::Object(one)).is_ok()
+    };
+    let mut good = Map::new();
+    let mut dropped = Vec::new();
+    for (k, v) in obj {
+        if fits(&k, &v) {
+            good.insert(k, v);
+            continue;
+        }
+        if let Value::Object(inner) = &v {
+            let mut kept = Map::new();
+            for (ik, iv) in inner {
+                let mut one = Map::new();
+                one.insert(ik.clone(), iv.clone());
+                if fits(&k, &Value::Object(one)) {
+                    kept.insert(ik.clone(), iv.clone());
+                } else {
+                    dropped.push(format!("{k}.{ik}"));
+                }
+            }
+            let kept = Value::Object(kept);
+            if fits(&k, &kept) {
+                good.insert(k, kept);
+                continue;
+            }
+        }
+        dropped.push(k);
+    }
+    let settings = serde_json::from_value::<AppSettings>(Value::Object(good)).ok()?;
+    dropped.sort();
+    Some((settings, dropped))
 }
 
 /// Providers that support the web search switch.
@@ -802,8 +865,11 @@ pub struct ConfigManager {
     pub settings_file: PathBuf,
     pub default_notes_dir: PathBuf,
     cache: RwLock<Option<(Option<SystemTime>, AppSettings)>>,
-    /// Backup file name from the last reset of a broken settings.json, until the UI has been told.
-    reset_backup: std::sync::Mutex<Option<String>>,
+    /// The last reset of a broken settings.json (or of some of its fields), until the UI has been told.
+    reset_notice: std::sync::Mutex<Option<ResetNotice>>,
+    /// Set while the configured notes folder can't be used and the default folder is used
+    /// instead: the configured value ("" if it was not even text).
+    fallback_from: RwLock<Option<String>>,
 }
 
 impl ConfigManager {
@@ -817,7 +883,8 @@ impl ConfigManager {
             data_dir: data,
             default_notes_dir: root.join("notes"),
             cache: RwLock::new(None),
-            reset_backup: std::sync::Mutex::new(None),
+            reset_notice: std::sync::Mutex::new(None),
+            fallback_from: RwLock::new(None),
         }
     }
 
@@ -847,7 +914,11 @@ impl ConfigManager {
         }
         let first_run = !settings_file.exists();
 
-        let _ = fs::create_dir_all(&default_notes_dir);
+        // Only on the first run: a notes folder that disappeared later (renamed, drive not
+        // plugged in, access denied) must show up as missing, not as a new empty library.
+        if first_run {
+            let _ = fs::create_dir_all(&default_notes_dir);
+        }
         // Create welcome note on first run if the notes folder is completely empty
         if first_run && !dir_has_entries(&default_notes_dir) {
             let _ = atomic_write_bytes(
@@ -862,7 +933,8 @@ impl ConfigManager {
             settings_file,
             default_notes_dir,
             cache: RwLock::new(None),
-            reset_backup: std::sync::Mutex::new(None),
+            reset_notice: std::sync::Mutex::new(None),
+            fallback_from: RwLock::new(None),
         }
     }
 
@@ -990,8 +1062,8 @@ impl ConfigManager {
         // Invalid UTF-8 is unusable content like a parse error: back up, then reset.
         let parsed = std::str::from_utf8(&bytes)
             .ok()
-            .and_then(|s| serde_json::from_str::<AppSettings>(s.trim_start_matches('\u{feff}')).ok());
-        let mut settings = match parsed {
+            .and_then(|s| parse_settings_lenient(s.trim_start_matches('\u{feff}')));
+        let (mut settings, dropped) = match parsed {
             Some(s) => s,
             None => {
                 let d = defaults();
@@ -1015,25 +1087,53 @@ impl ConfigManager {
                     return Ok(None);
                 }
                 if self.save_defaults(&d).is_ok() {
-                    let name = backup_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    if let Ok(mut g) = self.reset_backup.lock() {
-                        *g = Some(name);
-                    }
+                    self.set_reset_notice(&backup_path, Vec::new());
+                }
+                if let Ok(mut g) = self.fallback_from.write() {
+                    *g = None;
                 }
                 return Ok(Some(d));
             }
         };
+        if !dropped.is_empty() {
+            // Some fields were invalid: they use their default, the rest is kept. The file is
+            // left as it is (the next save writes clean values); a copy is kept for the user.
+            // Told once: the same broken bytes already have a backup from an earlier start, so
+            // the user was told then. No pruning here: an older backup may hold the user's last
+            // good settings.
+            let already = settings_backups(&self.settings_file)
+                .iter()
+                .any(|b| fs::read(b).ok().as_deref() == Some(&bytes[..]));
+            if !already {
+                if let Ok(b) = backup(&self.settings_file) {
+                    self.set_reset_notice(&b, dropped.clone());
+                }
+            }
+        }
         settings.migrate_legacy_base();
 
-        if settings.notes_dir.trim().is_empty()
-            || self.validate_notes_dir(&settings.notes_dir).is_err()
-        {
+        // A configured folder that can't be used falls back to the default folder; the UI is
+        // told (see `notes_dir_fallback`). Only the default folder is ever created here, and
+        // only when no folder was configured: a configured folder that disappeared is not
+        // re-created empty.
+        let configured = settings.notes_dir.trim().to_string();
+        let fallback = if configured.is_empty() {
             settings.notes_dir = self.default_notes_dir.to_string_lossy().to_string();
+            if dropped.iter().any(|f| f == "notes_dir") {
+                Some(String::new())
+            } else {
+                let _ = fs::create_dir_all(&self.default_notes_dir);
+                None
+            }
+        } else if self.validate_notes_dir(&configured).is_err() {
+            settings.notes_dir = self.default_notes_dir.to_string_lossy().to_string();
+            Some(configured)
+        } else {
+            None
+        };
+        if let Ok(mut g) = self.fallback_from.write() {
+            *g = fallback;
         }
-        let _ = fs::create_dir_all(&settings.notes_dir);
 
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, settings.clone()));
@@ -1043,26 +1143,55 @@ impl ConfigManager {
 
     /// Explicit save (update_settings, run in `spawn_blocking`): owner-only file on every platform.
     pub fn save(&self, settings: &AppSettings) -> Result<AppSettings, SaveError> {
-        self.save_with(settings, true)
+        self.save_with(settings, true, true)
+    }
+
+    /// Like `save`, for a change that did not pick a notes folder (a model, a key, the voice
+    /// settings ...). The notes folder is never created here: a configured folder that is
+    /// missing right now (drive unplugged, renamed) must stay missing, not come back empty.
+    /// While the configured folder can't be used and the default one stands in (fallback),
+    /// the configured value is written back as it was, so the user's choice is not lost.
+    pub fn save_other_settings(&self, settings: &AppSettings) -> Result<AppSettings, SaveError> {
+        self.save_with(settings, true, false)
     }
 
     /// Defaults written by `load()` (first run, or after a corrupt file was backed up). `load()` runs
     /// inside async handlers, so on Windows the icacls step is skipped: the defaults hold no API keys,
     /// and the next explicit `save` restricts the file. Unix still creates it as 0600 (no process).
     fn save_defaults(&self, settings: &AppSettings) -> Result<AppSettings, SaveError> {
-        self.save_with(settings, cfg!(not(windows)))
+        self.save_with(settings, cfg!(not(windows)), true)
     }
 
-    fn save_with(&self, settings: &AppSettings, restrict_acl: bool) -> Result<AppSettings, SaveError> {
-        let valid_dir = self.validate_notes_dir(&settings.notes_dir).map_err(SaveError::Other)?;
-        fs::create_dir_all(&valid_dir).map_err(|e| {
-            SaveError::Other(crate::tr!("노트 폴더 생성 실패: {e}", "Couldn't create the notes folder: {e}"))
-        })?;
-
+    /// `notes_dir_chosen`: the user picked this notes folder now (or these are the first-run
+    /// defaults), so it may be created. Otherwise the folder is left alone (see
+    /// `save_other_settings`).
+    fn save_with(
+        &self,
+        settings: &AppSettings,
+        restrict_acl: bool,
+        notes_dir_chosen: bool,
+    ) -> Result<AppSettings, SaveError> {
+        let fallback = self.notes_dir_fallback().filter(|c| !c.trim().is_empty());
+        let keep_configured = !notes_dir_chosen
+            && fallback.is_some()
+            && settings.notes_dir == self.default_notes_dir.to_string_lossy();
         let mut to_save = settings.clone();
-        to_save.notes_dir = valid_dir.to_string_lossy().to_string();
+        if !keep_configured {
+            let valid_dir = self.validate_notes_dir(&settings.notes_dir).map_err(SaveError::Other)?;
+            if notes_dir_chosen {
+                fs::create_dir_all(&valid_dir).map_err(|e| {
+                    SaveError::Other(crate::tr!("노트 폴더 생성 실패: {e}", "Couldn't create the notes folder: {e}"))
+                })?;
+            }
+            to_save.notes_dir = valid_dir.to_string_lossy().to_string();
+        }
         to_save.migrate_legacy_base();
-        let json = serde_json::to_string_pretty(&to_save).map_err(|e| SaveError::Other(e.to_string()))?;
+        // The file keeps the configured folder during a fallback; the app keeps using the default.
+        let mut on_disk = to_save.clone();
+        if keep_configured {
+            on_disk.notes_dir = fallback.clone().unwrap_or_default();
+        }
+        let json = serde_json::to_string_pretty(&on_disk).map_err(|e| SaveError::Other(e.to_string()))?;
         atomic_write_bytes(&self.settings_file, json.as_bytes(), restrict_acl).map_err(|e| {
             // Locked by another program: same answer as an unreadable file (503, try again).
             if is_transient_lock(&e) {
@@ -1078,12 +1207,34 @@ impl ConfigManager {
         if let Ok(mut guard) = self.cache.write() {
             *guard = Some((mtime, to_save.clone()));
         }
+        // The folder just saved passed the checks: nothing falls back any more.
+        if !keep_configured {
+            if let Ok(mut g) = self.fallback_from.write() {
+                *g = None;
+            }
+        }
         Ok(to_save)
     }
 
-    /// The reset backup name, returned only once (then forgotten).
-    pub fn take_reset_backup(&self) -> Option<String> {
-        self.reset_backup.lock().ok().and_then(|mut g| g.take())
+    fn set_reset_notice(&self, backup_path: &Path, fields: Vec<String>) {
+        let backup = backup_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Ok(mut g) = self.reset_notice.lock() {
+            *g = Some(ResetNotice { backup, fields });
+        }
+    }
+
+    /// The last settings reset, returned only once (then forgotten).
+    pub fn take_reset_notice(&self) -> Option<ResetNotice> {
+        self.reset_notice.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// The configured notes folder value while it can't be used and the default folder is
+    /// used instead ("" when the setting was not valid text); None when nothing fell back.
+    pub fn notes_dir_fallback(&self) -> Option<String> {
+        self.fallback_from.read().ok().and_then(|g| g.clone())
     }
 
     pub fn to_public(&self, settings: &AppSettings) -> PublicSettings {
@@ -1113,6 +1264,8 @@ impl ConfigManager {
             paid_only_models: paid_only_models(),
             voice: settings.voice.clone(),
             settings_reset_backup: None,
+            settings_reset_fields: None,
+            notes_folder: None,
         }
     }
 }
@@ -1299,13 +1452,13 @@ mod tests {
     fn reset_backup_name_is_reported_once() {
         let t = TmpDir::new();
         let cm = cm_in(&t);
-        assert_eq!(cm.take_reset_backup(), None);
+        assert_eq!(cm.take_reset_notice().map(|n| n.backup), None);
         fs::write(&cm.settings_file, "{ not json").unwrap();
         cm.load();
-        let name = cm.take_reset_backup().expect("backup name");
+        let name = cm.take_reset_notice().map(|n| n.backup).expect("backup name");
         assert_eq!(backups(&cm), vec![name.clone()]);
         assert!(!name.contains('/') && !name.contains('\\'), "file name only: {name}");
-        assert_eq!(cm.take_reset_backup(), None);
+        assert_eq!(cm.take_reset_notice().map(|n| n.backup), None);
     }
 
     #[test]
@@ -1422,7 +1575,7 @@ mod tests {
         };
         assert!(cm.load_with(&backup_then_change).is_err(), "writers must refuse");
         assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), "{ bad 3");
-        assert_eq!(cm.take_reset_backup(), None);
+        assert_eq!(cm.take_reset_notice().map(|n| n.backup), None);
     }
 
     #[test]
@@ -1508,7 +1661,8 @@ mod tests {
             settings_file: PathBuf::from("/tmp/n/data/settings.json"),
             default_notes_dir: PathBuf::from("/tmp/n"),
             cache: RwLock::new(None),
-            reset_backup: std::sync::Mutex::new(None),
+            reset_notice: std::sync::Mutex::new(None),
+            fallback_from: RwLock::new(None),
         };
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         let v = serde_json::to_value(cm.to_public(&s)).unwrap();
@@ -1773,5 +1927,145 @@ mod tests {
         let mut old = s.clone();
         old.api_keys.remove("voice_local");
         assert_eq!(cm.to_public(&old).has_api_keys.get("voice_local"), Some(&false));
+    }
+
+    fn settings_json(v: serde_json::Value) -> String {
+        serde_json::to_string_pretty(&v).unwrap()
+    }
+
+    #[test]
+    fn one_bad_field_keeps_every_other_setting() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let my_notes = t.0.join("my-notes");
+        fs::create_dir_all(&my_notes).unwrap();
+        let original = settings_json(serde_json::json!({
+            "provider": "openai",
+            "model": 5,
+            "notes_dir": my_notes.to_string_lossy(),
+            "api_keys": {"gemini": "g-key", "openai": 7},
+            "voice": {"engine": "gemini", "speed": "fast"},
+        }));
+        fs::write(&cm.settings_file, &original).unwrap();
+        let s = cm.load();
+        assert_eq!(s.notes_dir, my_notes.to_string_lossy(), "notes folder survives");
+        assert_eq!(s.provider, "openai");
+        assert_eq!(s.model, default_model());
+        assert_eq!(s.api_keys.get("gemini").map(String::as_str), Some("g-key"));
+        assert_eq!(s.voice.engine, "gemini");
+        assert_eq!(s.voice.speed, 1.0);
+        // The file is left as it was; a copy is kept and the user is told which fields reset.
+        assert_eq!(fs::read_to_string(&cm.settings_file).unwrap(), original);
+        let b = backups(&cm);
+        assert_eq!(b.len(), 1);
+        let notice = cm.take_reset_notice().expect("notice");
+        assert_eq!(notice.backup, b[0]);
+        assert_eq!(notice.fields, vec!["api_keys.openai", "model", "voice.speed"]);
+        assert!(cm.take_reset_notice().is_none());
+        assert!(cm.notes_dir_fallback().is_none());
+    }
+
+    #[test]
+    fn bad_notes_dir_type_falls_back_and_says_so() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, r#"{"provider":"openai","notes_dir":42}"#).unwrap();
+        let s = cm.load();
+        assert_eq!(s.provider, "openai");
+        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        assert_eq!(cm.take_reset_notice().unwrap().fields, vec!["notes_dir"]);
+        assert_eq!(cm.notes_dir_fallback(), Some(String::new()));
+    }
+
+    #[test]
+    fn rejected_notes_dir_is_reported_as_fallback() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, r#"{"notes_dir":"relative/notes"}"#).unwrap();
+        let s = cm.load();
+        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        assert_eq!(cm.notes_dir_fallback(), Some("relative/notes".to_string()));
+        // A good folder clears it again.
+        let my_notes = t.0.join("my-notes");
+        fs::create_dir_all(&my_notes).unwrap();
+        fs::write(&cm.settings_file, settings_json(serde_json::json!({"notes_dir": my_notes.to_string_lossy()}))).unwrap();
+        *cm.cache.write().unwrap() = None;
+        cm.load();
+        assert!(cm.notes_dir_fallback().is_none());
+    }
+
+    #[test]
+    fn a_missing_configured_notes_folder_is_not_recreated() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let gone = t.0.join("usb-stick-notes");
+        fs::write(&cm.settings_file, settings_json(serde_json::json!({"notes_dir": gone.to_string_lossy()}))).unwrap();
+        let s = cm.load();
+        assert_eq!(s.notes_dir, gone.to_string_lossy(), "the setting is kept");
+        assert!(!gone.exists(), "an empty folder must not replace a missing one");
+        assert!(cm.notes_dir_fallback().is_none());
+    }
+
+    // Fix round 1 (I-1): saving other settings never creates the notes folder.
+    #[test]
+    fn saving_other_settings_never_recreates_a_missing_notes_folder() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let gone = t.0.join("renamed-in-finder");
+        fs::write(&cm.settings_file, settings_json(serde_json::json!({"notes_dir": gone.to_string_lossy()}))).unwrap();
+        let mut s = cm.load();
+        s.model = "gemini/other".into();
+        cm.save_other_settings(&s).unwrap();
+        assert!(!gone.exists(), "an empty folder must not replace the missing one");
+        let on_disk: AppSettings = serde_json::from_str(&fs::read_to_string(&cm.settings_file).unwrap()).unwrap();
+        assert_eq!(on_disk.notes_dir, gone.to_string_lossy());
+        assert_eq!(on_disk.model, "gemini/other");
+        // Picking the folder (save) may create it.
+        cm.save(&s).unwrap();
+        assert!(gone.is_dir());
+    }
+
+    // Fix round 1 (m-9): during a fallback, saving other settings keeps the configured value.
+    #[test]
+    fn fallback_keeps_the_configured_notes_dir_in_the_file() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        fs::write(&cm.settings_file, r#"{"notes_dir":"relative/notes"}"#).unwrap();
+        let mut s = cm.load();
+        assert_eq!(s.notes_dir, cm.default_notes_dir.to_string_lossy());
+        s.model = "gemini/other".into();
+        let saved = cm.save_other_settings(&s).unwrap();
+        assert_eq!(saved.notes_dir, cm.default_notes_dir.to_string_lossy(), "the app keeps using the default");
+        let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cm.settings_file).unwrap()).unwrap();
+        assert_eq!(raw["notes_dir"], "relative/notes");
+        assert_eq!(raw["model"], "gemini/other");
+        assert_eq!(cm.notes_dir_fallback(), Some("relative/notes".to_string()));
+        assert_eq!(cm.load().model, "gemini/other");
+        // Choosing a real folder ends the fallback.
+        let mine = t.0.join("mine");
+        s.notes_dir = mine.to_string_lossy().to_string();
+        cm.save(&s).unwrap();
+        assert!(cm.notes_dir_fallback().is_none());
+        assert!(mine.is_dir());
+    }
+
+    // Fix round 1 (m-5): a partly broken file is reported once, not on every start, and the
+    // partial path never prunes older backups.
+    #[test]
+    fn partial_reset_is_reported_once_across_starts() {
+        let t = TmpDir::new();
+        fs::create_dir_all(t.0.join("data")).unwrap();
+        let file = t.0.join("data/settings.json");
+        for i in 0..4 {
+            fs::write(t.0.join("data").join(format!("settings.json.bak-2026010{i}-000000")), format!("old {i}")).unwrap();
+        }
+        fs::write(&file, r#"{"provider":"openai","model":3}"#).unwrap();
+        let first = cm_in(&t);
+        first.load();
+        assert!(first.take_reset_notice().is_some());
+        let next_start = cm_in(&t);
+        next_start.load();
+        assert!(next_start.take_reset_notice().is_none(), "already told at the last start");
+        assert_eq!(backups(&next_start).len(), 5, "no backup pruned on the partial path");
     }
 }

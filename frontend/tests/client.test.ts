@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -373,4 +373,73 @@ test('non-stream: live model list waits longer than 30 s (45 s budget)', async (
 
 test('audio client timeout outlasts the server upstream timeout (60 s)', () => {
   assert.equal(AUDIO_TIMEOUT_MS, 70_000);
+});
+
+test('saveNote sends the base hash and the notes folder id', async () => {
+  let sent: { url: string; body: unknown } | null = null;
+  mockFetch(async (url, init) => {
+    sent = { url, body: JSON.parse(String(init.body)) };
+    return Response.json({ path: 'a b.md', name: 'a b', content: 'x', updated_at: '', mtime: 2, hash: 'h2' });
+  });
+  const saved = await saveNote('sub/a b.md', 'x', { baseMtime: 1, baseHash: 'h1', rootId: 'r1' });
+  assert.equal(saved.hash, 'h2');
+  assert.deepEqual(sent, {
+    url: '/api/notes/sub/a%20b.md',
+    body: { content: 'x', base_mtime: 1, base_hash: 'h1', root_id: 'r1' },
+  });
+});
+
+test('snapshotNote posts the text to keep; getNoteMeta asks for meta only', async () => {
+  const calls: Array<{ url: string; method?: string; body?: string }> = [];
+  mockFetch(async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body as string | undefined });
+    return url.includes('meta=1')
+      ? Response.json({ path: 'a.md', mtime: 1, hash: 'h', root_id: 'r', read_only: false })
+      : Response.json({ saved: true });
+  });
+  await snapshotNote('a.md', 'unsaved', 'r');
+  const meta = await getNoteMeta('a.md');
+  assert.equal(meta.hash, 'h');
+  assert.equal(calls[0].url, '/api/history/snapshot');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].body!), { path: 'a.md', content: 'unsaved', root_id: 'r' });
+  assert.equal(calls[1].url, '/api/notes/a.md?meta=1');
+});
+
+test('a failed snapshot is an error (the app then keeps the text instead of reloading)', async () => {
+  mockFetch(async () => Response.json({ detail: 'disk full' }, { status: 500 }));
+  await assert.rejects(snapshotNote('a.md', 'x'), (err: Error) => err.message === 'disk full' && getErrorStatus(err) === 500);
+});
+
+test('a 503 keeps the JSON body, so the notes-folder banner can be shown', async () => {
+  mockFetch(async () =>
+    Response.json({ detail: 'gone', notes_folder: { status: 'missing', path: '/n' } }, { status: 503 })
+  );
+  await assert.rejects(listNotesInfo(), (err: Error) => {
+    assert.equal(getErrorStatus(err), 503);
+    assert.deepEqual((getErrorBody(err) as { notes_folder: unknown }).notes_folder, { status: 'missing', path: '/n' });
+    return err.message === 'gone';
+  });
+  assert.equal(getErrorBody(new Error('x')), undefined);
+});
+
+test('createNote sends the notes folder id when given', async () => {
+  const bodies: unknown[] = [];
+  mockFetch(async (_url, init) => {
+    bodies.push(JSON.parse(String(init.body)));
+    return Response.json({ path: 'a.md', name: 'a', content: '', updated_at: '' });
+  });
+  await createNote('a', 'x', 'r1');
+  await createNote('b');
+  assert.deepEqual(bodies, [{ name: 'a', content: 'x', root_id: 'r1' }, { name: 'b', content: '' }]);
+});
+
+test('recreateNotesFolder posts and returns the new folder status', async () => {
+  const calls: Array<{ url: string; method?: string }> = [];
+  mockFetch(async (url, init) => {
+    calls.push({ url, method: init.method });
+    return Response.json({ notes_folder: { status: 'ok', path: '/n' } });
+  });
+  assert.deepEqual(await recreateNotesFolder(), { status: 'ok', path: '/n' });
+  assert.deepEqual(calls, [{ url: '/api/notes-folder/recreate', method: 'POST' }]);
 });

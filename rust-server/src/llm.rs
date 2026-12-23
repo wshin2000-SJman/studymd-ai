@@ -357,8 +357,12 @@ pub(crate) fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, Str
 pub async fn read_settings(State(state): State<Arc<AppState>>) -> Response {
     let settings = state.config.load();
     let mut public = state.config.to_public(&settings);
-    // Tell the UI once that a broken settings file was backed up and reset.
-    public.settings_reset_backup = state.config.take_reset_backup();
+    // Tell the UI once that a broken settings file (or some of its fields) was backed up and reset.
+    if let Some(notice) = state.config.take_reset_notice() {
+        public.settings_reset_backup = Some(notice.backup);
+        public.settings_reset_fields = Some(notice.fields);
+    }
+    public.notes_folder = Some(crate::notes::folder_status(&state));
     Json(public).into_response()
 }
 
@@ -419,9 +423,14 @@ pub async fn update_settings(
         }
     }
 
+    // Only a different folder counts as picking one (the settings window always sends the
+    // field): saving other settings must never create the notes folder (see `save_other_settings`).
+    let mut notes_dir_chosen = false;
     if let Some(dir) = req.notes_dir {
-        if !dir.trim().is_empty() {
-            settings.notes_dir = dir.trim().to_string();
+        let dir = dir.trim();
+        if !dir.is_empty() && dir != settings.notes_dir {
+            settings.notes_dir = dir.to_string();
+            notes_dir_chosen = true;
         }
     }
     if let Some(prompt) = req.system_prompt {
@@ -487,8 +496,19 @@ pub async fn update_settings(
 
     // Saving waits for the disk (and on Windows for icacls): keep it off the async runtime.
     let st = Arc::clone(&state);
-    match tokio::task::spawn_blocking(move || st.config.save(&settings)).await {
-        Ok(Ok(saved)) => Json(state.config.to_public(&saved)).into_response(),
+    let save = move || {
+        if notes_dir_chosen {
+            st.config.save(&settings)
+        } else {
+            st.config.save_other_settings(&settings)
+        }
+    };
+    match tokio::task::spawn_blocking(save).await {
+        Ok(Ok(saved)) => {
+            let mut public = state.config.to_public(&saved);
+            public.notes_folder = Some(crate::notes::folder_status(&state));
+            Json(public).into_response()
+        }
         Ok(Err(crate::config::SaveError::Busy)) => {
             err_resp(StatusCode::SERVICE_UNAVAILABLE, crate::config::settings_busy_msg())
         }

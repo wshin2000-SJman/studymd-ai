@@ -12,6 +12,30 @@ export interface NoteContent {
   updated_at: string;
   /** File modified time (ms since epoch). Missing on older servers. */
   mtime?: number;
+  /** SHA-256 of the file's bytes; sent back as `base_hash` when saving (newer servers). */
+  hash?: string;
+  /** Which notes folder the note came from; sent back when saving (newer servers). */
+  root_id?: string;
+  /** The file is read-only: shown, never saved over (newer servers). */
+  read_only?: boolean;
+}
+
+/** Time, hash and read-only flag of a note (`GET /api/notes/<path>?meta=1`). */
+export interface NoteMeta {
+  path: string;
+  mtime: number;
+  hash: string;
+  root_id: string;
+  read_only: boolean;
+}
+
+/** Whether the notes folder can be used (`notes_folder` in the settings). */
+export interface NotesFolderStatus {
+  status: 'ok' | 'missing' | 'unreadable' | 'fallback';
+  /** The folder in use. */
+  path: string;
+  /** With 'fallback': the configured folder that couldn't be used ('' if unknown). */
+  configured?: string;
 }
 
 /** Voice chat settings (snake_case, as the server stores them). */
@@ -45,6 +69,10 @@ export interface AppSettings {
   paid_only_models?: string[];
   /** Backup file name, sent once after the server reset a corrupt settings.json. */
   settings_reset_backup?: string;
+  /** With `settings_reset_backup`: fields that use their default now (empty = whole file reset). */
+  settings_reset_fields?: string[];
+  /** Whether the notes folder can be used (newer servers). */
+  notes_folder?: NotesFolderStatus;
   /** Voice chat settings (newer servers). */
   voice?: VoiceSettings;
 }

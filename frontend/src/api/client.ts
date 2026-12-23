@@ -6,7 +6,9 @@ import type {
   LibraryStats,
   NoteContent,
   NoteLinks,
+  NoteMeta,
   NoteSummary,
+  NotesFolderStatus,
   PluginList,
   SearchMatch,
   VoiceSettings,
@@ -28,15 +30,23 @@ const PLUGIN_INSTALL_TIMEOUT_MS = 600_000;
 /** Error from the local server, with the HTTP status (0 = no response). */
 class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** The JSON error body, when there was one (e.g. `notes_folder` with a 503). */
+  body?: unknown;
+  constructor(message: string, status: number, body?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.body = body;
   }
 }
 
 export function getErrorStatus(err: unknown): number {
   return err instanceof ApiError ? err.status : 0;
+}
+
+/** The server's JSON error body, if any. */
+export function getErrorBody(err: unknown): unknown {
+  return err instanceof ApiError ? err.body : undefined;
 }
 
 let cachedSessionToken: string | null = null;
@@ -89,21 +99,28 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
 }
 
 async function errorDetail(res: Response): Promise<string> {
-  if (res.status === 401) return t().relaunchMsg;
+  return (await errorInfo(res)).message;
+}
+
+async function errorInfo(res: Response): Promise<{ message: string; body?: unknown }> {
+  if (res.status === 401) return { message: t().relaunchMsg };
+  let body: unknown;
   try {
-    const data = await res.json();
-    if (data && typeof data.detail === 'string' && data.detail) return data.detail;
+    body = await res.json();
+    const detail = (body as { detail?: unknown } | null)?.detail;
+    if (typeof detail === 'string' && detail) return { message: detail, body };
   } catch {
     // not JSON (e.g. a plain-text rejection): fall through to a friendly message
   }
-  if (res.status === 413) return t().http413Msg;
-  if (res.status >= 500) return t().http5xxMsg;
-  return `HTTP ${res.status}`;
+  if (res.status === 413) return { message: t().http413Msg, body };
+  if (res.status >= 500) return { message: t().http5xxMsg, body };
+  return { message: `HTTP ${res.status}`, body };
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    throw new ApiError(await errorDetail(res), res.status);
+    const info = await errorInfo(res);
+    throw new ApiError(info.message, res.status, info.body);
   }
   return res.json() as Promise<T>;
 }
@@ -219,26 +236,69 @@ export async function getNote(notePath: string, signal?: AbortSignal): Promise<N
   );
 }
 
-export async function createNote(name: string, content = ''): Promise<NoteContent> {
-  return apiJson<NoteContent>('/api/notes', {
+/** Time, hash and read-only flag of a note, without its text (re-checking an open note). */
+export async function getNoteMeta(notePath: string, signal?: AbortSignal): Promise<NoteMeta> {
+  return apiJson<NoteMeta>(
+    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}?meta=1`,
+    { signal }
+  );
+}
+
+/**
+ * Keeps `content` as an earlier version of the note at `notePath` (in `.history` inside the
+ * notes folder), before the app throws that text away.
+ */
+export async function snapshotNote(notePath: string, content: string, rootId?: string): Promise<void> {
+  await apiJson<{ saved: boolean }>('/api/history/snapshot', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, content }),
+    body: JSON.stringify({ path: notePath, content, ...(rootId ? { root_id: rootId } : {}) }),
   });
 }
 
 /**
- * Saves a note. `baseMtime` is the file time we loaded/saved last: the server
- * answers 409 if another program changed the file since then (unless `force`).
- * A missing file answers 404 (saving never creates files).
+ * Creates an empty folder at the configured notes folder path (the user confirmed it on the
+ * missing-folder banner). The server never creates missing parents. Returns the new status.
+ */
+export async function recreateNotesFolder(): Promise<NotesFolderStatus> {
+  const data = await apiJson<{ notes_folder: NotesFolderStatus }>('/api/notes-folder/recreate', {
+    method: 'POST',
+  });
+  return data.notes_folder;
+}
+
+/** `rootId`: only create it in that notes folder (412 if the folder changed meanwhile). */
+export async function createNote(name: string, content = '', rootId?: string): Promise<NoteContent> {
+  return apiJson<NoteContent>('/api/notes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, content, ...(rootId ? { root_id: rootId } : {}) }),
+  });
+}
+
+/**
+ * Saves a note. `baseHash` (or, from older callers, `baseMtime`) is the version we
+ * loaded/saved last: the server answers 409 if another program changed the file
+ * since then (unless `force`; a forced save keeps the replaced text in `.history`).
+ * `rootId` is the notes folder the note came from: 412 if that folder is no longer
+ * the notes folder. A read-only file answers 403. A missing file answers 404
+ * (saving never creates files).
  */
 export async function saveNote(
   notePath: string,
   content: string,
-  options: { baseMtime?: number; force?: boolean } = {}
+  options: { baseMtime?: number; baseHash?: string; rootId?: string; force?: boolean } = {}
 ): Promise<NoteContent> {
-  const payload: { content: string; base_mtime?: number; force?: boolean } = { content };
+  const payload: {
+    content: string;
+    base_mtime?: number;
+    base_hash?: string;
+    root_id?: string;
+    force?: boolean;
+  } = { content };
   if (typeof options.baseMtime === 'number') payload.base_mtime = options.baseMtime;
+  if (options.baseHash) payload.base_hash = options.baseHash;
+  if (options.rootId) payload.root_id = options.rootId;
   if (options.force) payload.force = true;
   return apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,

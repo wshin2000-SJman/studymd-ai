@@ -35,6 +35,7 @@ import {
   ChevronDown,
   Replace,
   Network,
+  Lock,
 } from 'lucide-react';
 import { BacklinksPopover } from './BacklinksPopover';
 import type { Backlink } from '../utils/wikiLink';
@@ -65,6 +66,10 @@ interface NoteWorkspaceProps {
   editorKey: number;
   /** Short notice when the note isn't saved (failed / paused), else null. */
   saveProblem?: string | null;
+  /** The note's file is read-only: the editor allows no change and says so. */
+  readOnly?: boolean;
+  /** Briefly no typing (the app is keeping or reloading the note's text). */
+  editLocked?: boolean;
   noteName: string;
   content: string;
   isDirty: boolean;
@@ -101,6 +106,8 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   notePath,
   editorKey,
   saveProblem = null,
+  readOnly = false,
+  editLocked = false,
   noteName,
   content,
   isDirty,
@@ -594,6 +601,17 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           {saveProblem && !isSaving && isDirty && (
             <span className="text-[11px] text-rose-400">{saveProblem}</span>
           )}
+          {readOnly && notePath && (
+            <span
+              data-testid="read-only-notice"
+              title={tr.readOnlyNotice}
+              aria-label={tr.readOnlyNotice}
+              className="flex shrink-0 cursor-help items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-400"
+            >
+              <Lock className="h-3 w-3" aria-hidden="true" />
+              {tr.readOnlyBadge}
+            </span>
+          )}
           {backlinks && notePath && (
             <ErrorBoundary fallback={() => null} resetKey={notePath}>
               <div className="flex shrink-0 items-center gap-1">
@@ -1056,6 +1074,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   wikiLinks={wikiLinks}
                   notePaths={notePaths}
                   currentPath={notePath}
+                  readOnly={readOnly || editLocked}
                 />
               </Suspense>
             </div>
