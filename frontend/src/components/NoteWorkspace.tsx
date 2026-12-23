@@ -35,6 +35,7 @@ import {
   ChevronDown,
   Replace,
   Network,
+  Lock,
 } from 'lucide-react';
 import { BacklinksPopover } from './BacklinksPopover';
 import type { Backlink } from '../utils/wikiLink';
@@ -601,9 +602,11 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <span
               data-testid="read-only-notice"
               title={tr.readOnlyNotice}
-              className="min-w-0 truncate rounded bg-sky-900/40 px-1.5 py-0.5 text-[11px] text-sky-300"
+              aria-label={tr.readOnlyNotice}
+              className="flex shrink-0 cursor-help items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-400"
             >
-              {tr.readOnlyNotice}
+              <Lock className="h-3 w-3" aria-hidden="true" />
+              {tr.readOnlyBadge}
             </span>
           )}
           {backlinks && notePath && (

@@ -68,6 +68,7 @@ export const ko = {
   keepBothFailed: (msg: string) => `내 내용을 새 노트로 저장하지 못했습니다: ${msg} 지금 내용은 화면에 그대로 있습니다.`,
   snapshotBeforeReloadFailed: (msg: string) => `지금 내용을 따로 보관하지 못해 다시 불러오지 않았습니다: ${msg} 지금 내용은 화면에 그대로 있습니다.`,
   noteReloadedFromDisk: '이 노트가 앱 밖에서 바뀌어 새 내용으로 다시 불러왔습니다.',
+  readOnlyBadge: '읽기 전용',
   readOnlyNotice: '읽기 전용 노트 · 이 앱에서는 바꿀 수 없습니다. 바꾸려면 파일 속성에서 읽기 전용을 풀어 주세요.',
   readOnlyEditRefused: '읽기 전용 노트라 바꾸지 않았습니다.',
   notesFolderMissing: (path: string) => `노트 폴더를 찾을 수 없습니다: ${path} — 노트는 지워지지 않았습니다. 외장 드라이브가 꽂혀 있는지, 폴더 이름이나 위치가 바뀌지 않았는지 확인한 뒤 '다시 확인'을 눌러 주세요.`,

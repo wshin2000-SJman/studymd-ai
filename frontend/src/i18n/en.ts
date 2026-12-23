@@ -70,6 +70,7 @@ export const en: typeof ko = {
   keepBothFailed: (msg: string) => `Couldn't save your text as a new note: ${msg} Your text is still on screen.`,
   snapshotBeforeReloadFailed: (msg: string) => `Your text couldn't be kept as a copy, so the note was not reloaded: ${msg} Your text is still on screen.`,
   noteReloadedFromDisk: 'This note was changed outside the app, so the new version was loaded.',
+  readOnlyBadge: 'Read-only',
   readOnlyNotice: "Read-only note · it can't be changed here. To change it, turn off read-only in the file's properties.",
   readOnlyEditRefused: 'This note is read-only, so nothing was changed.',
   notesFolderMissing: (path: string) => `The notes folder can't be found: ${path} — your notes have not been deleted. Check that the drive is plugged in and that the folder wasn't renamed or moved, then press 'Check again'.`,
