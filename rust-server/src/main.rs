@@ -79,7 +79,7 @@ p{margin:0;color:#5c4f42}
 </html>
 "#;
 
-/// A launch link (`/?launch=…`) that was already used or is older than 60 s.
+/// A launch link (`/?launch=…`) that was already used or is older than 120 s.
 const EXPIRED_LINK_PAGE: &str = r#"<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -489,7 +489,7 @@ fn expired_link_page() -> Response {
         .into_response()
 }
 
-/// Second start, step 1: a fresh server challenge (works once, 60 s).
+/// Second start, step 1: a fresh server challenge (works once, within 10 s; at most 10 a second).
 async fn instance_challenge(State(state): State<Arc<AppState>>) -> Response {
     // A loop minting challenges could push out a real second start's challenge.
     if !state.challenge_rate.allow() {
@@ -742,7 +742,7 @@ fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
     std::process::exit(1);
 }
 
-/// `--no-browser`: the address to open by hand. It works once and within 60 s; starting the app
+/// `--no-browser`: the address to open by hand. It works once and within 120 s; starting the app
 /// again (also with `--no-browser`) prints a fresh one.
 fn print_launch_url(launch_url: &str) {
     println!("  브라우저에서 이 주소로 여세요 / Open this address in your browser: {launch_url}");

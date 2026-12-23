@@ -1,14 +1,16 @@
 //! Opening the app window safely (SEC-L1…L4 of the 2026-12-24 hardening).
 //!
 //! - **Launch codes:** the browser is opened at `/?launch=<code>`. A code is random (256 bits,
-//!   from the OS), works once and only for 60 s, and is traded for the session cookie. The
-//!   long-lived instance secret never goes into a URL or a command line.
+//!   from the OS) and works once, within 120 s: the page served for the link trades it at
+//!   `POST /api/session` for the API token and the file cookie. The long-lived instance secret
+//!   never goes into a URL or a command line.
 //! - **Instance check:** a second start of the app reads `instance.json` (owner-only) and proves
 //!   to the running copy that it knows the instance secret, and the running copy proves the same
-//!   back (HMAC-SHA256 over a server challenge and a client challenge). Only then does the
+//!   back (HMAC-SHA256 over the port, a server challenge (10 s) and a client challenge). Only then does the
 //!   running copy hand out a fresh launch code. A program squatting on the port cannot answer.
 //! - **Cookie:** the session cookie holds its own random value (not the API token), named with
-//!   the port; the API token is given out only by `/api/session`.
+//!   the port; it only lets the page, note images and plugin files load. The API token is given
+//!   out only for a launch code, never for the cookie.
 //! - **Dev mode:** `MTL_DEV=1` is honoured only in debug builds.
 
 use serde::{Deserialize, Serialize};
