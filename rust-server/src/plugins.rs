@@ -343,6 +343,11 @@ pub(crate) fn remove_plugin(plugins_dir: &Path, id: &str) -> Result<(), PluginEr
     Ok(())
 }
 
+/// True when the plugin is installed and switched on.
+pub(crate) fn is_enabled(plugins_dir: &Path, id: &str) -> bool {
+    id_ok(id) && read_installed(plugins_dir).iter().any(|e| e.id == id && e.enabled)
+}
+
 pub(crate) fn read_manifest(plugins_dir: &Path, id: &str) -> Option<Manifest> {
     if !id_ok(id) {
         return None;

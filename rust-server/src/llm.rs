@@ -244,7 +244,7 @@ pub(crate) fn check_base_policy(
 }
 
 #[derive(Debug, Clone)]
-pub struct ValidatedBase {
+pub(crate) struct ValidatedBase {
     pub url: String,
     /// Host name to pin to `addrs` (None for IP literals).
     domain: Option<String>,
@@ -322,7 +322,7 @@ async fn with_dns_timeout<T>(
         .unwrap_or_else(|_| Err(err_resp(StatusCode::BAD_REQUEST, dns_timeout_msg())))
 }
 
-async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
+pub(crate) async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
     with_dns_timeout(DNS_TIMEOUT, async move {
         tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_private))
             .await
@@ -334,7 +334,7 @@ async fn validate_base_async(raw: String, allow_private: bool) -> Result<Validat
 
 /// HTTP client that can only connect to the addresses checked during validation
 /// (prevents DNS rebinding between the check and the request).
-fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
+pub(crate) fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
@@ -546,7 +546,7 @@ fn map_http_error(status: u16) -> String {
     }
 }
 
-async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8> {
+pub(crate) async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     while out.len() < limit {
         match resp.chunk().await {
@@ -624,7 +624,7 @@ async fn read_error_detail(resp: reqwest::Response) -> Option<String> {
 }
 
 /// Friendly Korean message plus a short excerpt of what the provider said.
-async fn http_error_message(resp: reqwest::Response) -> String {
+pub(crate) async fn http_error_message(resp: reqwest::Response) -> String {
     let base = map_http_error(resp.status().as_u16());
     match read_error_detail(resp).await {
         Some(detail) => crate::tr!("{base}\n(AI 서버 메시지: {detail})", "{base}\n(AI server message: {detail})"),
