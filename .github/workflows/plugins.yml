@@ -3,10 +3,13 @@ name: Plugin release
 # Tag `plugin-<id>-v<version>` (e.g. plugin-mtl-hello-v0.1.0) publishes plugins/<id> as a zip
 # and adds it to plugins-index.json on the fixed release `plugins-index`, which the app reads.
 # Neither release is marked "latest", so the app's own latest release stays the app.
+# Run by hand (Actions -> Plugin release -> Run workflow) it only signs the current
+# plugins-index.json again and uploads plugins-index.json.sig (docs/plugin-index-signing.md).
 on:
   push:
     tags:
       - 'plugin-*-v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,8 +23,49 @@ env:
   NODE_VERSION: '22.24.0'
 
 jobs:
+  resign-index:
+    name: Re-sign the plugin index
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Test the signing scripts
+        run: node --test "scripts/plugins/*.test.mjs"
+
+      - name: Sign the current plugins-index.json and upload the .sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN_INDEX_SIGNING_KEY: ${{ secrets.PLUGIN_INDEX_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # No `set -x` here: the signing key is in the environment.
+          if [ -z "${PLUGIN_INDEX_SIGNING_KEY:-}" ]; then
+            echo "::error::The secret PLUGIN_INDEX_SIGNING_KEY is missing. Add it (Settings -> Secrets -> Actions) first."
+            exit 1
+          fi
+          rm -f plugins-index.json plugins-index.json.sig
+          # Only the existing list is signed; its bytes are not changed (apps up to 1.0.6 read it as is).
+          gh release download plugins-index --repo "$GITHUB_REPOSITORY" --pattern plugins-index.json \
+            || { echo "::error::Could not download plugins-index.json from the plugins-index release"; exit 1; }
+          node scripts/plugins/sign-index.mjs plugins-index.json
+          node scripts/plugins/verify-index.mjs plugins-index.json plugins-index.json.sig
+          gh release upload plugins-index plugins-index.json.sig --repo "$GITHUB_REPOSITORY" --clobber
+
   publish:
     name: Pack and publish the plugin
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -128,4 +172,6 @@ jobs:
           # Signs the exact bytes; fails (and nothing is uploaded) if the key is missing or not the
           # one built into the app. Apps up to 1.0.6 keep reading plugins-index.json and ignore the .sig.
           node scripts/plugins/sign-index.mjs plugins-index.json
+          node scripts/plugins/verify-index.mjs plugins-index.json plugins-index.json.sig
+          # Both in one call; a client that reads between the two uploads retries once (plugins.rs).
           gh release upload plugins-index plugins-index.json plugins-index.json.sig --repo "$GITHUB_REPOSITORY" --clobber
