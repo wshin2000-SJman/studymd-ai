@@ -2,13 +2,16 @@ import type { MtlHost } from './hostTypes.ts';
 import { str } from './i18n.ts';
 import type { Lang } from './i18n.ts';
 import { noteFileName, noteTitle, renderNote } from './transcript.ts';
-import type { Turn } from './transcript.ts';
+import type { Summary, Turn } from './transcript.ts';
 
 const MAX_NAME_TRIES = 20;
 
-const isConflict = (e: unknown) => (e as { status?: number } | null)?.status === 409;
+const status = (e: unknown) => (e as { status?: number } | null)?.status;
+const isConflict = (e: unknown) => status(e) === 409;
+/** The note changed elsewhere (409) or was deleted or renamed (404): continue in a new note. */
+const isLost = (e: unknown) => status(e) === 409 || status(e) === 404;
 
-/** Saves the conversation note after every turn. One save at a time; survives 409 conflicts. */
+/** Saves the conversation note after every turn. One save at a time; survives 409 conflicts and 404 (note gone). */
 export class NoteWriter {
   private _path: string | null = null;
   private mtime = 0;
@@ -39,13 +42,13 @@ export class NoteWriter {
     return this._path;
   }
 
-  save(turns: Turn[], summary: string | null | 'failed' = null): Promise<void> {
+  save(turns: Turn[], summary: Summary = null): Promise<void> {
     const run = this.queue.then(() => this.doSave(turns, summary));
     this.queue = run.catch(() => {});
     return run;
   }
 
-  private async doSave(turns: Turn[], summary: string | null | 'failed'): Promise<void> {
+  private async doSave(turns: Turn[], summary: Summary): Promise<void> {
     if (turns.length === 0) return;
     const content = renderNote(noteTitle(this.started, this.lang), turns, this.lang, summary);
     if (this._path === null) {
@@ -55,9 +58,10 @@ export class NoteWriter {
     try {
       const r = await this.api.saveNote(this._path, content, this.mtime);
       this._path = r.path;
+      // No mtime in the answer: 0 never matches, so the next save gets 409 and moves to a new note (never overwrites).
       this.mtime = r.mtime ?? 0;
     } catch (e) {
-      if (!isConflict(e)) throw e;
+      if (!isLost(e)) throw e;
       this.notify(str(this.lang, 'noteMoved'));
       await this.create(content);
     }

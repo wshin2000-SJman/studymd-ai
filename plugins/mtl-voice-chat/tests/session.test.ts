@@ -49,6 +49,7 @@ function setup(o: Opts = {}) {
   let mtime = 1;
   const contents: string[] = [];
   const created: string[] = [];
+  let ignored = 0;
 
   const api = {
     async createNote(name: string, content: string) {
@@ -150,6 +151,9 @@ function setup(o: Opts = {}) {
     bargeIn: o.bargeIn ?? true,
     notify,
     onState: (s) => states.push(s),
+    onIgnored: () => {
+      ignored++;
+    },
     summaryTimeoutMs: o.summaryTimeoutMs,
   });
 
@@ -166,6 +170,7 @@ function setup(o: Opts = {}) {
   return {
     session, api, log, notes, states, chats, speaks, played, playing, contents, created, speech, say,
     maxOpenSpeaks: () => maxOpenSpeaks,
+    ignored: () => ignored,
     last: () => contents[contents.length - 1] ?? '',
   };
 }
@@ -191,7 +196,7 @@ test('one_full_turn_saves_me_and_ai', async () => {
 });
 
 test('empty_transcript_is_not_a_turn', async () => {
-  const f = setup({ heard: ['  ', 'a', 'Hello there'] });
+  const f = setup({ heard: ['  ', '...?!', 'Hello there'] });
   await f.session.start();
   await f.say();
   assert.equal(f.session.state, 'listening');
@@ -572,4 +577,119 @@ test('speak_failure_notifies_and_returns_to_listening', async () => {
   assert.deepEqual(f.notes, ["Couldn't read the answer aloud: tts down"]);
   assert.equal(f.last(), '# 2026-12-23 14:05 Voice chat\n\n**Me**: Hi there\n');
   assert.ok(f.log.includes('mouth.stopAll'));
+});
+
+test('one_letter_answer_is_a_turn', async () => {
+  const f = setup({ lang: 'ko', heard: [' 네. ', '응'] });
+  await f.session.start();
+  await f.say();
+  await f.say();
+  assert.equal(f.chats.length, 2);
+  assert.equal(f.chats[0].messages[f.chats[0].messages.length - 1].content, '네.');
+  assert.ok(f.last().includes('**나**: 응'));
+});
+
+test('markdown_is_not_read_aloud_but_the_note_keeps_it', async () => {
+  const f = setup({
+    heard: ['Hi there'],
+    answer: (_c, cb) => {
+      cb.onDelta('**Bold** word here.\n- A `code` item\nSee [docs](http://x) now.');
+      cb.onDone();
+    },
+  });
+  await f.session.start();
+  await f.say();
+  assert.deepEqual(f.speaks, ['Bold word here.', 'A code item', 'See docs now.']);
+  assert.ok(f.last().includes('**AI**: **Bold** word here.\n- A `code` item\nSee [docs](http://x) now.'));
+});
+
+test('barge_in_cut_note_keeps_raw_markdown', async () => {
+  const f = setup({
+    heard: ['Tell me', 'Wait'],
+    manualMouth: true,
+    answer: (_c, cb) => {
+      cb.onDelta('**First** thing here. Second thing here.');
+      cb.onDone();
+    },
+  });
+  await f.session.start();
+  await f.say();
+  f.playing[0].onStarted();
+  f.speech.start();
+  await tick(20);
+  assert.deepEqual(f.played, ['First thing here.']);
+  assert.ok(f.last().endsWith('**AI**: **First** thing here. (cut off)\n'));
+});
+
+test('speech_while_transcribing_or_thinking_is_reported_as_ignored', async () => {
+  const gate = deferred<string>();
+  const f = setup({ heard: ['Hi there'], manualMouth: true });
+  const orig = f.api.transcribe;
+  let first = true;
+  f.api.transcribe = async (wav: Blob) => {
+    if (first) {
+      first = false;
+      return gate.promise;
+    }
+    return orig(wav);
+  };
+  await f.session.start();
+  await f.say();
+  assert.equal(f.session.state, 'transcribing');
+  await f.say(); // said while transcribing
+  assert.equal(f.ignored(), 1);
+  gate.resolve('Hi there');
+  await tick(20);
+  assert.equal(f.session.state, 'thinking');
+  await f.say(); // said while thinking
+  assert.equal(f.ignored(), 2);
+  assert.equal(f.chats.length, 1);
+  // speech while listening is not "ignored"
+  f.playing[0].onStarted();
+  f.playing[0].done();
+  await tick(20);
+  f.playing[1].onStarted();
+  f.playing[1].done();
+  await tick(20);
+  assert.equal(f.session.state, 'listening');
+  assert.equal(f.ignored(), 2);
+});
+
+test('barge_in_off_echo_is_not_reported_as_ignored', async () => {
+  const f = setup({ heard: ['Q one'], manualMouth: true, bargeIn: false });
+  await f.session.start();
+  await f.say();
+  f.playing[0].onStarted();
+  f.speech.start();
+  f.speech.end();
+  await tick(20);
+  assert.equal(f.ignored(), 0);
+});
+
+test('long_chat_summary_sends_one_transcript_message', async () => {
+  const n = 50; // 50 turns = 100 messages, more than the server keeps
+  const heard = Array.from({ length: n }, (_, i) => `Question ${i + 1}`);
+  const f = setup({ heard });
+  await f.session.start();
+  for (let i = 0; i < n; i++) await f.say();
+  await f.session.stop();
+  const sum = f.chats[f.chats.length - 1];
+  assert.equal(sum.style, undefined);
+  assert.equal(sum.messages.length, 2);
+  assert.equal(sum.messages[0].role, 'user');
+  assert.ok(sum.messages[0].content.startsWith('Me: Question 1\n\nAI: Answer one. Answer two.'));
+  assert.ok(sum.messages[0].content.includes('Me: Question 50'));
+  assert.ok(sum.messages[1].content.startsWith('Summarize the conversation above.'));
+});
+
+test('short_chat_summary_keeps_chat_messages', async () => {
+  const n = 49; // 98 messages: still sent as they are
+  const heard = Array.from({ length: n }, (_, i) => `Question ${i + 1}`);
+  const f = setup({ heard });
+  await f.session.start();
+  for (let i = 0; i < n; i++) await f.say();
+  await f.session.stop();
+  const sum = f.chats[f.chats.length - 1];
+  assert.equal(sum.messages.length, 99);
+  assert.deepEqual(sum.messages[0], { role: 'user', content: 'Question 1' });
 });

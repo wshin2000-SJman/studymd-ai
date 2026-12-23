@@ -7,8 +7,9 @@ import { Speaker } from './speaker.ts';
 import type { Mouth } from './speaker.ts';
 import { isEndCommand } from './endCommand.ts';
 import { encodeWav } from './wav.ts';
-import { summaryPrompt } from './transcript.ts';
-import type { Turn } from './transcript.ts';
+import { SUMMARY_FAILED, SUMMARY_MAX_MESSAGES, summaryPrompt, transcriptMessage } from './transcript.ts';
+import type { Summary, SummaryFailed, Turn } from './transcript.ts';
+import { stripForSpeech } from './speechText.ts';
 
 export type { Mouth } from './speaker.ts';
 
@@ -35,6 +36,8 @@ export interface SessionDeps {
   bargeIn: boolean;
   notify(m: string): void;
   onState(s: State, last?: { me?: string; ai?: string }): void;
+  /** Speech that ended while the answer was being prepared (transcribing or thinking) was not heard. */
+  onIgnored?(): void;
   /** How long the closing summary may take. Default 90 s. */
   summaryTimeoutMs?: number;
 }
@@ -46,7 +49,8 @@ type Run = { ac: AbortController; me: string | null; speaker: Speaker | null; an
 
 const CONTEXT_TURNS = 10;
 const SAMPLE_RATE = 16000;
-const MIN_CHARS = 2;
+/** Shortest answer that counts as speech, in letters (spaces and punctuation not counted): "네" is a turn. */
+const MIN_CHARS = 1;
 const SUMMARY_TIMEOUT_MS = 90_000;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : e == null ? '' : String(e));
@@ -71,6 +75,22 @@ function allMessages(turns: Turn[]): Msg[] {
     else out.push({ role, content: t.text });
   }
   return out;
+}
+
+/** Letters and numbers in a transcript (spaces, punctuation and symbols not counted). */
+export function meaningfulLength(text: string): number {
+  return Array.from(text.replace(/[\s\p{P}\p{S}]/gu, '')).length;
+}
+
+/**
+ * Summary input. Up to SUMMARY_MAX_MESSAGES: the turns as chat messages. Longer (the server keeps
+ * only the last 100 messages): the whole conversation as one message, so the summary covers all of it.
+ */
+export function summaryMessages(turns: Turn[], lang: Lang): Msg[] {
+  const msgs = allMessages(turns);
+  const prompt = { role: 'user' as const, content: summaryPrompt(lang) };
+  if (msgs.length <= SUMMARY_MAX_MESSAGES) return [...msgs, prompt];
+  return [{ role: 'user', content: transcriptMessage(turns, lang) }, prompt];
 }
 
 /**
@@ -171,14 +191,14 @@ export class VoiceSession {
     this.setState('ended');
   }
 
-  private async summarize(): Promise<string | 'failed'> {
+  private async summarize(): Promise<string | SummaryFailed> {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.d.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS);
     try {
-      const messages = [...allMessages(this.turns), { role: 'user' as const, content: summaryPrompt(this.d.lang) }];
-      return (await chat(this.d.api, { messages }, () => {}, ac.signal)).trim() || 'failed';
+      const messages = summaryMessages(this.turns, this.d.lang);
+      return (await chat(this.d.api, { messages }, () => {}, ac.signal)).trim() || SUMMARY_FAILED;
     } catch {
-      return 'failed';
+      return SUMMARY_FAILED;
     } finally {
       clearTimeout(timer);
     }
@@ -199,6 +219,11 @@ export class VoiceSession {
   private onSpeechEnd(samples: Float32Array): void {
     const accepted = this.heardStart;
     this.heardStart = false;
+    // Said while the answer is being prepared: not heard, and the user is told so.
+    if (this._state === 'transcribing' || this._state === 'thinking') {
+      this.d.onIgnored?.();
+      return;
+    }
     // A segment that began while the AI was talking (barge-in off) is its own voice or noise: drop it.
     if (this._state !== 'listening' || !accepted) return;
     const r: Run = { ac: new AbortController(), me: null, speaker: null, answer: null };
@@ -218,7 +243,7 @@ export class VoiceSession {
       return;
     }
     if (!live()) return;
-    if (text.length < MIN_CHARS) {
+    if (meaningfulLength(text) < MIN_CHARS) {
       this.run = null;
       this.toListening();
       return;
@@ -241,6 +266,11 @@ export class VoiceSession {
     });
 
     const splitter = new SentenceSplitter();
+    // Markdown marks are not read aloud; the note keeps the raw answer.
+    const say = (c: string) => {
+      const spoken = stripForSpeech(c);
+      if (spoken) speaker.add(spoken, c);
+    };
     const messages = [...contextMessages(this.turns).slice(-CONTEXT_TURNS), { role: 'user' as const, content: text }];
     let answer: string;
     try {
@@ -248,7 +278,7 @@ export class VoiceSession {
         this.d.api,
         { messages, style: 'voice' },
         (d) => {
-          if (live()) for (const c of splitter.push(d)) speaker.add(c);
+          if (live()) for (const c of splitter.push(d)) say(c);
         },
         r.ac.signal,
       );
@@ -257,7 +287,7 @@ export class VoiceSession {
       return;
     }
     if (!live()) return;
-    for (const c of splitter.flush()) speaker.add(c);
+    for (const c of splitter.flush()) say(c);
     speaker.end();
     answer = answer.trim();
     if (!answer) {
@@ -305,7 +335,7 @@ export class VoiceSession {
     return true;
   }
 
-  private async save(summary: string | 'failed' | null = null): Promise<void> {
+  private async save(summary: Summary = null): Promise<void> {
     try {
       await this.d.writer.save([...this.turns], summary);
     } catch (e) {

@@ -17,10 +17,12 @@ export class SentenceSplitter {
         this.emit(piece.trim(), out);
       } else if (this.buf.length > MAX) {
         const space = this.buf.lastIndexOf(' ', MAX - 1);
-        const cut = space > 0 ? space + 1 : MAX;
+        let cut = space > 0 ? space + 1 : MAX;
+        // Never split a surrogate pair (an emoji or a rare character).
+        if (cut === MAX && isHighSurrogate(this.buf.charCodeAt(MAX - 1))) cut = MAX - 1;
         const piece = this.buf.slice(0, cut);
         this.buf = this.buf.slice(cut);
-        this.emit(piece, out);
+        this.emit(piece.trim(), out);
       } else break;
     }
     return out;
@@ -50,7 +52,8 @@ export class SentenceSplitter {
   }
 
   private emit(chunk: string, out: string[]): void {
-    if (!chunk.trim()) return;
+    chunk = chunk.trim();
+    if (!chunk) return;
     if (this.pending !== null) {
       const joined = `${this.pending} ${chunk}`;
       if (joined.length <= MAX) chunk = joined;
@@ -60,4 +63,8 @@ export class SentenceSplitter {
     if (chunk.length < MIN) this.pending = chunk;
     else out.push(chunk);
   }
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
 }

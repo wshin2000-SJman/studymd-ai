@@ -3,6 +3,12 @@ import type { Lang } from './i18n.ts';
 
 export type Turn = { role: 'me' | 'ai'; text: string; cut?: boolean };
 
+/** The summary could not be made (a distinct value, so a model answer of "failed" is still text). */
+export type SummaryFailed = { readonly failed: true };
+export const SUMMARY_FAILED: SummaryFailed = Object.freeze({ failed: true as const });
+/** Summary section: text, failed, or none yet. */
+export type Summary = string | SummaryFailed | null;
+
 const p2 = (n: number) => String(n).padStart(2, '0');
 const ymd = (d: Date) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
 
@@ -23,7 +29,7 @@ export function renderNote(
   title: string,
   turns: Turn[],
   lang: Lang,
-  summary: string | null | 'failed',
+  summary: Summary,
 ): string {
   const parts = [`# ${title}`];
   for (const t of turns) {
@@ -31,7 +37,7 @@ export function renderNote(
     parts.push(`**${label}**: ${t.text}${t.cut ? str(lang, 'cut') : ''}`);
   }
   if (summary !== null) {
-    const body = summary === 'failed' ? str(lang, 'summaryFailed') : summary.trim();
+    const body = typeof summary === 'string' ? summary.trim() : str(lang, 'summaryFailed');
     parts.push(`## ${str(lang, 'summary')}\n\n${body}`);
   }
   return parts.join('\n\n') + '\n';
@@ -58,4 +64,38 @@ export function summaryPrompt(lang: Lang): string {
     '### To-dos',
     '- (action items as bullets; if none, "- None")',
   ].join('\n');
+}
+
+/** The server keeps the last 100 messages; above this many, the summary input is sent as one transcript. */
+export const SUMMARY_MAX_MESSAGES = 98;
+/** The server's per-message size limit (llm.rs MAX_MESSAGE_BYTES). */
+export const MAX_MESSAGE_BYTES = 50_000;
+
+const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+
+/** The end of `text` that fits in `maxBytes` (UTF-8), never splitting a character. */
+function keepEnd(text: string, maxBytes: number): string {
+  const chars = Array.from(text);
+  let bytes = 0;
+  let i = chars.length;
+  while (i > 0) {
+    const b = utf8Len(chars[i - 1]);
+    if (bytes + b > maxBytes) break;
+    bytes += b;
+    i--;
+  }
+  return chars.slice(i).join('');
+}
+
+/**
+ * The whole conversation as one message for the summary, at most `maxBytes` (UTF-8).
+ * When too long, the end is kept and a marker says the beginning was left out.
+ */
+export function transcriptMessage(turns: Turn[], lang: Lang, maxBytes = MAX_MESSAGE_BYTES): string {
+  const full = turns
+    .map((t) => `${t.role === 'me' ? str(lang, 'me') : str(lang, 'ai')}: ${t.text}${t.cut ? str(lang, 'cut') : ''}`)
+    .join('\n\n');
+  if (utf8Len(full) <= maxBytes) return full;
+  const marker = `${str(lang, 'omitted')}\n\n`;
+  return marker + keepEnd(full, maxBytes - utf8Len(marker)).trimStart();
 }

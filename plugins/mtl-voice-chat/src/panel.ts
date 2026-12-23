@@ -13,6 +13,8 @@ import { SettingsView } from './settingsPanel.ts';
 import { defaultFolder } from './transcript.ts';
 import { StartError, engineReady, folderFromConfig, stateKey } from './voiceUi.ts';
 
+const HINT_MS = 2000;
+
 const RUNNING: State[] = ['starting', 'listening', 'transcribing', 'thinking', 'speaking', 'ending'];
 
 /** The folder from the plugin config; on first start, the default for the current language is stored. */
@@ -65,6 +67,9 @@ export class VoicePanel {
   private chat = h('div', { display: 'flex', flexDirection: 'column', gap: '8px' });
   private settingsBox = h('div', { display: 'none', flexDirection: 'column', gap: '8px' });
   private showSettings = false;
+  /** Short note under the state ("didn't catch that"), cleared after HINT_MS. */
+  private hint = '';
+  private hintTimer: ReturnType<typeof setTimeout> | null = null;
   /** Bumped by each start and by End before the session exists, so a stale start stops itself. */
   private startToken = 0;
   private view: { state: State; me: string; ai: string; message: string; notePath: string | null } = {
@@ -111,6 +116,7 @@ export class VoicePanel {
     this.stopLang();
     this.startToken++;
     void this.session?.stop();
+    this.clearHint();
     this.mouth.stopAll();
     this.closeCues();
     this.btn.remove();
@@ -149,10 +155,13 @@ export class VoicePanel {
     this.render();
   }
 
-  /** Runs inside the click: the audio contexts and the <audio> element are unlocked here (Safari). */
+  /**
+   * Runs inside the click: the audio contexts and the <audio> element are unlocked here (Safari).
+   * "Starting" is shown only after the engine check passes (otherwise the settings open instead).
+   */
   private start(): void {
-    this.view = { state: 'starting', me: '', ai: '', message: '', notePath: null };
-    this.panel.style.display = 'flex';
+    this.view = { state: 'idle', me: '', ai: '', message: '', notePath: null };
+    this.clearHint();
     this.render();
     let vadCtx: AudioContext;
     try {
@@ -202,6 +211,9 @@ export class VoicePanel {
       this.openSettings();
       return;
     }
+    this.view.state = 'starting';
+    this.panel.style.display = 'flex';
+    this.render();
     const folder = await chatFolder(host, lang);
     if (token !== this.startToken) {
       void vadCtx.close().catch(() => {});
@@ -221,6 +233,10 @@ export class VoicePanel {
       onState: (s, last) => {
         if (this.session !== session) return;
         this.onState(s, last);
+      },
+      onIgnored: () => {
+        if (this.session !== session) return;
+        this.showHint(this.t('ignoredWhileBusy'));
       },
     });
     this.writer = writer;
@@ -244,6 +260,7 @@ export class VoicePanel {
   }
 
   private failStart(e: StartError): void {
+    this.panel.style.display = 'flex';
     this.view.state = 'ended';
     this.view.message = e.message;
     this.render();
@@ -255,8 +272,28 @@ export class VoicePanel {
       this.view.me = last.me;
       this.view.ai = last.ai ?? '';
     }
-    if (s === 'ended') this.finished();
+    if (s === 'ended') {
+      this.clearHint();
+      this.finished();
+    }
     this.render();
+  }
+
+  private showHint(text: string): void {
+    if (this.hintTimer !== null) clearTimeout(this.hintTimer);
+    this.hint = text;
+    this.hintTimer = setTimeout(() => {
+      this.hintTimer = null;
+      this.hint = '';
+      this.render();
+    }, HINT_MS);
+    this.render();
+  }
+
+  private clearHint(): void {
+    if (this.hintTimer !== null) clearTimeout(this.hintTimer);
+    this.hintTimer = null;
+    this.hint = '';
   }
 
   private finished(): void {
@@ -296,6 +333,12 @@ export class VoicePanel {
     gear.addEventListener('click', () => (this.showSettings ? this.closeSettings() : this.openSettings()));
     const x = iconButton('✕', t('close'));
     x.addEventListener('click', () => {
+      // Closing the panel also closes the settings, so the next open shows the chat.
+      if (this.showSettings) {
+        this.showSettings = false;
+        this.settingsBox.style.display = 'none';
+        this.render();
+      }
       this.panel.style.display = 'none';
     });
     this.top.append(gear, x);
@@ -318,6 +361,11 @@ export class VoicePanel {
     });
     status.append(dot, document.createTextNode(key ? t(key) : ''));
     c.append(status);
+    if (this.hint) {
+      const hint = h('div', { color: C.dim, fontSize: '11px', lineHeight: '1.5' }, this.hint);
+      hint.dataset.role = 'hint';
+      c.append(hint);
+    }
 
     if (this.view.message) c.append(h('div', { color: C.warn, fontSize: '11px', lineHeight: '1.5' }, this.view.message));
     // With the settings open, only the state and the buttons (keeps the panel short).

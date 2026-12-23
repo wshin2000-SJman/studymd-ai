@@ -162,13 +162,26 @@ def main() -> int:
         mic.wait_for(timeout=15000)
         print("header button:", mic.inner_text())
 
-        # First use, engine not ready (OpenAI without key): settings open, the mic stays off.
+        # First use, engine not ready (OpenAI without key): settings open, the mic stays off,
+        # and "starting" is never shown.
+        page.evaluate(
+            """() => {
+              window.__firstUseStates = [];
+              const p = document.querySelector('div[data-plugin=mtl-voice-chat]');
+              new MutationObserver(() => {
+                const s = p.querySelector('[data-role=state]');
+                if (s) window.__firstUseStates.push(s.dataset.state);
+              }).observe(p, { childList: true, subtree: true });
+            }"""
+        )
         mic.click()
         warn = panel.locator("[data-role=engine-problem]")
         warn.wait_for(timeout=10000)
         print("first use:", warn.inner_text())
         assert "OpenAI" in warn.inner_text()
         assert page.evaluate("window.__mtlStreams.length") == 0, "mic opened although the engine is not ready"
+        first_states = page.evaluate("window.__firstUseStates")
+        assert first_states == [], f"chat states shown on first use: {first_states}"
         page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-first-use.png"))
         panel.get_by_role("button", name="취소", exact=True).click()
         wait_for(lambda: not panel.is_visible(), 5, "panel hidden after cancel")
@@ -194,6 +207,16 @@ def main() -> int:
             raise
         print("listening")
         page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-listening.png"))
+
+        # ✕ with the settings open also closes the settings: 🎙 shows the chat again.
+        panel.locator("button[aria-label='음성 설정']").click()
+        panel.get_by_label("목소리").wait_for(timeout=5000)
+        panel.locator("button[aria-label='닫기']").click()
+        wait_for(lambda: not panel.is_visible(), 5, "panel hidden after close")
+        mic.click()
+        wait_for(lambda: panel.is_visible(), 5, "panel shown again")
+        assert not panel.get_by_label("목소리").is_visible(), "settings still open after close"
+        print("close resets the settings view")
 
         # Language switch during the chat: button and panel follow at once.
         page.get_by_label("언어: 한국어 (영어로 바꾸기)").click()

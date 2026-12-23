@@ -32,8 +32,9 @@ browser opens `http://127.0.0.1:<port>` as usual. No server check is loosened.
 
 - the app settings (fake chat provider `custom`) and the plugin install, through the app's API;
 - first use with the engine not ready (OpenAI, no key): 🎙 opens the settings with the warning and
-  the microphone is never opened;
-- with voice engine `local`: 🎙 → `listening`; switching the app language changes the button and
+  the microphone is never opened and no chat state ("starting") is shown;
+- with voice engine `local`: 🎙 → `listening`; ✕ with the settings open also closes the settings
+  (🎙 shows the chat again); switching the app language changes the button and
   panel text at once;
 - typing in the open settings form keeps focus and text while the chat goes through
   transcribing / thinking / speaking;

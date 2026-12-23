@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { NoteWriter } from '../src/noteWriter.ts';
+import { SUMMARY_FAILED } from '../src/transcript.ts';
 import type { Turn } from '../src/transcript.ts';
 
 const started = new Date(2026, 11, 23, 14, 5);
 const t1: Turn[] = [{ role: 'me', text: 'q1' }, { role: 'ai', text: 'a1' }];
 const t2: Turn[] = [...t1, { role: 'me', text: 'q2' }, { role: 'ai', text: 'a2' }];
 
-function fake(opts: { createClash?: number; saveFail?: number[] } = {}) {
+function fake(opts: { createClash?: number; saveFail?: number[]; saveStatus?: number } = {}) {
   const log: string[] = [];
   const created: { name: string; content: string }[] = [];
   const saved: { path: string; content: string; base: number }[] = [];
@@ -28,7 +29,7 @@ function fake(opts: { createClash?: number; saveFail?: number[] } = {}) {
       await new Promise((r) => setTimeout(r, 5));
       active--;
       saveCalls++;
-      if (opts.saveFail?.includes(saveCalls)) throw Object.assign(new Error('changed'), { status: 409 });
+      if (opts.saveFail?.includes(saveCalls)) throw Object.assign(new Error('changed'), { status: opts.saveStatus ?? 409 });
       log.push('save ' + path);
       saved.push({ path, content, base });
       return { path, name: path, content, updated_at: '', mtime: ++mtime };
@@ -49,7 +50,7 @@ test('later_saves_put_with_base_mtime', async () => {
   const f = fake();
   const w = new NoteWriter(f.api, 'F', started, 'en', () => {});
   await w.save(t1);
-  await w.save(t2, 'failed');
+  await w.save(t2, SUMMARY_FAILED);
   assert.equal(f.saved.length, 1);
   assert.equal(f.saved[0].base, 101);
   assert.equal(f.saved[0].path, w.path);
@@ -96,4 +97,37 @@ test('gives_up_after_20_name_clashes', async () => {
   const w = new NoteWriter(f.api, 'F', started, 'ko', () => {});
   await assert.rejects(w.save(t1));
   assert.equal(f.log.length, 20);
+});
+
+test('deleted_note_404_moves_whole_conversation_to_new_note', async () => {
+  const f = fake({ saveFail: [1], saveStatus: 404 });
+  const msgs: string[] = [];
+  const w = new NoteWriter(f.api, 'F', started, 'en', (m) => msgs.push(m));
+  await w.save(t1);
+  const first = w.path;
+  await w.save(t2);
+  assert.deepEqual(msgs, ['The note was changed elsewhere, so the chat continues in a new note.']);
+  assert.equal(f.created.length, 2);
+  assert.ok(f.created[1].name.endsWith('_2.md'));
+  assert.ok(f.created[1].content.includes('q1') && f.created[1].content.includes('a2'));
+  assert.notEqual(w.path, first);
+  // later turns keep going in the new note
+  await w.save(t2, 'sum');
+  assert.equal(f.saved[0].path, w.path);
+  assert.ok(f.saved[0].content.includes('## Summary'));
+  assert.equal(msgs.length, 1);
+});
+
+test('other_failure_rejects_that_save_and_the_next_save_still_runs', async () => {
+  const f = fake({ saveFail: [1], saveStatus: 500 });
+  const msgs: string[] = [];
+  const w = new NoteWriter(f.api, 'F', started, 'ko', (m) => msgs.push(m));
+  await w.save(t1);
+  const first = w.path;
+  await assert.rejects(w.save(t2), /changed/);
+  await w.save(t2);
+  assert.equal(f.saved.length, 1);
+  assert.equal(f.saved[0].path, first);
+  assert.equal(f.created.length, 1);
+  assert.equal(msgs.length, 0);
 });
