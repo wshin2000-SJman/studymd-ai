@@ -526,3 +526,46 @@ test('emptyTrash sends exactly the listed ids', async () => {
   await emptyTrash(['a', 'b']);
   assert.deepEqual(JSON.parse(body), { ids: ['a', 'b'] });
 });
+
+// PR 3 (S-M6): the server copy of unsaved text.
+test('drafts: put, get (404 = none), list and delete use the drafts API', async () => {
+  const { putDraft, getDraft, listDrafts, deleteDraft } = await import('../src/api/client.ts');
+  const seen: { url: string; method: string; body?: string }[] = [];
+  mockFetch(async (url, init) => {
+    seen.push({ url, method: init.method || 'GET', body: init.body as string | undefined });
+    if (url === '/api/drafts' && (init.method || 'GET') === 'GET') {
+      return Response.json({ root_id: 'r1', drafts: [{ root_id: 'r1', path: 'a.md', base_hash: null, saved_at: 3 }] });
+    }
+    if (url.startsWith('/api/drafts/item')) {
+      if (url.includes('missing')) return Response.json({ detail: 'none' }, { status: 404 });
+      return Response.json({ root_id: 'r1', path: 'a b.md', text: 'typed', base_hash: 'h', saved_at: 4 });
+    }
+    return Response.json({ saved: true, deleted: true });
+  });
+  await putDraft({ rootId: 'r1', path: 'a b.md', text: 'typed', baseHash: 'h', savedAt: 4 });
+  assert.equal(seen[0].method, 'PUT');
+  assert.deepEqual(JSON.parse(seen[0].body!), { root_id: 'r1', path: 'a b.md', text: 'typed', saved_at: 4, base_hash: 'h' });
+  assert.deepEqual(await getDraft('r1', 'a b.md'), { rootId: 'r1', path: 'a b.md', text: 'typed', baseHash: 'h', savedAt: 4 });
+  assert.equal(seen[1].url, '/api/drafts/item?root_id=r1&path=a%20b.md');
+  assert.equal(await getDraft('r1', 'missing.md'), null);
+  assert.deepEqual(await listDrafts(), { rootId: 'r1', drafts: [{ rootId: 'r1', path: 'a.md', savedAt: 3 }] });
+  await deleteDraft('r1', 'dir/a.md', ['h1', 'h2']);
+  assert.equal(seen.at(-1)!.url, '/api/drafts?root_id=r1&path=dir%2Fa.md&text_hash=h1%2Ch2');
+  assert.equal(seen.at(-1)!.method, 'DELETE');
+});
+
+test('drafts: a closing page sends small drafts with keepalive and the token, big ones not at all', async () => {
+  const { putDraftKeepalive, listDrafts, KEEPALIVE_MAX_BYTES } = await import('../src/api/client.ts');
+  const sent: RequestInit[] = [];
+  mockFetch(async (url, init) => {
+    if (url === '/api/drafts' && init.method === 'PUT') sent.push(init);
+    return Response.json({ root_id: 'r1', drafts: [] });
+  });
+  await listDrafts(); // the token is in memory now
+  assert.equal(putDraftKeepalive({ rootId: 'r1', path: 'n.md', text: 'last', savedAt: 1 }), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].keepalive, true);
+  assert.equal(new Headers(sent[0].headers).get('X-StudyMD-Token'), 'tok');
+  assert.equal(putDraftKeepalive({ rootId: 'r1', path: 'n.md', text: 'x'.repeat(KEEPALIVE_MAX_BYTES), savedAt: 1 }), false);
+  assert.equal(sent.length, 1);
+});

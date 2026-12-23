@@ -50,7 +50,9 @@ The user approved this order and split on 2026-12-24. Code signing of release bi
   - Unsaved text of every open note is journaled every 2 s and on every failed save, to IndexedDB and to `<data_dir>/drafts/` through a small server API.
   - On start, if a draft is newer than the note on disk, a recovery prompt offers "Restore into the note" (history copy first), "Save as a new note" or "Discard".
   - A save that gets 404 (the note is gone) offers "Save as a new note" and keeps the text.
-  - Drafts are deleted after a successful save.
+  - Drafts are deleted after a successful save of the same text, or when the user deals with them on the prompt. Deletes are conditional (only the named text, never another window's newer text).
+  - Drafts never expire by age (a user may not open the app for weeks after a crash); only a cap of 200 drafts drops the oldest, and that is logged.
+  - The prompt also has "Later": the draft stays and is asked about again at the next start or when that note is opened.
 
 ## PR 4: diagnosis
 - **S-M5:**
