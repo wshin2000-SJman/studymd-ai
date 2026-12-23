@@ -112,7 +112,8 @@ The Releases page includes **`SHA256SUMS.txt`**, which lists a unique value (SHA
 
 ### 4. Shelf (folder) management, live outline (TOC), and full-text search
 - In the **Notes** section of the left **Outline/Notes** tab, you can create and delete nested folders, create notes right inside a folder, **move items by drag and drop**, and rename inline.
-- Deleting a note or folder does not erase it immediately. It is moved to a hidden **`.trash`** folder inside your notes folder. If you deleted something by mistake, just take it out of that folder.
+- Deleting a note or folder does not erase it immediately. It is moved to a hidden **`.trash`** folder inside your notes folder. If you deleted something by mistake, open the **Trash** button at the top left and press "Restore": it goes back where it was. Items stay until you press "Empty trash" (deleting for good also deletes their previous versions).
+- When you save a note, its earlier text is kept automatically in a hidden **`.history`** folder inside your notes folder (at most every 10 minutes per note, up to 50 per note and 90 days). The **Previous versions** button above the note shows what changed and offers "Restore this version".
 - The search box's **[Name / Text]** toggle lets you search the text of every `.md` note in the folder, and clicking a result jumps straight to that line.
 - The live **outline** in the left tab parses `#` to `######` headings in real time so you can jump with a click.
 

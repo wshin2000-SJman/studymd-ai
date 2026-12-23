@@ -36,6 +36,8 @@ interface SidebarProps {
   onRefreshNotes: () => void;
   onJumpToHeading: (item: TocItem) => void;
   onJumpToSearchMatch: (match: SearchMatch) => void;
+  /** Opens the Trash view. */
+  onOpenTrash?: () => void;
 }
 
 interface TreeNode {
@@ -221,6 +223,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onRefreshNotes,
   onJumpToHeading,
   onJumpToSearchMatch,
+  onOpenTrash,
 }) => {
   const tr = useT();
   const [tab, setTab] = useState<'files' | 'toc'>('files');
@@ -580,6 +583,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
+              {onOpenTrash && (
+                <button
+                  type="button"
+                  data-testid="open-trash"
+                  onClick={onOpenTrash}
+                  title={tr.trashButtonTitle}
+                  aria-label={tr.trashTitle}
+                  className="rounded-md border border-slate-700 p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
             {creatingMode !== 'none' && (

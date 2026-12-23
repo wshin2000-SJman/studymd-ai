@@ -18,6 +18,8 @@ export interface NoteContent {
   root_id?: string;
   /** The file is read-only: shown, never saved over (newer servers). */
   read_only?: boolean;
+  /** Saved, but the replaced text couldn't be kept as an earlier version. */
+  history_warning?: boolean;
 }
 
 /** Time, hash and read-only flag of a note (`GET /api/notes/<path>?meta=1`). */
@@ -27,6 +29,31 @@ export interface NoteMeta {
   hash: string;
   root_id: string;
   read_only: boolean;
+}
+
+/** One earlier version of a note (in `.history` inside the notes folder). */
+export interface HistoryVersion {
+  /** The copy's name; pass it back to read or restore it. */
+  id: string;
+  /** When it was kept (RFC 3339, local time). */
+  time: string;
+  size: number;
+}
+
+/** A deleted note or folder waiting in the trash. */
+export interface TrashItem {
+  id: string;
+  original_path: string;
+  /** False for items deleted before the app recorded where they came from. */
+  known_path: boolean;
+  deleted_at: string;
+  /**
+   * 'file': something the app didn't put there (listed, never restored as a note).
+   * 'outside': a name the app wouldn't make, or a link (listed, no actions at all).
+   */
+  kind: 'note' | 'folder' | 'file' | 'outside';
+  /** Bytes for a note or file, number of notes inside for a folder. */
+  size: number;
 }
 
 /** Whether the notes folder can be used (`notes_folder` in the settings). */

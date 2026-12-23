@@ -618,6 +618,38 @@ pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
     removed
 }
 
+/// `cleanup_stale_temp_files` in `dir` and every folder below it, down to `max_depth` levels
+/// (hidden ones like `.trash` and `.history` too, but not `.git`/`node_modules`). Links are
+/// never followed. Returns how many
+/// files were removed.
+pub fn cleanup_stale_temp_files_tree(dir: &Path, max_age: Duration, max_depth: usize) -> usize {
+    let mut removed = 0;
+    let mut visited = 0usize;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 100_000 {
+            break;
+        }
+        removed += cleanup_stale_temp_files(&d, max_age);
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            // file_type() never follows a link. Repositories and packages hold no notes.
+            let name = e.file_name();
+            if matches!(name.to_str(), Some(".git" | "node_modules")) {
+                continue;
+            }
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push((e.path(), depth + 1));
+            }
+        }
+    }
+    removed
+}
+
 /// Windows: start a child process without a console window. The app itself has none
 /// (`windows_subsystem`), so Windows would otherwise open a new one that flashes on screen.
 #[cfg(windows)]
@@ -1905,6 +1937,47 @@ mod tests {
         );
         assert!(t.0.join("sub/.deep.md.7.tmp").exists());
         assert_eq!(cleanup_stale_temp_files(&t.0.join("missing"), day), 0);
+    }
+
+    // S-L10: leftover temp files are cleaned in every folder of the notes, not only the top.
+    #[test]
+    fn temp_cleanup_walks_every_folder_but_not_links() {
+        let t = TmpDir::new();
+        let hour = Duration::from_secs(3600);
+        let old = hour + Duration::from_secs(60);
+        fs::create_dir_all(t.0.join("a/b/c")).unwrap();
+        fs::create_dir_all(t.0.join(".trash")).unwrap();
+        write_aged(&t.0.join(".top.md.1.tmp"), old);
+        write_aged(&t.0.join("a/b/c/.deep.md.2.tmp"), old);
+        write_aged(&t.0.join(".trash/.x.mtl-trash.json.3.tmp"), old);
+        write_aged(&t.0.join("a/.young.md.4.tmp"), Duration::from_secs(60));
+        write_aged(&t.0.join("a/.foo.tmp"), old);
+        let elsewhere = TmpDir::new();
+        write_aged(&elsewhere.0.join(".outside.md.5.tmp"), old);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere.0, t.0.join("a/link")).unwrap();
+        assert_eq!(cleanup_stale_temp_files_tree(&t.0, hour, 3), 3);
+        assert!(!t.0.join("a/b/c/.deep.md.2.tmp").exists());
+        assert!(t.0.join("a/.young.md.4.tmp").exists());
+        assert!(t.0.join("a/.foo.tmp").exists());
+        assert!(elsewhere.0.join(".outside.md.5.tmp").exists(), "links are never followed");
+        // The depth limit holds.
+        write_aged(&t.0.join("a/b/c/.deep.md.6.tmp"), old);
+        assert_eq!(cleanup_stale_temp_files_tree(&t.0, hour, 2), 0);
+    }
+
+    // Fix round 1 (M9): repository and package folders are skipped.
+    #[test]
+    fn temp_cleanup_skips_git_and_node_modules() {
+        let t = TmpDir::new();
+        let old = Duration::from_secs(7200);
+        for d in [".git/objects", "node_modules/x", "notes"] {
+            fs::create_dir_all(t.0.join(d)).unwrap();
+            write_aged(&t.0.join(d).join(".f.md.1.tmp"), old);
+        }
+        assert_eq!(cleanup_stale_temp_files_tree(&t.0, Duration::from_secs(3600), 5), 1);
+        assert!(t.0.join(".git/objects/.f.md.1.tmp").exists());
+        assert!(t.0.join("node_modules/x/.f.md.1.tmp").exists());
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { getLang, t } from '../i18n/index.ts';
 import type {
   AppSettings,
   CatalogPlugin,
+  HistoryVersion,
   InstalledPlugin,
   LibraryStats,
   NoteContent,
@@ -11,6 +12,7 @@ import type {
   NotesFolderStatus,
   PluginList,
   SearchMatch,
+  TrashItem,
   VoiceSettings,
 } from '../types';
 
@@ -47,6 +49,29 @@ export function getErrorStatus(err: unknown): number {
 /** The server's JSON error body, if any. */
 export function getErrorBody(err: unknown): unknown {
   return err instanceof ApiError ? err.body : undefined;
+}
+
+/**
+ * The server made a change but couldn't keep the replaced text as an earlier version
+ * (`history_warning`). Reported once per session: the app shows one notice.
+ */
+let historyWarningHandler: (() => void) | null = null;
+let historyWarningShown = false;
+
+export function setHistoryWarningHandler(handler: (() => void) | null): void {
+  historyWarningHandler = handler;
+}
+
+export function resetHistoryWarningForTest(): void {
+  historyWarningShown = false;
+}
+
+function noteHistoryWarning<T>(answer: T): T {
+  if ((answer as { history_warning?: unknown } | null)?.history_warning === true && !historyWarningShown) {
+    historyWarningShown = true;
+    historyWarningHandler?.();
+  }
+  return answer;
 }
 
 let cachedSessionToken: string | null = null;
@@ -276,6 +301,8 @@ export async function createNote(name: string, content = '', rootId?: string): P
   });
 }
 
+export type SaveReason = 'plugin' | 'ai';
+
 /**
  * Saves a note. `baseHash` (or, from older callers, `baseMtime`) is the version we
  * loaded/saved last: the server answers 409 if another program changed the file
@@ -287,7 +314,14 @@ export async function createNote(name: string, content = '', rootId?: string): P
 export async function saveNote(
   notePath: string,
   content: string,
-  options: { baseMtime?: number; baseHash?: string; rootId?: string; force?: boolean } = {}
+  options: {
+    baseMtime?: number;
+    baseHash?: string;
+    rootId?: string;
+    force?: boolean;
+    /** A plugin or AI write replacing the note: the server always keeps the old text first. */
+    reason?: SaveReason;
+  } = {}
 ): Promise<NoteContent> {
   const payload: {
     content: string;
@@ -295,23 +329,25 @@ export async function saveNote(
     base_hash?: string;
     root_id?: string;
     force?: boolean;
+    reason?: SaveReason;
   } = { content };
   if (typeof options.baseMtime === 'number') payload.base_mtime = options.baseMtime;
   if (options.baseHash) payload.base_hash = options.baseHash;
   if (options.rootId) payload.root_id = options.rootId;
   if (options.force) payload.force = true;
-  return apiJson<NoteContent>(
+  if (options.reason) payload.reason = options.reason;
+  return noteHistoryWarning(await apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }
-  );
+  ));
 }
 
 export async function renameNote(notePath: string, newName: string): Promise<NoteContent> {
-  return apiJson<NoteContent>(
+  return noteHistoryWarning(await apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}/rename`,
     {
       method: 'PATCH',
@@ -319,14 +355,80 @@ export async function renameNote(notePath: string, newName: string): Promise<Not
       body: JSON.stringify({ new_name: newName }),
     },
     PATH_OP_TIMEOUT_MS
-  );
+  ));
 }
 
 export async function deleteNote(notePath: string): Promise<{ moved_to_trash?: boolean }> {
-  return apiJson<{ moved_to_trash?: boolean }>(
+  return noteHistoryWarning(await apiJson<{ moved_to_trash?: boolean }>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     { method: 'DELETE' }
+  ));
+}
+
+/** The note's earlier versions, newest first. */
+export async function listHistory(notePath: string): Promise<HistoryVersion[]> {
+  const data = await apiJson<{ versions: HistoryVersion[] }>(`/api/history?path=${encodeURIComponent(notePath)}`);
+  return data.versions;
+}
+
+/** One earlier version's text (with plain `\n` line breaks, like an opened note). */
+export async function getHistoryVersion(notePath: string, id: string): Promise<{ id: string; content: string; size: number }> {
+  return apiJson<{ id: string; content: string; size: number }>(
+    `/api/history/version?path=${encodeURIComponent(notePath)}&id=${encodeURIComponent(id)}`
   );
+}
+
+/**
+ * Puts an earlier version back. The server keeps the current text as an earlier version first.
+ * `baseHash`: the note as this window last saw it (409 if it changed since).
+ */
+export async function restoreHistoryVersion(
+  notePath: string,
+  id: string,
+  options: { baseHash?: string; rootId?: string } = {}
+): Promise<NoteContent> {
+  return apiJson<NoteContent>('/api/history/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: notePath,
+      id,
+      ...(options.baseHash ? { base_hash: options.baseHash } : {}),
+      ...(options.rootId ? { root_id: options.rootId } : {}),
+    }),
+  });
+}
+
+export async function listTrash(): Promise<TrashItem[]> {
+  const data = await apiJson<{ items: TrashItem[] }>('/api/trash');
+  return data.items;
+}
+
+/** Restores to the original path, or to "<name> (restored n)" when that is taken. */
+export async function restoreTrashItem(id: string): Promise<{ path: string; kind: 'note' | 'folder'; renamed: boolean }> {
+  return apiJson<{ path: string; kind: 'note' | 'folder'; renamed: boolean }>('/api/trash/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  }, PATH_OP_TIMEOUT_MS);
+}
+
+/** Deletes one trash item for good (the user confirmed). */
+export async function deleteTrashItem(id: string): Promise<void> {
+  await apiJson<{ deleted: boolean }>('/api/trash/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  }, PATH_OP_TIMEOUT_MS);
+}
+
+/** "Empty trash": deletes for good exactly the listed items the user saw and confirmed. */
+export async function emptyTrash(ids: string[]): Promise<void> {
+  await apiJson<{ removed: number }>('/api/trash/empty', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  }, PATH_OP_TIMEOUT_MS);
 }
 
 export async function getSettings(): Promise<AppSettings> {

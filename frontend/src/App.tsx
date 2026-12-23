@@ -30,8 +30,11 @@ import {
   listNotesInfo,
   renameNote,
   recreateNotesFolder,
+  restoreHistoryVersion,
   saveNote,
+  setHistoryWarningHandler,
   snapshotNote,
+  type SaveReason,
   listPlugins,
   getPluginConfig,
   setPluginConfig,
@@ -53,6 +56,9 @@ import {
 } from './utils/chatStore';
 import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { AboutModal } from './components/AboutModal';
+import { HistoryModal } from './components/HistoryModal';
+import { TrashModal } from './components/TrashModal';
+import { restoreVersionFlow } from './utils/historyRestore';
 import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
@@ -114,7 +120,8 @@ const FALLBACK_SETTINGS: AppSettings = {
 };
 
 type ConflictChoice = 'overwrite' | 'reload' | 'keep' | 'cancel';
-type SaveOptions = { force?: boolean; manual?: boolean };
+/** `reason`: a plugin or AI write replacing the note (the server always keeps the old text). */
+type SaveOptions = { force?: boolean; manual?: boolean; reason?: SaveReason };
 
 export default function App() {
   const lang = useLang();
@@ -280,7 +287,7 @@ export default function App() {
               refreshNotes: () => refreshNotesForPluginRef.current(),
               api: {
                 createNote: (name, content) => createNote(name, content),
-                saveNote: (path, content, baseMtime) => saveNote(path, content, { baseMtime }),
+                saveNote: (path, content, baseMtime) => saveNote(path, content, { baseMtime, reason: 'plugin' }),
                 streamChat: (params, cb, signal) => streamChat(params, cb, signal),
                 transcribe: transcribeAudio,
                 speak: speakText,
@@ -765,6 +772,7 @@ export default function App() {
               baseHash: baseHashRef.current,
               rootId: rootIdRef.current,
               force: options.force,
+              reason: options.reason,
             });
           let saved;
           try {
@@ -1309,7 +1317,7 @@ export default function App() {
     async (snippet: string) => {
       const { markdown: next, usedSpot } = insertAtDropSpot(contentRef.current, snippet);
       updateContent(next);
-      const result = await handleSaveNote(next);
+      const result = await handleSaveNote(next, { reason: 'ai' });
       const msgs = t();
       showToast(
         usedSpot
@@ -1340,7 +1348,7 @@ export default function App() {
         const dropped = applyDropSpotAnswer(contentRef.current, answer);
         updateContent(dropped.markdown);
         setFollowUpSelection(null);
-        const savedAt = await handleSaveNote(dropped.markdown);
+        const savedAt = await handleSaveNote(dropped.markdown, { reason: 'ai' });
         const msgs = t();
         const ok = savedAt === 'saved';
         showToast(
@@ -1376,7 +1384,7 @@ export default function App() {
       }
       updateContent(result.updatedMarkdown);
       setFollowUpSelection(null);
-      const saved = await handleSaveNote(result.updatedMarkdown);
+      const saved = await handleSaveNote(result.updatedMarkdown, { reason: 'ai' });
       const ok = saved === 'saved';
       const msgs = t();
       showToast(
@@ -1388,6 +1396,79 @@ export default function App() {
       );
     },
     [followUpSelection, handleSaveNote, showToast, updateContent]
+  );
+
+  // Saves, renames and deletes that couldn't keep an earlier version say so once per session.
+  useEffect(() => {
+    setHistoryWarningHandler(() => showToast(t().historyKeepFailedToast));
+    return () => setHistoryWarningHandler(null);
+  }, [showToast]);
+
+  // "Previous versions" of the open note, and the Trash view.
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+
+  const handleOpenHistory = useCallback(async () => {
+    // Save typing first, so a conflict dialog (if any) comes before the panel, and the
+    // panel compares against what is on disk.
+    if (hasUnsavedEdits()) await handleSaveNote(undefined, { manual: true });
+    if (activeNotePathRef.current) setHistoryOpen(true);
+  }, [handleSaveNote, hasUnsavedEdits]);
+
+  /** Restores an earlier version of the open note. True when it did. */
+  const handleRestoreVersion = useCallback(
+    async (id: string, label: string): Promise<boolean> => {
+      const path = activeNotePathRef.current;
+      if (!path) return false;
+      const session = sessionRef.current;
+      // Set inside the queued job (an object, so TypeScript doesn't narrow it away).
+      const out: { note: NoteContent | null; error: unknown } = { note: null, error: null };
+      const result = await restoreVersionFlow({
+        confirm: () => window.confirm(t().historyRestoreConfirm(label)),
+        hasUnsavedEdits,
+        saveFirst: () => handleSaveNote(undefined, { manual: true }),
+        restore: async () => {
+          await saveQueue.enqueue(async (): Promise<SaveResult> => {
+            if (sessionRef.current !== session || activeNotePathRef.current !== path) return 'skipped';
+            try {
+              // base_hash: never replaces a change this window hasn't seen.
+              out.note = await restoreHistoryVersion(path, id, {
+                baseHash: baseHashRef.current,
+                rootId: rootIdRef.current,
+              });
+              return 'saved';
+            } catch (err) {
+              out.error = err;
+              return 'failed';
+            }
+          });
+          return out.note && sessionRef.current === session ? 'restored' : 'failed';
+        },
+      });
+      if (result === 'save_failed') {
+        showToast(t().historySaveFirstFailed);
+      } else if (result === 'restored' && out.note) {
+        applyDiskVersion(out.note);
+        showToast(t().historyRestored(label));
+        void refreshStats();
+        return true;
+      } else if (out.error) {
+        showToast(t().historyRestoreFailed((out.error as Error).message || t().unknownError));
+      }
+      return false;
+    },
+    [applyDiskVersion, handleSaveNote, hasUnsavedEdits, refreshStats, saveQueue, showToast]
+  );
+
+  const handleTrashRestored = useCallback(
+    (path: string, kind: 'note' | 'folder') => {
+      void refreshNotes(false).catch(() => {});
+      if (kind === 'note') {
+        setTrashOpen(false);
+        void handleSelectNote(path);
+      }
+    },
+    [handleSelectNote, refreshNotes]
   );
 
   const handleRefreshNotes = useCallback(() => {
@@ -1591,6 +1672,7 @@ export default function App() {
             onRefreshNotes={handleRefreshNotes}
             onJumpToHeading={handleJumpToHeading}
             onJumpToSearchMatch={handleJumpToSearchMatch}
+            onOpenTrash={() => setTrashOpen(true)}
           />
           </ErrorBoundary>
         </div>
@@ -1640,6 +1722,7 @@ export default function App() {
               onOpenGraph={handleOpenGraph}
               pluginSlot={pluginSlots.topBar}
               onReloadLinks={noteLinks.reload}
+              onOpenHistory={handleOpenHistory}
             />
           </ErrorBoundary>
         </div>
@@ -1728,6 +1811,31 @@ export default function App() {
 
       {/* About Modal */}
       {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
+
+      {/* Previous versions of the open note */}
+      {historyOpen && activeNotePath && (
+        <ErrorBoundary fallback={() => null} resetKey={activeNotePath}>
+          <HistoryModal
+            notePath={activeNotePath}
+            noteName={activeNoteName}
+            currentText={content}
+            readOnly={noteReadOnly}
+            onRestore={handleRestoreVersion}
+            onClose={() => setHistoryOpen(false)}
+          />
+        </ErrorBoundary>
+      )}
+
+      {/* Trash */}
+      {trashOpen && (
+        <ErrorBoundary fallback={() => null}>
+          <TrashModal
+            onRestored={handleTrashRestored}
+            onNotify={showToast}
+            onClose={() => setTrashOpen(false)}
+          />
+        </ErrorBoundary>
+      )}
 
       {/* Note links graph (Lazy-loaded; links feature) */}
       {graphOpen && linksOn && (

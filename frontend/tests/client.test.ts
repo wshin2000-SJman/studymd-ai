@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder, listHistory, getHistoryVersion, restoreHistoryVersion, listTrash, restoreTrashItem, deleteTrashItem, emptyTrash, renameNote, deleteNote, setHistoryWarningHandler, resetHistoryWarningForTest } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -442,4 +442,87 @@ test('recreateNotesFolder posts and returns the new folder status', async () => 
   });
   assert.deepEqual(await recreateNotesFolder(), { status: 'ok', path: '/n' });
   assert.deepEqual(calls, [{ url: '/api/notes-folder/recreate', method: 'POST' }]);
+});
+
+test('saveNote sends a reason for plugin and AI writes (the server then always keeps a copy)', async () => {
+  let body: unknown = null;
+  mockFetch(async (_url, init) => {
+    body = JSON.parse(String(init.body));
+    return Response.json({ path: 'a.md', name: 'a', content: 'x', updated_at: '', mtime: 2, hash: 'h2' });
+  });
+  await saveNote('a.md', 'x', { baseHash: 'h1', reason: 'plugin' });
+  assert.deepEqual(body, { content: 'x', base_hash: 'h1', reason: 'plugin' });
+});
+
+test('earlier versions: list, read and restore', async () => {
+  const calls: Array<{ url: string; method?: string; body?: string }> = [];
+  mockFetch(async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body as string | undefined });
+    if (url.startsWith('/api/history?')) return Response.json({ path: 'a b.md', versions: [{ id: '20261224-101500.md', time: 't', size: 3 }] });
+    if (url.startsWith('/api/history/version')) return Response.json({ id: '20261224-101500.md', content: 'old', size: 3 });
+    return Response.json({ path: 'a b.md', name: 'a b', content: 'old', updated_at: '', mtime: 3, hash: 'h3' });
+  });
+  const versions = await listHistory('sub/a b.md');
+  assert.equal(versions[0].size, 3);
+  assert.equal((await getHistoryVersion('sub/a b.md', '20261224-101500.md')).content, 'old');
+  const restored = await restoreHistoryVersion('sub/a b.md', '20261224-101500.md', { baseHash: 'h2', rootId: 'r' });
+  assert.equal(restored.hash, 'h3');
+  assert.equal(calls[0].url, '/api/history?path=sub%2Fa%20b.md');
+  assert.equal(calls[1].url, '/api/history/version?path=sub%2Fa%20b.md&id=20261224-101500.md');
+  assert.equal(calls[2].url, '/api/history/restore');
+  assert.equal(calls[2].method, 'POST');
+  assert.deepEqual(JSON.parse(calls[2].body!), { path: 'sub/a b.md', id: '20261224-101500.md', base_hash: 'h2', root_id: 'r' });
+});
+
+test('trash: list, restore, delete one and empty', async () => {
+  const calls: Array<{ url: string; method?: string; body?: string }> = [];
+  mockFetch(async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body as string | undefined });
+    if (url === '/api/trash') return Response.json({ items: [{ id: 'x', original_path: 'n.md', known_path: true, deleted_at: 't', kind: 'note', size: 1 }] });
+    if (url === '/api/trash/restore') return Response.json({ restored: true, path: 'n.md', kind: 'note', renamed: false });
+    return Response.json({ deleted: true, removed: 1 });
+  });
+  assert.equal((await listTrash())[0].original_path, 'n.md');
+  assert.equal((await restoreTrashItem('x')).path, 'n.md');
+  await deleteTrashItem('x');
+  await emptyTrash(['x']);
+  assert.deepEqual(
+    calls.map((c) => [c.url, c.method ?? 'GET', c.body ?? '']),
+    [
+      ['/api/trash', 'GET', ''],
+      ['/api/trash/restore', 'POST', '{"id":"x"}'],
+      ['/api/trash/delete', 'POST', '{"id":"x"}'],
+      ['/api/trash/empty', 'POST', '{"ids":["x"]}'],
+    ]
+  );
+});
+
+test('a history_warning in a save, rename or delete answer is reported once per session', async () => {
+  resetHistoryWarningForTest();
+  const seen: string[] = [];
+  setHistoryWarningHandler(() => seen.push('warned'));
+  mockFetch(async (url, init) => {
+    if (init.method === 'DELETE') return Response.json({ deleted: true, history_warning: true });
+    return Response.json({ path: 'a.md', name: 'a', content: 'x', updated_at: '', mtime: 2, hash: 'h', history_warning: true });
+  });
+  await saveNote('a.md', 'x');
+  await renameNote('a.md', 'b');
+  await deleteNote('b.md');
+  assert.deepEqual(seen, ['warned']);
+  // No flag, no warning.
+  resetHistoryWarningForTest();
+  mockFetch(async () => Response.json({ path: 'a.md', name: 'a', content: 'x', updated_at: '', mtime: 2, hash: 'h' }));
+  await saveNote('a.md', 'x');
+  assert.deepEqual(seen, ['warned']);
+  setHistoryWarningHandler(null);
+});
+
+test('emptyTrash sends exactly the listed ids', async () => {
+  let body = '';
+  mockFetch(async (_url, init) => {
+    body = String(init.body);
+    return Response.json({ removed: 2 });
+  });
+  await emptyTrash(['a', 'b']);
+  assert.deepEqual(JSON.parse(body), { ids: ['a', 'b'] });
 });
