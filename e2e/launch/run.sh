@@ -23,6 +23,9 @@ docker run --rm -v "$REPO/frontend":/app -v "$NM_VOLUME":/app/node_modules -w /a
 "$CARGO" build --manifest-path "$REPO/rust-server/Cargo.toml" >/dev/null
 cp "$REPO/rust-server/target/debug/MyTinyLibrary" "$WORK/app/"
 printf 'launch check' > "$WORK/app/notes/launch.md"
+mkdir -p "$WORK/app/notes/sub"
+printf 'see [the target](sub/target.md) and [outside](https://example.org/)\n' > "$WORK/app/notes/links.md"
+printf '# target\n\nhere' > "$WORK/app/notes/sub/target.md"
 
 launch_url_in() { grep -o 'http://127.0.0.1:[0-9]*/?launch=[A-Za-z0-9_-]*' "$1" | head -1 || true; }
 
@@ -50,7 +53,8 @@ second_start() { # $1 = log name; prints the link
 }
 SECOND="$(second_start app-2.log)"
 TO_EXPIRE="$(second_start app-3.log)"
-for u in "$SECOND" "$TO_EXPIRE"; do
+THIRD="$(second_start app-3b.log)"
+for u in "$SECOND" "$TO_EXPIRE" "$THIRD"; do
   [ -n "$u" ] && [ "$u" != "$LAUNCH" ] || { echo "FAIL: second start printed no fresh link"; exit 1; }
   case "$u" in "http://127.0.0.1:$PORT/"*) ;; *) echo "FAIL: second start opened another port: $u"; exit 1 ;; esac
 done
@@ -69,7 +73,7 @@ echo "ok: instance secret only in instance.json (mode 600)"
 # 4. The browser, in the Playwright container.
 docker run --rm --add-host=host.docker.internal:host-gateway \
   -v "$HERE/..":/e2e:ro -v "$WORK":"$WORK" \
-  -e MTL_PORT="$PORT" -e MTL_LAUNCH_URL="$LAUNCH" -e MTL_SECOND_URL="$SECOND" -e MTL_EXPIRE_URL="$TO_EXPIRE" \
+  -e MTL_PORT="$PORT" -e MTL_LAUNCH_URL="$LAUNCH" -e MTL_SECOND_URL="$SECOND" -e MTL_EXPIRE_URL="$TO_EXPIRE" -e MTL_THIRD_URL="$THIRD" \
   -e NOTES_DIR="$WORK/app/notes" -e WORK="$WORK" \
   "$IMAGE" python3 /e2e/launch/browser_check.py
 

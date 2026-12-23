@@ -7,11 +7,38 @@ import sys
 import time
 
 sys.path.insert(0, "/e2e/note-safety")
-from browser_check import LAUNCH, PORT, WORK, start_forwarder  # noqa: E402  (note-safety helpers)
+from browser_check import LAUNCH, PORT, WORK, open_note, start_forwarder, type_at_end  # noqa: E402  (note-safety helpers)
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 SECOND = os.environ["MTL_SECOND_URL"]
 TO_EXPIRE = os.environ["MTL_EXPIRE_URL"]
+THIRD = os.environ["MTL_THIRD_URL"]
+KEPT_KO = "앱이 다시 시작되었습니다. 앱 아이콘으로 다시 열어 주세요."
+
+
+def pump_until(page, cond, timeout, what):
+    """Waits with page.wait_for_timeout, so Playwright keeps serving the routes meanwhile."""
+    end = time.time() + timeout
+    while time.time() < end:
+        v = cond()
+        if v:
+            return v
+        page.wait_for_timeout(250)
+    raise AssertionError(f"timed out waiting for: {what}")
+
+
+def stale_token(route):
+    """The app was restarted: the tab's token no longer works, and nothing gives a new one."""
+    if route.request.url.endswith("/api/health"):
+        route.continue_()
+    else:
+        route.fulfill(status=401, content_type="application/json", body='{"detail":"x"}')
+
+
+IDB_DRAFT_PATHS = """() => new Promise((res) => { const r = indexedDB.open('mtl-drafts', 1);
+  r.onsuccess = () => { try { const q = r.result.transaction('drafts').objectStore('drafts').getAll();
+  q.onsuccess = () => res(q.result.map(x => [x.path, x.text])); } catch (e) { res([]); } };
+  r.onerror = () => res([]); })"""
 ORIGIN = f"http://127.0.0.1:{PORT}"
 EXPIRED_KO = "이 링크는 이미 쓰였거나 만료되었습니다. 앱을 다시 실행해 주세요."
 EXPIRED_EN = "This link was already used or has expired."
@@ -108,6 +135,46 @@ def main() -> int:
         assert resp is not None and resp.status == 200, resp and resp.status
         app_loaded(page3)
         print("ok: second start's link opens the app")
+
+        # N4: an ordinary link to another note opens inside the app (same tab); an external
+        # link still opens a new tab.
+        open_note(page3, "links")
+        note_link = page3.locator("a[data-note-link]").first
+        note_link.wait_for(timeout=10000)
+        ext = page3.locator("a[href='https://example.org/']").first
+        assert ext.get_attribute("target") == "_blank", "external links unchanged"
+        assert note_link.get_attribute("target") is None, "the note link stays in this tab"
+        pages_before = len(ctx2.pages)
+        note_link.click()
+        page3.locator("h1", has_text="target").first.wait_for(timeout=10000)
+        assert len(ctx2.pages) == pages_before and page3.url == f"{ORIGIN}/", (len(ctx2.pages), page3.url)
+        print("ok: a relative note link opens the note inside the app; external links unchanged")
+
+        # N2: the app was restarted while the open note has unsaved text: the page stays, the
+        # text is kept in IndexedDB and a banner says what to do.
+        open_note(page3, "launch")
+        page3.route("**/api/**", stale_token)
+        type_at_end(page3, " unsaved words")
+        banner = page3.get_by_test_id("relaunch-banner")
+        pump_until(page3, lambda: banner.count() > 0, 30, "relaunch banner")
+        assert KEPT_KO in banner.inner_text(), banner.inner_text()
+        assert page3.url == f"{ORIGIN}/", page3.url
+        pump_until(page3, lambda: any(p == "launch.md" and "unsaved words" in t for p, t in page3.evaluate(IDB_DRAFT_PATHS)),
+                   15, "unsaved text in IndexedDB")
+        page3.screenshot(path=os.path.join(WORK, "relaunch-banner.png"))
+        page3.unroute_all()
+        print("ok: restarted app + unsaved text: the page stays, the text is kept, a banner explains")
+
+        # ... and with nothing unsaved, the tab goes to the "reopen the app" page.
+        ctx4 = browser.new_context(locale="ko-KR")
+        page5 = ctx4.new_page()
+        assert page5.goto(THIRD).status == 200
+        app_loaded(page5)
+        page5.route("**/api/**", stale_token)
+        page5.reload()
+        pump_until(page5, lambda: page5.url == f"{ORIGIN}/relaunch", 20, "relaunch page")
+        page5.unroute_all()
+        print("ok: restarted app + nothing unsaved: the 'reopen the app' page")
 
         # 4. An unused link stops working after 120 s.
         wait = 122 - (time.time() - STARTED)
