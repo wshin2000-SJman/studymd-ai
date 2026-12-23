@@ -32,3 +32,6 @@ dist-macos/
 release-assets/
 *.dmg
 *.log
+
+# Browser check output (e2e/*/run.sh)
+e2e/.work/
