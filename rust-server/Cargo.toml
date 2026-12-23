@@ -23,9 +23,17 @@ url = "2"
 sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# 전용 화면(egui). 보안 점검: docs/security/2026-12-23-native-ui-pr1-crates.md
+eframe = { version = "=0.38.1", optional = true, default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "x11", "wayland"] }
+pulldown-cmark = { version = "=0.13.6", optional = true, default-features = false }
+
+[features]
+native-ui = ["dep:eframe", "dep:pulldown-cmark", "eframe/glow"]
+native-wgpu = ["native-ui", "eframe/wgpu"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+egui_kittest = "=0.38.1"
 
 [build-dependencies]
 flate2 = "1"

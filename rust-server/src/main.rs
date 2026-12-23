@@ -8,6 +8,7 @@ mod links;
 mod plugins;
 mod llm;
 mod notes;
+mod ui_mode;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
