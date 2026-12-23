@@ -88,6 +88,8 @@ interface NoteWorkspaceProps {
   wikiLinks?: boolean;
   /** Opens (or offers to create) the note a [[link]] in the preview points to. */
   onOpenWikiLink?: (target: string) => void;
+  /** An ordinary Markdown link to another note was clicked in the preview. */
+  onOpenNoteLink?: (href: string) => void;
   /** Every note path, for the editor's `[[` autocomplete. */
   notePaths?: readonly string[];
   /** Notes linking to this one; null when the links feature is off (no top-bar buttons). */
@@ -125,6 +127,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onNotify,
   wikiLinks = false,
   onOpenWikiLink,
+  onOpenNoteLink,
   notePaths,
   backlinks = null,
   backlinksTruncated = false,
@@ -1128,6 +1131,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   onFootnoteClick={handleFootnoteClick}
                   wikiLinks={wikiLinks}
                   onWikiLinkClick={onOpenWikiLink}
+                  onNoteLinkClick={onOpenNoteLink}
                 />
               </ErrorBoundary>
             </article>

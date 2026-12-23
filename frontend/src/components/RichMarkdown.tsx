@@ -15,6 +15,7 @@ import {
   Bookmark,
 } from 'lucide-react';
 import { extractToc, isRemoteUrl, markdownExtrasNeeded, remoteHost } from '../utils/markdown';
+import { isNoteHref } from '../utils/noteLink';
 import type { TocItem } from '../types';
 import { t } from '../i18n/index.ts';
 import { useLang, useT } from '../i18n/useT.ts';
@@ -253,6 +254,12 @@ interface RichMarkdownProps {
   wikiLinks?: boolean;
   /** Called with the link's target text (before `|`). Read through a ref; changing it never redraws. */
   onWikiLinkClick?: (target: string) => void;
+  /**
+   * Called with the `href` of an ordinary link to another note (`[x](other.md)`), which then
+   * opens inside the app. Without it such links are plain text: a new browser tab would have no
+   * session of its own. External http(s) links are not affected. Read through a ref.
+   */
+  onNoteLinkClick?: (href: string) => void;
 }
 
 /** Scrolls to an in-page anchor (#id) inside the nearest Markdown container. */
@@ -294,7 +301,8 @@ function sameRender(prev: RichMarkdownProps, next: RichMarkdownProps): boolean {
     prev.sourcePositions === next.sourcePositions &&
     prev.onToggleCheckbox === next.onToggleCheckbox &&
     prev.onFootnoteClick === next.onFootnoteClick &&
-    Boolean(prev.wikiLinks) === Boolean(next.wikiLinks)
+    Boolean(prev.wikiLinks) === Boolean(next.wikiLinks) &&
+    Boolean(prev.onNoteLinkClick) === Boolean(next.onNoteLinkClick)
   );
 }
 
@@ -309,6 +317,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     onFootnoteClick,
     wikiLinks = false,
     onWikiLinkClick,
+    onNoteLinkClick,
   }) => {
     const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
     // Bumped when an add-on finishes loading, so the note renders again with it.
@@ -373,6 +382,9 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     const canToggle = Boolean(onToggleCheckbox);
     const canFootnote = Boolean(onFootnoteClick);
     const canWiki = wikiLinks && Boolean(onWikiLinkClick);
+    const onNoteLinkRef = useRef(onNoteLinkClick);
+    onNoteLinkRef.current = onNoteLinkClick;
+    const canNoteLink = Boolean(onNoteLinkClick);
 
     // The link/image labels read the current language when the components are built, so rebuild on a language change.
     const lang = useLang();
@@ -621,6 +633,23 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
               </a>
             );
           }
+          if (isNoteHref(href)) {
+            // A link to another note: open it inside the app (same tab).
+            if (!canNoteLink) return <span>{children}</span>;
+            return (
+              <a
+                href={href}
+                data-note-link={href}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onNoteLinkRef.current?.(href);
+                }}
+                {...props}
+              >
+                {children}
+              </a>
+            );
+          }
           return (
             <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
               {children}
@@ -628,7 +657,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           );
         },
       };
-    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, lang]);
+    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, canNoteLink, lang]);
 
     return (
       <ReactMarkdown remarkPlugins={remarkPluginsFor(wikiLinks ? wikiPlugin : null)} rehypePlugins={rehypePlugins} components={components}>
