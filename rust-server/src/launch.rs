@@ -232,6 +232,10 @@ pub struct InstanceInfo {
     pub port: u16,
     #[serde(default)]
     pub instance_secret: String,
+    /// The first port this copy of the app ran on: tried first at every start, so the page keeps
+    /// its address (and the browser data stored for it) after a start on another port (S-M4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_port: Option<u16>,
 }
 
 /// `MTL_DEV=1` turns off the cookie check for the Vite dev server. Release builds ignore it.

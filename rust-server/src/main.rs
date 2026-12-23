@@ -16,6 +16,7 @@ mod drafts;
 mod trash;
 mod notes;
 mod presence;
+mod uistate;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
@@ -636,11 +637,30 @@ fn read_instance(path: &Path) -> Option<InstanceInfo> {
     serde_json::from_str(&text).ok()
 }
 
-/// Prefers the last used port so the page origin (and its saved browser data) stays the same.
-async fn bind_listener(preferred: Option<u16>) -> std::io::Result<TcpListener> {
-    let mut candidates: Vec<u16> = preferred.filter(|p| *p != 0).into_iter().collect();
-    candidates.extend(8000..=8015);
-    for port in candidates {
+/// Ports to try, in order: the home port (the first one this app used), the last used one, then
+/// 8000-8015. The page's address, and so its saved browser data, stays the same whenever the
+/// home port is free; a start elsewhere goes back home next time (S-M4).
+fn port_candidates(home: Option<u16>, previous: Option<u16>) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for p in [home, previous].into_iter().flatten().chain(8000..=8015) {
+        if p != 0 && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The home port to remember: kept once set; otherwise the old file's port (an older version
+/// had no home port), otherwise the port this start got.
+fn home_port_for(previous: Option<&InstanceInfo>, bound: u16) -> u16 {
+    previous
+        .and_then(|p| p.home_port.or(Some(p.port)))
+        .filter(|p| *p != 0)
+        .unwrap_or(bound)
+}
+
+async fn bind_listener(home: Option<u16>, previous: Option<u16>) -> std::io::Result<TcpListener> {
+    for port in port_candidates(home, previous) {
         if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
             return Ok(l);
         }
@@ -823,6 +843,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/instance/challenge", get(instance_challenge))
         .route("/api/instance/open", post(instance_open))
         .route("/api/presence", get(presence::presence))
+        .route("/api/ui-state", get(uistate::get_ui_state).put(uistate::put_ui_state))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
         .route("/api/models/fetch", post(llm::fetch_live_models))
         .route("/api/audio/transcribe", post(audio::transcribe))
@@ -950,7 +971,7 @@ async fn main() {
         }
     }
 
-    let listener = bind_listener(previous.as_ref().map(|p| p.port))
+    let listener = bind_listener(previous.as_ref().and_then(|p| p.home_port), previous.as_ref().map(|p| p.port))
         .await
         .unwrap_or_else(|e| {
             startup_fail(
@@ -975,6 +996,7 @@ async fn main() {
     let info = InstanceInfo {
         port,
         instance_secret: instance_secret.clone(),
+        home_port: Some(home_port_for(previous.as_ref(), port)),
     };
     match serde_json::to_vec_pretty(&info) {
         Ok(bytes) => {
@@ -1108,6 +1130,22 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_home_port_comes_first_and_stays() {
+        assert_eq!(&port_candidates(Some(8000), Some(8001))[..3], &[8000, 8001, 8002]);
+        assert_eq!(port_candidates(None, None)[0], 8000);
+        assert_eq!(port_candidates(None, None).len(), 16);
+        assert_eq!(&port_candidates(None, Some(8005))[..2], &[8005, 8000]);
+        let old = InstanceInfo { port: 8000, instance_secret: String::new(), home_port: None };
+        assert_eq!(home_port_for(Some(&old), 8001), 8000, "an older version's port becomes home");
+        let moved = InstanceInfo { port: 8001, instance_secret: String::new(), home_port: Some(8000) };
+        assert_eq!(home_port_for(Some(&moved), 8002), 8000, "home stays");
+        assert_eq!(home_port_for(None, 8003), 8003, "first start");
+        // v1.0.6's file (launch_secret, no instance_secret) still gives its port.
+        let v106: InstanceInfo = serde_json::from_str(r#"{"port":8000,"launch_secret":"x"}"#).unwrap();
+        assert_eq!(home_port_for(Some(&v106), 8001), 8000);
+    }
 
     #[test]
     fn host_header_parsing() {
@@ -1937,6 +1975,26 @@ mod tests {
         assert_eq!(presence::open_count(&state), presence::MAX_PRESENCE);
         drop(open);
         assert_eq!(presence::open_count(&state), 0);
+    }
+
+    // S-M4: chat history and UI preferences kept on the server, behind the token.
+    #[tokio::test]
+    async fn ui_state_round_trip() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let app = build_app(Arc::clone(&state));
+        let r = app.clone().oneshot(get("/api/ui-state").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let body = serde_json::json!({ "entries": { "studymd_theme": { "value": "dark", "at": 5 } } }).to_string();
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/ui-state", &body)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["newer"], serde_json::json!({}));
+        let older = serde_json::json!({ "entries": { "studymd_theme": { "value": "light", "at": 1 } } }).to_string();
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/ui-state", &older)).await.unwrap();
+        assert_eq!(body_json(r).await["newer"]["studymd_theme"]["value"], "dark");
+        let v = body_json(app.clone().oneshot(authed(Method::GET, "/api/ui-state").body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(v["entries"]["studymd_theme"], serde_json::json!({ "value": "dark", "at": 5 }));
+        assert!(state.config.data_dir.join("ui-state.json").is_file());
     }
 
     // PR 2: earlier versions and the trash are reachable through the API (and need the token).

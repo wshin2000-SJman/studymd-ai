@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import type { Draft, DraftMeta, DraftStore } from '../utils/drafts.ts';
 import type { ClientLogEntry } from '../utils/clientLog.ts';
+import type { UiEntry } from '../utils/uiState.ts';
 import { browserEnv, forgetToken, obtainToken } from './session.ts';
 
 // Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
@@ -266,6 +267,22 @@ export async function deleteFolder(folderPath: string, recursive = false): Promi
   return apiJson<{ moved_to_trash?: boolean }>(`/api/notes/folders?path=${encodeURIComponent(folderPath)}${qs}`, {
     method: 'DELETE',
   }, PATH_OP_TIMEOUT_MS);
+}
+
+/** Chat history and UI preferences kept on the server (S-M4, `utils/uiState.ts`). */
+export async function getUiState(): Promise<Record<string, UiEntry>> {
+  const data = await apiJson<{ entries?: Record<string, UiEntry> }>('/api/ui-state', { cache: 'no-store' });
+  return data.entries ?? {};
+}
+
+export async function putUiState(entries: Record<string, UiEntry>, keepalive = false): Promise<Record<string, UiEntry>> {
+  const data = await apiJson<{ newer?: Record<string, UiEntry> }>('/api/ui-state', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entries }),
+    keepalive,
+  });
+  return data.newer ?? {};
 }
 
 /**
