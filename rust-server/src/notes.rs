@@ -1075,7 +1075,7 @@ fn read_note_bytes(target: &Path) -> Result<(Vec<u8>, String), Response> {
 
 /// Same file on disk (e.g. `a.md` vs `A.md` on a case-insensitive file system).
 #[cfg(unix)]
-fn is_same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (fs::metadata(a), fs::metadata(b)) {
         (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
@@ -1084,7 +1084,7 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_file(a: &Path, b: &Path) -> bool {
     fs::metadata(b).is_ok()
         && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
