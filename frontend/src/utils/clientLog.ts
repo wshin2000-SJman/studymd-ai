@@ -33,6 +33,20 @@ function cut(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max)}…(cut)` : s;
 }
 
+/** A thrown value that is not an Error keeps at most this many characters of String(value). */
+export const NON_ERROR_CHARS = 200;
+
+function typeName(v: unknown): string {
+  if (v === null) return 'null';
+  if (typeof v !== 'object') return typeof v;
+  try {
+    const name = (v as { constructor?: { name?: unknown } }).constructor?.name;
+    return typeof name === 'string' && name ? name : 'Object';
+  } catch {
+    return 'Object';
+  }
+}
+
 /** One log line from anything thrown (an Error, a string, an object). */
 export function entryFromError(err: unknown, where: string, level: ClientLogLevel = 'error'): ClientLogEntry {
   let message: string;
@@ -40,14 +54,16 @@ export function entryFromError(err: unknown, where: string, level: ClientLogLeve
   if (err instanceof Error) {
     message = `${err.name}: ${err.message}`;
     stack = err.stack;
-  } else if (typeof err === 'string') {
-    message = err;
   } else {
+    // Anything else (a plugin may reject with `{ content, … }`): only its type and a short
+    // String(value). Never JSON.stringify: the fields could be note text.
+    let text: string;
     try {
-      message = JSON.stringify(err) ?? String(err);
+      text = String(err);
     } catch {
-      message = String(err);
+      text = '(unprintable)';
     }
+    message = `${typeName(err)}: ${cut(text, NON_ERROR_CHARS)}`;
   }
   return {
     level,

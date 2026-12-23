@@ -6,6 +6,7 @@ import {
   installGlobalErrorReporting,
   pathOnly,
   MAX_MESSAGE_CHARS,
+  NON_ERROR_CHARS,
   type ClientLogEntry,
 } from '../src/utils/clientLog.ts';
 
@@ -20,11 +21,24 @@ test('entryFromError: Error, string and object; long messages are cut', () => {
   assert.equal(e.level, 'error');
   assert.equal(e.message, 'panel sidebar: TypeError: x is undefined');
   assert.ok(e.stack && e.stack.includes('x is undefined'));
-  assert.equal(entryFromError('plain', 'w').message, 'w: plain');
-  assert.equal(entryFromError({ a: 1 }, 'w').message, 'w: {"a":1}');
+});
+
+test('non-Error values: only the type name and a short String(value), never their fields', () => {
+  assert.equal(entryFromError('plain', 'w').message, 'w: string: plain');
+  const note = { path: 'a.md', content: 'my secret diary text' };
+  const e = entryFromError(note, 'w');
+  assert.equal(e.message, 'w: Object: [object Object]');
+  assert.ok(!e.message.includes('secret diary'));
+  class SaveFailure { content = 'diary'; }
+  assert.equal(entryFromError(new SaveFailure(), 'w').message, 'w: SaveFailure: [object Object]');
+  assert.equal(entryFromError(null, 'w').message, 'w: null: null');
+  assert.equal(entryFromError(42, 'w').message, 'w: number: 42');
   const long = entryFromError('y'.repeat(10_000), 'w');
-  assert.ok(long.message.length <= MAX_MESSAGE_CHARS + 10);
+  assert.ok(long.message.length <= 'w: string: '.length + NON_ERROR_CHARS + '…(cut)'.length, long.message.length.toString());
   assert.ok(long.message.endsWith('…(cut)'));
+  // An Error's own message is still capped at MAX_MESSAGE_CHARS.
+  const big = entryFromError(new Error('z'.repeat(10_000)), 'w');
+  assert.ok(big.message.length <= MAX_MESSAGE_CHARS + 10);
 });
 
 test('logger sends only the page path, drops repeats within a minute and keeps to 20 a minute', () => {
