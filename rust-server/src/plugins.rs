@@ -82,6 +82,7 @@ pub(crate) enum PluginError {
     TooBig,
     Mismatch,
     BadPackage(String),
+    BadIndex(String),
     Io(String),
     Network(String),
     NeedsAppUpdate,
@@ -98,6 +99,7 @@ impl PluginError {
                 "The downloaded file does not match the list. It may have been damaged on the way; please try again."
             ),
             PluginError::BadPackage(why) => crate::tr!("플러그인 파일이 올바르지 않습니다: {}", "The plugin file is not valid: {}", why),
+            PluginError::BadIndex(why) => crate::tr!("플러그인 목록을 읽지 못했습니다: {}", "Could not read the plugin list: {}", why),
             PluginError::Io(why) => crate::tr!("플러그인 파일을 쓰지 못했습니다: {}", "Could not write the plugin files: {}", why),
             PluginError::Network(why) => crate::tr!("GitHub에 접속하지 못했습니다: {}", "Could not reach GitHub: {}", why),
             PluginError::NeedsAppUpdate => crate::tr!("이 플러그인을 쓰려면 앱을 먼저 업데이트하세요.", "Update the app first to use this plugin."),
@@ -111,8 +113,12 @@ impl From<std::io::Error> for PluginError {
     }
 }
 
+/// Names of fixed routes under /api/plugins/; a plugin with one of these ids could not be reached.
+const RESERVED_IDS: [&str; 3] = ["catalog", "install", "files"];
+
 pub(crate) fn id_ok(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    !RESERVED_IDS.contains(&id)
+        && !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[derive(Deserialize)]
@@ -123,7 +129,7 @@ struct CatalogFile {
 
 /// The catalog's entries; entries with a bad id or missing fields are left out.
 pub(crate) fn parse_catalog(bytes: &[u8]) -> Result<Vec<CatalogEntry>, PluginError> {
-    let file: CatalogFile = serde_json::from_slice(bytes).map_err(|e| PluginError::BadPackage(e.to_string()))?;
+    let file: CatalogFile = serde_json::from_slice(bytes).map_err(|e| PluginError::BadIndex(e.to_string()))?;
     Ok(file
         .plugins
         .into_iter()
@@ -183,7 +189,7 @@ fn unpack(bytes: &[u8], dest: &Path) -> Result<(), PluginError> {
         let Some(rel) = file.enclosed_name() else {
             return Err(PluginError::BadPackage(format!("unsafe path {raw_name}")));
         };
-        if !relative_inside(&rel.to_string_lossy().replace('\\', "/")) || raw_name.contains("..") {
+        if !relative_inside(&rel.to_string_lossy().replace('\\', "/")) || raw_name.split(['/', '\\']).any(|part| part == "..") {
             return Err(PluginError::BadPackage(format!("unsafe path {raw_name}")));
         }
         let out = dest.join(&rel);
@@ -206,7 +212,21 @@ fn unpack(bytes: &[u8], dest: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
+/// Removes `.tmp-*` and `.old-*` left by an install that stopped part way.
+/// If the app stopped between the two renames, `pkg` is missing: the newest `.old-*` becomes `pkg` again.
 fn remove_leftovers(dir: &Path) {
+    let pkg = dir.join("pkg");
+    if !pkg.exists() {
+        let newest_old = fs::read_dir(dir).ok().and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(".old-"))
+                .max_by_key(|n| n[5..].parse::<u128>().unwrap_or(0))
+        });
+        if let Some(name) = newest_old {
+            let _ = fs::rename(dir.join(name), &pkg);
+        }
+    }
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -314,11 +334,12 @@ pub(crate) fn remove_plugin(plugins_dir: &Path, id: &str) -> Result<(), PluginEr
     if list.len() == before {
         return Err(PluginError::NotFound);
     }
-    write_installed(plugins_dir, &list)?;
+    // The folder goes first: if it cannot be deleted, the entry stays and the user can try again.
     let dir = plugins_dir.join(id);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
+    write_installed(plugins_dir, &list)?;
     Ok(())
 }
 
@@ -379,7 +400,8 @@ pub(crate) fn build_client() -> reqwest::Result<reqwest::Client> {
             }
         }))
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(120))
+        // No limit on the whole download (60 MB is slow on a slow line); a stalled read still fails.
+        .read_timeout(std::time::Duration::from_secs(30))
         .build()
 }
 
@@ -445,7 +467,7 @@ fn err_resp(e: PluginError) -> Response {
         }
         PluginError::NotFound => StatusCode::NOT_FOUND,
         PluginError::TooBig => StatusCode::PAYLOAD_TOO_LARGE,
-        PluginError::Network(_) => StatusCode::BAD_GATEWAY,
+        PluginError::Network(_) | PluginError::BadIndex(_) => StatusCode::BAD_GATEWAY,
         PluginError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(serde_json::json!({ "detail": e.message() }))).into_response()
@@ -729,7 +751,7 @@ pub(crate) mod tests {
     fn catalog_404_is_empty() {
         assert_eq!(catalog_from_response(404, b""), Ok(vec![]));
         assert!(matches!(catalog_from_response(500, b""), Err(PluginError::Network(_))));
-        assert!(matches!(catalog_from_response(200, b"nope"), Err(PluginError::BadPackage(_))));
+        assert!(matches!(catalog_from_response(200, b"nope"), Err(PluginError::BadIndex(_))));
         let ok = br#"{"plugins":[{"id":"a","name":{"ko":"a","en":"a"},"version":"1","url":"https://x","size":1,"sha256":"00"}]}"#;
         assert_eq!(catalog_from_response(200, ok).unwrap().len(), 1);
     }
@@ -755,7 +777,6 @@ pub(crate) mod tests {
         let list = parse_catalog(json.as_bytes()).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "ok-1");
-        assert!(matches!(parse_catalog(b"nope"), Err(PluginError::BadPackage(_))));
     }
 
     #[test]
@@ -878,6 +899,57 @@ pub(crate) mod tests {
         assert!(read_installed(&root).is_empty());
         assert_eq!(remove_plugin(&root, "hello"), Err(PluginError::NotFound));
         assert_eq!(remove_plugin(&root, "../x"), Err(PluginError::BadId));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn route_names_are_not_ids() {
+        for id in ["catalog", "install", "files"] {
+            assert!(!id_ok(id), "{id}");
+        }
+        assert!(id_ok("catalogs"));
+        assert!(id_ok("my-files"));
+    }
+
+    #[test]
+    fn bad_index_is_not_a_bad_package() {
+        assert!(matches!(catalog_from_response(200, b"<html>"), Err(PluginError::BadIndex(_))));
+        assert!(matches!(parse_catalog(b"nope"), Err(PluginError::BadIndex(_))));
+    }
+
+    #[test]
+    fn double_dots_inside_a_name_are_fine() {
+        let root = temp_root("dotdot");
+        let ok = make_zip(&[("manifest.json", &manifest_json("hello", "0.1.0")), ("web/index.js", "x"), ("web/chunk..js", "y")]);
+        install_package(&root, &entry_for("hello", "0.1.0", &ok), &ok).unwrap();
+        assert!(root.join("hello/pkg/web/chunk..js").is_file());
+        let bad = make_zip(&[("manifest.json", &manifest_json("hello", "0.2.0")), ("web/index.js", "x"), ("web/../up.js", "y")]);
+        assert!(matches!(install_package(&root, &entry_for("hello", "0.2.0", &bad), &bad), Err(PluginError::BadPackage(_))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crash_between_renames_is_recovered() {
+        let root = temp_root("crash");
+        let v1 = good_package("hello", "0.1.0");
+        install_package(&root, &entry_for("hello", "0.1.0", &v1), &v1).unwrap();
+        // The app stopped after pkg -> .old-* and before .tmp-* -> pkg.
+        fs::rename(root.join("hello/pkg"), root.join("hello/.old-1")).unwrap();
+        let broken = make_zip(&[("web/index.js", "no manifest")]);
+        assert!(install_package(&root, &entry_for("hello", "0.2.0", &broken), &broken).is_err());
+        assert_eq!(read_manifest(&root, "hello").unwrap().version, "0.1.0");
+        assert!(leftovers(&root.join("hello")).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_keeps_entry_when_folder_delete_fails() {
+        let root = temp_root("removefail");
+        write_installed(&root, &[InstalledEntry { id: "hello".into(), version: "0.1.0".into(), enabled: true }]).unwrap();
+        // A file where the folder should be: remove_dir_all fails on it.
+        fs::write(root.join("hello"), "not a folder").unwrap();
+        assert!(matches!(remove_plugin(&root, "hello"), Err(PluginError::Io(_))));
+        assert_eq!(read_installed(&root).len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

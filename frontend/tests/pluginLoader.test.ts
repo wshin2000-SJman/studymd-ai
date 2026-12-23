@@ -69,3 +69,20 @@ test('activate gets the host for its own id', async () => {
   );
   assert.deepEqual(seen, ['x', 'y']);
 });
+
+test('an activate that never finishes does not block the next plugin', async () => {
+  const errors: string[] = [];
+  const modules: Record<string, PluginModule> = {
+    a: { activate: () => new Promise<void>(() => {}) },
+    b: { activate() {} },
+  };
+  const ids = await loadPlugins(
+    [p('a'), p('b')],
+    async (url) => modules[url.split('/')[4]],
+    fakeHost,
+    (pl) => errors.push(pl.id),
+    20,
+  );
+  assert.deepEqual(errors, ['a']);
+  assert.deepEqual(ids, ['b']);
+});
