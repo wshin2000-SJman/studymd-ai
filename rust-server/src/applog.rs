@@ -330,6 +330,9 @@ pub struct LogFile {
     pub(crate) rename: fn(&Path, &Path) -> std::io::Result<()>,
 }
 
+/// Extra room for panic entries while rotation is blocked and app.log is at its cap.
+pub const PANIC_ALLOWANCE: u64 = 256 * 1024;
+
 /// While rotation is blocked, wait this long before trying again.
 const ROTATE_RETRY: Duration = Duration::from_secs(60);
 
@@ -397,10 +400,12 @@ impl LogFile {
 
     /// Appends an already formatted (and redacted) entry. False when it was not written.
     pub fn write_entry(&mut self, entry: &str) -> bool {
-        self.write_entry_at(entry, Instant::now())
+        self.write_entry_at(entry, Instant::now(), false)
     }
 
-    pub(crate) fn write_entry_at(&mut self, entry: &str, now: Instant) -> bool {
+    /// `panic`: a panic entry gets `PANIC_ALLOWANCE` more room past the blocked cap (it is the
+    /// one line that matters, and with `panic = "abort"` there is no second chance).
+    pub(crate) fn write_entry_at(&mut self, entry: &str, now: Instant, panic: bool) -> bool {
         let len = entry.len() as u64;
         if self.size > 0 && self.size + len > self.max_bytes {
             let may_try = self.blocked_until.map_or(true, |t| now >= t);
@@ -414,8 +419,9 @@ impl LogFile {
             }
             // Rotation blocked: let app.log grow to twice the limit, then drop new lines after
             // one line that says so.
-            if self.blocked_until.is_some() && self.size + len > self.max_bytes * 2 {
-                if !self.full_noted {
+            let cap = self.max_bytes * 2 + if panic { PANIC_ALLOWANCE } else { 0 };
+            if self.blocked_until.is_some() && self.size + len > cap {
+                if !self.full_noted && !panic {
                     self.full_noted = true;
                     let note = format_entry(
                         &now_stamp(),
@@ -463,9 +469,9 @@ impl Sink {
     }
 
     /// True when written to the file; before `start` the entry is kept for later.
-    fn write(&mut self, entry: &str) -> bool {
+    fn write(&mut self, entry: &str, panic: bool) -> bool {
         match self.file.as_mut() {
-            Some(lf) => lf.write_entry(entry),
+            Some(lf) => lf.write_entry_at(entry, Instant::now(), panic),
             None => {
                 if self.pending.len() < MAX_PENDING {
                     self.pending.push(entry.to_string());
@@ -525,7 +531,7 @@ fn write_global(entry: &str, wait: bool) {
     };
     let mut started = true;
     if let Some(mut g) = guard {
-        written = g.write(entry);
+        written = g.write(entry, !wait);
         started = g.started();
     }
     if !started && !wait {
@@ -542,17 +548,34 @@ pub const EARLY_PANIC_FILE: &str = "MyTinyLibrary-startup-panic.log";
 
 fn write_early_panic(entry: &str) {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    for dir in exe_dir.into_iter().chain(std::iter::once(std::env::temp_dir())) {
-        let ok = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(EARLY_PANIC_FILE))
-            .and_then(|mut f| f.write_all(entry.as_bytes()))
-            .is_ok();
-        if ok {
+    for dir in early_panic_dirs(exe_dir, &std::env::temp_dir()) {
+        if append_no_symlink(&dir.join(EARLY_PANIC_FILE), entry) {
             return;
         }
     }
+}
+
+/// Where an early panic goes: next to the app, then the temp folder. Not inside a macOS `.app`
+/// bundle (a new file there breaks the bundle's code-signature seal).
+pub(crate) fn early_panic_dirs(exe_dir: Option<PathBuf>, temp: &Path) -> Vec<PathBuf> {
+    let in_bundle = |d: &Path| d.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app"));
+    exe_dir
+        .filter(|d| !in_bundle(d))
+        .into_iter()
+        .chain(std::iter::once(temp.to_path_buf()))
+        .collect()
+}
+
+/// Appends to `path`, but never through a symlink (a shared temp folder may hold one planted
+/// under the fixed name): a new file is created with `create_new`, an existing one must be a
+/// plain file.
+pub(crate) fn append_no_symlink(path: &Path, entry: &str) -> bool {
+    let file = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => OpenOptions::new().append(true).open(path),
+        Ok(_) => return false,
+        Err(_) => OpenOptions::new().write(true).create_new(true).open(path),
+    };
+    file.and_then(|mut f| f.write_all(entry.as_bytes())).is_ok()
 }
 
 pub fn log(level: Level, area: &str, message: &str) {
@@ -605,6 +628,14 @@ pub fn hide_quoted(text: &str, max_chars: usize) -> String {
         let c = chars[i];
         if c == '`' || c == '\'' || c == '"' {
             let close = chars[i + 1..].iter().position(|x| *x == c).map(|p| i + 1 + p);
+            if let (Some(e), '`') = (close, c) {
+                let inner: String = chars[i + 1..e].iter().collect();
+                if STD_PHRASES.contains(&inner.as_str()) {
+                    out.extend(&chars[i..=e]);
+                    i = e + 1;
+                    continue;
+                }
+            }
             out.push_str(TEXT_HIDDEN);
             i = match close {
                 Some(e) => e + 1,
@@ -621,12 +652,28 @@ pub fn hide_quoted(text: &str, max_chars: usize) -> String {
             out.push_str(TEXT_HIDDEN);
         }
     }
+    // Masked before cutting, so a cut can't leave half a key behind.
+    let out = redact(&out);
     if out.chars().count() > max_chars {
         let cut: String = out.chars().take(max_chars).collect();
         return format!("{cut}…(cut)");
     }
     out
 }
+
+/// Fixed std phrases inside backticks that hold no user data: kept readable in panic texts.
+const STD_PHRASES: &[&str] = &[
+    "Option::unwrap()",
+    "Option::expect()",
+    "Result::unwrap()",
+    "Result::expect()",
+    "Result::unwrap_err()",
+    "Result::expect_err()",
+    "None",
+    "Some",
+    "Err",
+    "Ok",
+];
 
 /// Page message and stack lines keep at most this many characters each.
 pub const CLIENT_LINE_CHARS: usize = 300;
@@ -1020,7 +1067,7 @@ mod tests {
         let line = format!("{}\n", "x ".repeat(14)); // 29 bytes
         let mut t = t0;
         for _ in 0..40 {
-            lf.write_entry_at(&line, t);
+            lf.write_entry_at(&line, t, false);
             t += Duration::from_millis(100);
         }
         for n in 1..KEEP_FILES {
@@ -1031,7 +1078,7 @@ mod tests {
         assert_eq!(current.matches("rotation blocked").count(), 1, "{current}");
         // A minute later, with the file free again, it rotates.
         FAIL_RENAME.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(lf.write_entry_at(&line, t0 + Duration::from_secs(61)));
+        assert!(lf.write_entry_at(&line, t0 + Duration::from_secs(61), false));
         assert!(fs::read_to_string(dir.join(format!("{LOG_FILE}.1"))).unwrap().contains("rotation blocked"));
         assert_eq!(fs::read_to_string(dir.join(format!("{LOG_FILE}.2"))).unwrap(), "old 1\n");
         assert!(!dir.join(format!("{LOG_FILE}.5")).exists());
@@ -1099,7 +1146,7 @@ mod tests {
     fn entries_before_init_are_kept_and_written_on_init() {
         let dir = tmp("pending");
         let mut sink = Sink::new();
-        assert!(!sink.write("early panic\n"));
+        assert!(!sink.write("early panic\n", true));
         sink.start(LogFile::open(&dir));
         assert_eq!(fs::read_to_string(dir.join(LOG_FILE)).unwrap(), "early panic\n");
         let _ = fs::remove_dir_all(&dir);
@@ -1127,5 +1174,67 @@ mod tests {
         for line in m.lines() {
             assert!(line.chars().count() <= 300 + "…(cut)".len(), "{}", line.len());
         }
+    }
+
+    // ---- Fix round 3 ----
+
+    #[test]
+    fn panic_lines_get_room_beyond_the_blocked_cap() {
+        let dir = tmp("panicroom");
+        let mut lf = LogFile::with_limit(&dir, 100);
+        lf.rename = |_, _| Err(std::io::Error::from_raw_os_error(32));
+        let t = Instant::now();
+        let line = format!("{}\n", "x ".repeat(14));
+        for _ in 0..20 {
+            lf.write_entry_at(&line, t, false);
+        }
+        assert!(!lf.write_entry_at(&line, t, false), "ordinary lines are dropped at the cap");
+        assert!(lf.write_entry_at("ERROR panic: boom\n", t, true), "a panic still gets in");
+        let big = "p".repeat(PANIC_ALLOWANCE as usize + 10);
+        assert!(!lf.write_entry_at(&big, t, true), "but only within the allowance");
+        assert!(fs::read_to_string(dir.join(LOG_FILE)).unwrap().contains("ERROR panic: boom"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn std_phrases_in_panics_stay_readable() {
+        assert_eq!(
+            sanitize_panic_payload("called `Option::unwrap()` on a `None` value"),
+            "called `Option::unwrap()` on a `None` value"
+        );
+        assert_eq!(
+            sanitize_panic_payload("called `Result::unwrap()` on an `Err` value: \"diary\""),
+            "called `Result::unwrap()` on an `Err` value: [text hidden]"
+        );
+        assert_eq!(sanitize_panic_payload("x `None of my notes`"), "x [text hidden]");
+    }
+
+    #[test]
+    fn early_panic_file_skips_app_bundles_and_symlinks() {
+        let temp = PathBuf::from("/tmp-like");
+        let bundle = PathBuf::from("/Applications/My Tiny Library.app/Contents/MacOS");
+        assert_eq!(early_panic_dirs(Some(bundle), &temp), vec![temp.clone()]);
+        let plain = PathBuf::from("/opt/mtl");
+        assert_eq!(early_panic_dirs(Some(plain.clone()), &temp), vec![plain, temp.clone()]);
+        let dir = tmp("nofollow");
+        let target = dir.join("target.txt");
+        fs::write(&target, "keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dir.join("link.log")).unwrap();
+            assert!(!append_no_symlink(&dir.join("link.log"), "x\n"), "a symlink is refused");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        }
+        assert!(append_no_symlink(&dir.join("new.log"), "a\n"));
+        assert!(append_no_symlink(&dir.join("new.log"), "b\n"));
+        assert_eq!(fs::read_to_string(dir.join("new.log")).unwrap(), "a\nb\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secrets_are_masked_before_a_line_is_cut() {
+        register_secret("zzregisteredsecretvalue0123456789");
+        let m = hide_quoted(&format!("{} zzregisteredsecretvalue0123456789", "a".repeat(290)), 300);
+        assert!(!m.contains("zzregis"), "{m}");
     }
 }
