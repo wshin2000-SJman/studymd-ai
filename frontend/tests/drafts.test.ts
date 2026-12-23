@@ -8,6 +8,7 @@ import {
   recoveredNoteName,
   restoreIntoNote,
   saveAsNewNote,
+  scanDrafts,
   type Draft,
   type DraftStore,
 } from '../src/utils/drafts.ts';
@@ -283,4 +284,70 @@ test('restore goes into the note only when it is still the version typed on', as
     'changed',
     'no known base: never replace the note'
   );
+});
+
+// Fix round 2.
+test('after a save: a timer write still queued (behind a slow store) is deleted too, not left stale', async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const srv = memStore();
+  const slow: DraftStore = { ...srv, put: async (d) => { await gate; return srv.put(d); } };
+  const j = new DraftJournal([slow]);
+  void j.write({ rootId: R, path: 'n.md', text: 'T' }); // the 2 s timer, still queued
+  const done = j.afterSave({ rootId: R, path: 'n.md', text: 'T' }, 'T');
+  release();
+  await done;
+  await j.idle();
+  assert.equal(srv.map.size, 0, 'the save of the same text deletes it once it lands');
+});
+
+test('the timer rewrites unchanged text once this window\'s last write is over 10 s old', async () => {
+  let now = 1000;
+  const idb = memStore();
+  const srv = memStore();
+  const a = new DraftJournal([idb, srv], () => now);
+  const b = new DraftJournal([idb, srv], () => now);
+  await a.write({ rootId: R, path: 'x.md', text: 'TA' });
+  await b.write({ rootId: R, path: 'x.md', text: 'TB' }); // another window replaced it
+  now += 5000;
+  await a.write({ rootId: R, path: 'x.md', text: 'TA' });
+  assert.equal(srv.map.get(draftKey(R, 'x.md'))?.text, 'TB', 'within 10 s the cache still skips');
+  now += 6000;
+  await a.write({ rootId: R, path: 'x.md', text: 'TA' });
+  assert.equal(idb.map.get(draftKey(R, 'x.md'))?.text, 'TA', 'healed in IndexedDB');
+  assert.equal(srv.map.get(draftKey(R, 'x.md'))?.text, 'TA', 'and on the server');
+});
+
+test('scanDrafts uses the notes folder the server reports now (rescan after a folder change)', async () => {
+  const idb = memStore();
+  const srv = memStore();
+  await srv.put({ rootId: 'oldroot', path: 'a.md', text: 'old folder text', savedAt: 1 });
+  await srv.put({ rootId: 'newroot', path: 'b.md', text: 'new folder text', savedAt: 2 });
+  await idb.put({ rootId: 'newroot', path: 'c.md', text: 'browser copy', savedAt: 3 });
+  let listed = 0;
+  const found = await scanDrafts({
+    listServer: async () => {
+      listed++;
+      return { rootId: 'newroot', drafts: await srv.list('newroot') };
+    },
+    fallbackRootId: 'oldroot',
+    idb,
+    server: srv,
+    readNote: async () => ({ text: 'disk', hash: 'h' }),
+    remove: async () => {},
+  });
+  assert.deepEqual(found.map((f) => f.draft.path).sort(), ['b.md', 'c.md']);
+  assert.equal(listed, 1, 'one listing per scan');
+  // Server unreachable: the notes folder of the open note, IndexedDB only.
+  const offline = await scanDrafts({
+    listServer: async () => {
+      throw new Error('gone');
+    },
+    fallbackRootId: 'newroot',
+    idb,
+    server: { ...srv, list: async () => assert.fail('not listed twice') },
+    readNote: async () => ({ text: 'disk', hash: 'h' }),
+    remove: async () => {},
+  });
+  assert.deepEqual(offline.map((f) => f.draft.path), ['c.md']);
 });

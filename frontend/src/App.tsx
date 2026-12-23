@@ -70,6 +70,7 @@ import {
   findRecoverable,
   restoreIntoNote,
   saveAsNewNote,
+  scanDrafts,
   type Draft,
   type Recoverable,
 } from './utils/drafts';
@@ -505,9 +506,17 @@ export default function App() {
     setSaveBlocked(path !== null);
   }, []);
 
+  /** A note is opened (by any path): kept text put off with "Later" is asked about again. */
+  const askAgainWhenOpened = useCallback((path: string) => {
+    for (const key of postponedRef.current) {
+      if (key.slice(key.indexOf('\n') + 1) === path) postponedRef.current.delete(key);
+    }
+  }, []);
+
   /** Shows a freshly loaded note (a new editor session: undo history starts over). */
   const showLoadedNote = useCallback(
     (data: NoteContent) => {
+      askAgainWhenOpened(data.path);
       sessionRef.current += 1;
       // The editor works with plain \n lines; the server puts the file's own back on save.
       const text = toEditorText(data.content);
@@ -526,7 +535,7 @@ export default function App() {
       setSaveErrorCount(0);
       setNoteSessionKey((k) => k + 1);
     },
-    [resetContent, setBlocked, setReadOnly]
+    [askAgainWhenOpened, resetContent, setBlocked, setReadOnly]
   );
 
   /** The open note changed on disk and has no unsaved edits: show the new text, same session. */
@@ -708,14 +717,24 @@ export default function App() {
       const lang = getLang();
       const rootId = rootIdRef.current;
       try {
+        // The text the copy holds now (the draft of that text is no longer needed).
+        let copied = '';
         const { path: copyPath } = await keepBothKeepingText({
           current: () => contentRef.current,
-          create: (n, text) => createNote(copyNoteName(path, lang, n), text, rootId),
-          update: (copy, text, baseHash) => saveNote(copy, text, { baseHash, rootId }),
+          create: async (n, text) => {
+            const made = await createNote(copyNoteName(path, lang, n), text, rootId);
+            copied = text;
+            return made;
+          },
+          update: async (copy, text, baseHash) => {
+            const saved = await saveNote(copy, text, { baseHash, rootId });
+            copied = text;
+            return saved;
+          },
           isTaken: (err) => getErrorStatus(err) === 409,
           reload: async () => {
             if (sessionRef.current !== session) return false;
-            await dropDraft(path, contentRef.current); // the text is in the copy now
+            await dropDraft(path, copied); // the text is in the copy now
             return loadNoteByPath(path);
           },
         });
@@ -758,13 +777,18 @@ export default function App() {
         setEditLocked(true);
         try {
           if (choice === 'keep') return await keepBoth(failedPath, session);
+          // The text kept in history (none taken: the editor held the saved text).
+          let kept = lastSavedBodyRef.current;
           const result = await reloadKeepingText({
             current: () => contentRef.current,
             saved: () => lastSavedBodyRef.current,
-            snapshot: (text) => snapshotNote(failedPath, text, rootIdRef.current),
+            snapshot: async (text) => {
+              await snapshotNote(failedPath, text, rootIdRef.current);
+              kept = text;
+            },
             // The text is in the note's history now: its draft is not needed.
             reload: async () => {
-              await dropDraft(failedPath, contentRef.current);
+              await dropDraft(failedPath, kept);
               return loadNoteByPath(failedPath);
             },
           });
@@ -1004,15 +1028,20 @@ export default function App() {
   // Unsaved text journal: every 2 s while the note has unsaved edits (a timer started by the
   // first edit, not reset by later ones, so steady typing is still kept every 2 s and a big
   // note is not copied on every key).
+  // While the note stays unsaved the timer keeps running: unchanged text is written again
+  // every DRAFT_REFRESH_MS (another window may have replaced this note's draft meanwhile).
   useEffect(() => {
     if (!isDirty || !activeNotePath || draftTimerRef.current !== null) return;
-    draftTimerRef.current = setTimeout(() => {
-      draftTimerRef.current = null;
-      // Conflict "Reload"/"Keep both" keep the text themselves while the editor is locked.
-      if (editLockedRef.current) return;
-      journalNow();
-    }, DRAFT_INTERVAL_MS);
-  }, [activeNotePath, content, isDirty, journalNow]);
+    const tick = () => {
+      draftTimerRef.current = setTimeout(() => {
+        draftTimerRef.current = null;
+        // Conflict "Reload"/"Keep both" keep the text themselves while the editor is locked.
+        if (!editLockedRef.current) journalNow();
+        if (hasUnsavedEdits()) tick();
+      }, DRAFT_INTERVAL_MS);
+    };
+    tick();
+  }, [activeNotePath, content, hasUnsavedEdits, isDirty, journalNow]);
 
   // The page is being hidden or closed (also when the computer turns off or the app is
   // force-quit, at best): keep the text at once, IndexedDB plus a keepalive request.
@@ -1147,10 +1176,6 @@ export default function App() {
         setMobileTab('note');
         return true;
       }
-      // The user opens this note: kept text put off with "Later" is asked about again.
-      for (const key of postponedRef.current) {
-        if (key.slice(key.indexOf('\n') + 1) === nextPath) postponedRef.current.delete(key);
-      }
       const session = sessionRef.current;
       // Saves, loads, then keeps saving any typing done meanwhile before switching.
       const ok = await switchNote({
@@ -1185,29 +1210,33 @@ export default function App() {
   const checkDrafts = useCallback(
     async (onlyPath?: string) => {
       await journal.idle();
-      let rootId = rootIdRef.current;
-      let serverStore = serverDraftStore;
-      if (!onlyPath) {
-        try {
-          // One listing: it gives the notes folder id and the server's drafts.
-          const listed = await listDrafts();
-          rootId = listed.rootId;
-          serverStore = { ...serverDraftStore, list: async (r) => (r === listed.rootId ? listed.drafts : []) };
-        } catch {
-          // the server copy can't be listed now; IndexedDB may still have some
-        }
-      }
-      if (!rootId) return;
+      const remove = (r: string, p: string, texts: string[]) => journal.remove(r, p, texts);
+      const skip = (key: string) => postponedRef.current.has(key);
       let found: Recoverable[];
       try {
-        found = await findRecoverable({
-          rootId,
-          stores: [idbDraftStore, serverStore],
-          readNote: readNoteForDraft,
-          remove: (r, p, texts) => journal.remove(r, p, texts),
-          onlyPath,
-          skip: (key) => postponedRef.current.has(key),
-        });
+        if (onlyPath) {
+          const rootId = rootIdRef.current;
+          if (!rootId) return;
+          found = await findRecoverable({
+            rootId,
+            stores: [idbDraftStore, serverDraftStore],
+            readNote: readNoteForDraft,
+            remove,
+            onlyPath,
+            skip,
+          });
+        } else {
+          // One listing: it gives the notes folder in use now and the server's drafts.
+          found = await scanDrafts({
+            listServer: listDrafts,
+            fallbackRootId: rootIdRef.current,
+            idb: idbDraftStore,
+            server: serverDraftStore,
+            readNote: readNoteForDraft,
+            remove,
+            skip,
+          });
+        }
       } catch {
         return;
       }

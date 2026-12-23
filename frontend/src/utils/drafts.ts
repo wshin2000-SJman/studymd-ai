@@ -40,6 +40,11 @@ export const DRAFT_INTERVAL_MS = 2000;
 export const MAX_DRAFTS = 200;
 /** Hashes of own writes remembered per note (the store holds the newest one anyway). */
 const MAX_OWN_HASHES = 20;
+/**
+ * The timer's write of unchanged text is skipped only this long after this window's last
+ * write: another window may have replaced the draft meanwhile, so it is written again then.
+ */
+export const DRAFT_REFRESH_MS = 10_000;
 
 export function draftKey(rootId: string, path: string): string {
   return `${rootId}\n${path}`;
@@ -54,8 +59,8 @@ type Input = Omit<Draft, 'savedAt' | 'textHash'>;
  */
 export class DraftJournal {
   private chain: Promise<void> = Promise.resolve();
-  /** Per store: key -> what this window last wrote there (only skips the 2 s timer's writes). */
-  private last: Map<string, string>[];
+  /** Per store: key -> what this window last wrote there and when (only skips the timer's writes). */
+  private last: Map<string, { mark: string; at: number }>[];
   /** key -> hashes of texts this window wrote or sent (its own copies, safe to delete). */
   private own = new Map<string, string[]>();
   private stores: DraftStore[];
@@ -90,7 +95,7 @@ export class DraftJournal {
   /**
    * Keeps `d`. `force` (after a failed save): always written, even if this window wrote the
    * same text before (another window may have deleted it since). Without `force` (the 2 s
-   * timer) a store that already got this text on this base is skipped.
+   * timer) a store that got this text on this base less than DRAFT_REFRESH_MS ago is skipped.
    */
   write(d: Input, opts: { force?: boolean } = {}): Promise<void> {
     const savedAt = this.now();
@@ -102,10 +107,11 @@ export class DraftJournal {
       this.remember(key, textHash);
       await Promise.all(
         this.stores.map(async (store, i) => {
-          if (!opts.force && this.last[i].get(key) === mark) return;
+          const prev = this.last[i].get(key);
+          if (!opts.force && prev && prev.mark === mark && savedAt - prev.at < DRAFT_REFRESH_MS) return;
           try {
             await store.put(draft);
-            this.last[i].set(key, mark);
+            this.last[i].set(key, { mark, at: savedAt });
           } catch {
             this.last[i].delete(key); // that store is unavailable now; the next write tries again
           }
@@ -119,22 +125,25 @@ export class DraftJournal {
    * Anything else (another window's newer typing) stays.
    */
   remove(rootId: string, path: string, texts: string[]): Promise<void> {
+    return this.enqueue(() => this.removeNow(rootId, path, texts));
+  }
+
+  /** The delete itself (runs inside a queued job). */
+  private async removeNow(rootId: string, path: string, texts: string[]): Promise<void> {
     const key = draftKey(rootId, path);
-    return this.enqueue(async () => {
-      const named = await Promise.all(texts.map((t) => sha256HexAsync(t)));
-      const accept = [...new Set([...named, ...(this.own.get(key) ?? [])])];
-      this.own.delete(key);
-      await Promise.all(
-        this.stores.map(async (store, i) => {
-          this.last[i].delete(key);
-          try {
-            await store.remove(rootId, path, accept);
-          } catch {
-            // a stale copy is harmless: recovery drops a draft equal to the note on disk
-          }
-        })
-      );
-    });
+    const named = await Promise.all(texts.map((t) => sha256HexAsync(t)));
+    const accept = [...new Set([...named, ...(this.own.get(key) ?? [])])];
+    this.own.delete(key);
+    await Promise.all(
+      this.stores.map(async (store, i) => {
+        this.last[i].delete(key);
+        try {
+          await store.remove(rootId, path, accept);
+        } catch {
+          // a stale copy is harmless: recovery drops a draft equal to the note on disk
+        }
+      })
+    );
   }
 
   /** Whether this window wrote a draft for the note (since its last delete). */
@@ -149,9 +158,10 @@ export class DraftJournal {
    */
   afterSave(current: Input, savedText: string): Promise<void> {
     if (current.text === savedText) {
-      return this.wrote(current.rootId, current.path)
-        ? this.remove(current.rootId, current.path, [savedText])
-        : this.idle();
+      // Decided in the queue: a timer write still waiting there counts as written.
+      return this.enqueue(async () => {
+        if (this.wrote(current.rootId, current.path)) await this.removeNow(current.rootId, current.path, [savedText]);
+      });
     }
     return this.write(current);
   }
@@ -276,6 +286,34 @@ export async function findRecoverable(deps: {
     out.push({ draft, texts, disk, changed: disk !== null && (!draft.baseHash || draft.baseHash !== disk.hash) });
   }
   return out;
+}
+
+/**
+ * One recovery scan of the notes folder in use. `listServer` (one call) tells which folder
+ * that is now (it changes when the user picks another notes folder) and lists the server's
+ * drafts; when the server can't be reached, `fallbackRootId` (the open note's folder) and
+ * the IndexedDB copy are used.
+ */
+export async function scanDrafts(deps: {
+  listServer: () => Promise<{ rootId: string; drafts: DraftMeta[] }>;
+  fallbackRootId?: string;
+  idb: DraftStore;
+  server: DraftStore;
+  readNote: (path: string) => Promise<{ text: string; hash: string } | null>;
+  remove: (rootId: string, path: string, texts: string[]) => Promise<void>;
+  skip?: (key: string) => boolean;
+}): Promise<Recoverable[]> {
+  let rootId = deps.fallbackRootId;
+  let server: DraftStore = { ...deps.server, list: async () => [] };
+  try {
+    const listed = await deps.listServer();
+    rootId = listed.rootId;
+    server = { ...deps.server, list: async (r) => (r === listed.rootId ? listed.drafts : []) };
+  } catch {
+    // the server copy can't be listed now; IndexedDB may still have some
+  }
+  if (!rootId) return [];
+  return findRecoverable({ rootId, stores: [deps.idb, server], readNote: deps.readNote, remove: deps.remove, skip: deps.skip });
 }
 
 /**
