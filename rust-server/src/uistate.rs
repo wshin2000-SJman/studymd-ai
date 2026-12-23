@@ -31,6 +31,7 @@ const MAX_KEY_BYTES: usize = 1024;
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_KEYS: usize = 20_000;
+const CHAT_PREFIX: &str = "studymd_chat_history:";
 /// Deleted keys are remembered this long (so the delete reaches the other ports), then dropped.
 const TOMBSTONE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
@@ -100,6 +101,7 @@ pub(crate) fn merge(state: &mut UiState, incoming: BTreeMap<String, Entry>, now_
             return Err(PutError::TooBig);
         }
     }
+    let incoming_keys: Vec<String> = incoming.keys().cloned().collect();
     let mut next = UiState { entries: state.entries.clone() };
     let mut newer = BTreeMap::new();
     for (k, e) in incoming {
@@ -113,11 +115,36 @@ pub(crate) fn merge(state: &mut UiState, incoming: BTreeMap<String, Entry>, now_
         }
     }
     next.entries.retain(|_, e| e.value.is_some() || now_ms - e.at < TOMBSTONE_MS);
+    make_room(&mut next, &incoming_keys);
     if next.entries.len() > MAX_KEYS || size_of(&next) > MAX_TOTAL_BYTES {
         return Err(PutError::TooBig);
     }
     *state = next;
     Ok(newer)
+}
+
+/// Over the total: the oldest chat histories not being sent now leave the server copy (each port
+/// keeps its own copy in its storage), so the store doesn't stay full and refuse everything.
+fn make_room(state: &mut UiState, keep: &[String]) {
+    let mut size = size_of(state);
+    if size <= MAX_TOTAL_BYTES {
+        return;
+    }
+    let mut chats: Vec<(i64, String)> = state
+        .entries
+        .iter()
+        .filter(|(k, _)| k.starts_with(CHAT_PREFIX) && !keep.contains(k))
+        .map(|(k, e)| (e.at, k.clone()))
+        .collect();
+    chats.sort();
+    for (_, k) in chats {
+        if size <= MAX_TOTAL_BYTES {
+            break;
+        }
+        if let Some(e) = state.entries.remove(&k) {
+            size = size.saturating_sub(k.len() + e.value.as_ref().map_or(0, String::len));
+        }
+    }
 }
 
 fn write(data_dir: &Path, state: &UiState) -> std::io::Result<()> {
@@ -218,6 +245,23 @@ mod tests {
         let many: BTreeMap<String, Entry> = many.into_iter().collect();
         assert_eq!(merge(&mut s, many, 0), Err(PutError::TooBig));
         assert!(s.entries.is_empty());
+    }
+
+    #[test]
+    fn a_full_store_drops_the_oldest_chat_histories_first() {
+        let mut s = UiState::default();
+        let mb = "x".repeat(MAX_VALUE_BYTES - 64);
+        for i in 0..15 {
+            merge(&mut s, map(&[(&format!("studymd_chat_history:{i}"), e(Some(&mb), 100 + i))]), 0).unwrap();
+        }
+        merge(&mut s, map(&[("studymd_theme", e(Some("dark"), 1))]), 0).unwrap();
+        // Two more full chats: the two oldest chats make room; settings stay.
+        merge(&mut s, map(&[("studymd_chat_history:new1", e(Some(&mb), 500)), ("studymd_chat_history:new2", e(Some(&mb), 501))]), 0).unwrap();
+        assert!(!s.entries.contains_key("studymd_chat_history:0"));
+        assert!(s.entries.contains_key("studymd_chat_history:new1"));
+        assert!(s.entries.contains_key("studymd_chat_history:new2"));
+        assert_eq!(s.entries["studymd_theme"], e(Some("dark"), 1));
+        assert!(size_of(&s) <= MAX_TOTAL_BYTES);
     }
 
     #[test]
