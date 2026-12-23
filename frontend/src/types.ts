@@ -29,6 +29,27 @@ export interface NoteMeta {
   read_only: boolean;
 }
 
+/** One earlier version of a note (in `.history` inside the notes folder). */
+export interface HistoryVersion {
+  /** The copy's name; pass it back to read or restore it. */
+  id: string;
+  /** When it was kept (RFC 3339, local time). */
+  time: string;
+  size: number;
+}
+
+/** A deleted note or folder waiting in the trash. */
+export interface TrashItem {
+  id: string;
+  original_path: string;
+  /** False for items deleted before the app recorded where they came from. */
+  known_path: boolean;
+  deleted_at: string;
+  kind: 'note' | 'folder';
+  /** Bytes for a note, number of notes inside for a folder. */
+  size: number;
+}
+
 /** Whether the notes folder can be used (`notes_folder` in the settings). */
 export interface NotesFolderStatus {
   status: 'ok' | 'missing' | 'unreadable' | 'fallback';

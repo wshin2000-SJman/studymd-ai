@@ -14,6 +14,7 @@ import {
   Save,
   Sparkles,
   Download,
+  History,
   Bookmark,
   X,
   Bold,
@@ -98,6 +99,8 @@ interface NoteWorkspaceProps {
   onReloadLinks?: () => void;
   /** Plugins' top bar slot (a stable element owned by App), shown next to the link buttons. */
   pluginSlot?: HTMLElement;
+  /** Opens "Previous versions" of the open note. */
+  onOpenHistory?: () => void;
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
@@ -129,6 +132,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onOpenGraph,
   onReloadLinks,
   pluginSlot,
+  onOpenHistory,
 }) => {
   const tr = useT();
   // The slot element lives in App; move it in here while this top bar is shown.
@@ -770,6 +774,20 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <Save className="h-3.5 w-3.5" />
             {tr.wsSave}
           </button>
+
+          {notePath && onOpenHistory && (
+            <button
+              type="button"
+              data-testid="open-history"
+              onClick={onOpenHistory}
+              title={tr.historyButtonTitle}
+              aria-label={tr.historyButton}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
+            >
+              <History className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{tr.historyButton}</span>
+            </button>
+          )}
 
           <button
             type="button"
