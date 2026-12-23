@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   copyNoteName,
   diskCheckAction,
+  KeepBothError,
   keepBothKeepingText,
   minimalChange,
   notesFolderProblem,
@@ -199,4 +200,33 @@ test('keepBothKeepingText: the copy ends with every keystroke, then reloads', as
   });
   assert.deepEqual(result, { path: 'note (copy 2).md' });
   assert.equal(files.get('note (copy 2).md'), 'mine + typed while creating + typed while updating');
+});
+
+// Fix round 2 (N-1): failures say what happened in words the app can translate.
+test('keepBothKeepingText: no free name / text kept changing are typed errors (copy named)', async () => {
+  await assert.rejects(
+    keepBothKeepingText({
+      current: () => 'x',
+      create: async () => {
+        throw Object.assign(new Error('exists'), { status: 409 });
+      },
+      update: async () => ({}),
+      isTaken: () => true,
+      reload: async () => true,
+    }),
+    (err: unknown) => err instanceof KeepBothError && err.kind === 'no_free_name'
+  );
+  let n = 0;
+  let reloaded = false;
+  await assert.rejects(
+    keepBothKeepingText({
+      current: () => `typing ${n++}`,
+      create: async () => ({ path: 'a (my copy).md', hash: 'h' }),
+      update: async () => ({ hash: 'h2' }),
+      isTaken: () => false,
+      reload: async () => (reloaded = true),
+    }),
+    (err: unknown) => err instanceof KeepBothError && err.kind === 'kept_changing' && err.copyPath === 'a (my copy).md'
+  );
+  assert.equal(reloaded, false, 'the original is not reloaded while the text keeps changing');
 });

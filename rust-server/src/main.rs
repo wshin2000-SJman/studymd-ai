@@ -719,6 +719,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/assets", post(notes::upload_asset))
         .route("/api/notes/assets/:filename", get(notes::get_asset))
         .route("/api/history/snapshot", post(notes::snapshot_note))
+        .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
         .route(
             "/api/notes/*path",
             get(notes::read_note)
@@ -1360,6 +1361,53 @@ mod tests {
         assert!(!links.to_string().contains("secret-link"), "{links}");
         let folders = body_json(app.oneshot(auth("/api/notes/folders")).await.unwrap()).await;
         assert_eq!(folders, serde_json::json!([]));
+    }
+
+    fn post_empty(uri: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    // Fix round 2 (N-2): the user may ask for an empty folder at the configured place; exactly
+    // that folder is created, never its missing parents, never during a fallback.
+    #[tokio::test]
+    async fn recreate_notes_folder_creates_exactly_the_configured_folder() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let settings = t.0.join("data/settings.json");
+        let gone = t.0.join("usb-notes");
+        std::fs::write(&settings, serde_json::json!({ "notes_dir": gone.to_string_lossy() }).to_string()).unwrap();
+        let app = build_app(test_state(&t));
+        let resp = app.clone().oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["notes_folder"]["status"], "ok");
+        assert!(gone.is_dir());
+        assert_eq!(std::fs::read_dir(&gone).unwrap().count(), 0, "an empty folder, nothing else");
+        // Already there: fine, nothing changes.
+        std::fs::write(gone.join("a.md"), "x").unwrap();
+        let resp = app.clone().oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(gone.join("a.md").exists());
+
+        // The parent is missing too (a drive that isn't plugged in): refused, nothing created.
+        let deep = t.0.join("unplugged-drive/Notes");
+        std::fs::write(&settings, serde_json::json!({ "notes_dir": deep.to_string_lossy() }).to_string()).unwrap();
+        let app = build_app(test_state(&t));
+        let resp = app.oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(!t.0.join("unplugged-drive").exists());
+
+        // During a fallback the folder in use isn't the configured one: refused.
+        std::fs::write(&settings, r#"{"notes_dir":"relative/notes"}"#).unwrap();
+        let app = build_app(test_state(&t));
+        let resp = app.oneshot(post_empty("/api/notes-folder/recreate")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(!t.0.join("notes").exists());
     }
 
     #[tokio::test]

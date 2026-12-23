@@ -8,6 +8,7 @@ import type {
   NoteLinks,
   NoteMeta,
   NoteSummary,
+  NotesFolderStatus,
   PluginList,
   SearchMatch,
   VoiceSettings,
@@ -253,6 +254,17 @@ export async function snapshotNote(notePath: string, content: string, rootId?: s
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path: notePath, content, ...(rootId ? { root_id: rootId } : {}) }),
   });
+}
+
+/**
+ * Creates an empty folder at the configured notes folder path (the user confirmed it on the
+ * missing-folder banner). The server never creates missing parents. Returns the new status.
+ */
+export async function recreateNotesFolder(): Promise<NotesFolderStatus> {
+  const data = await apiJson<{ notes_folder: NotesFolderStatus }>('/api/notes-folder/recreate', {
+    method: 'POST',
+  });
+  return data.notes_folder;
 }
 
 /** `rootId`: only create it in that notes folder (412 if the folder changed meanwhile). */

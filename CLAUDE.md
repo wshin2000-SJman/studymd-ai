@@ -24,7 +24,7 @@
 - 음성 대화 플러그인(`plugins/mtl-voice-chat`): `@ricky0123/vad-web`는 패키지 첫 파일 말고 `dist/real-time-vad.js`에서 불러온다(첫 파일은 WebGPU까지 든 onnxruntime-web 전체를 끌어와 묶음이 4배가 된다). Vite는 글자 그대로 쓴 `new URL('…', import.meta.url)`을 자산으로 바꿔 버리므로 `import.meta.url`을 변수에 담아 쓴다. 브라우저 확인은 `plugins/mtl-voice-chat/e2e/run.sh`(시험 폴더를 `/tmp` 아래 두면 앱이 시스템 폴더라며 거부한다).
 - 노트 글은 서버가 BOM 없이 줄바꿈 `\n`으로만 바꿔서 주고, 저장할 때 파일의 원래 줄바꿈(가장 많이 쓴 것: CRLF·LF·옛 맥 CR. 섞인 파일은 첫 편집 때 하나로 맞춰진다)과 BOM을 되살린다(`notes::editor_text`/`bytes_for_file`). 화면은 받은 글을 `utils/noteSafety.ts`의 `toEditorText`로 한 번 더 맞출 뿐, 저장할 때 CRLF로 되돌리는 일은 서버만 한다. 편집기에 `\r`이 든 글을 주면 열기만 해도 노트가 "수정됨"이 되어 다시 저장된다.
 - 노트 저장은 `base_hash`(내용 해시)로 충돌을 본다. 다른 노트 폴더에서 연 창의 저장은 `root_id`로 412, 읽기 전용 파일은 403이다. `force`여도 이 둘은 막는다.
-- 노트 폴더는 서버가 함부로 만들지 않는다(첫 실행, 그리고 설정에서 다른 폴더를 새로 고른 때만. 모델·키·음성 설정 저장은 `save_other_settings`로 폴더를 만들지 않고, 대체 폴더 상태(fallback)면 원래 설정값을 파일에 그대로 둔다). 폴더가 없거나 못 읽으면 `/api/notes`가 503을 주고, 화면 위에 배너가 뜬다(`notes_folder`).
+- 노트 폴더는 서버가 함부로 만들지 않는다(첫 실행, 그리고 설정에서 다른 폴더를 새로 고른 때만. 모델·키·음성 설정 저장은 `save_other_settings`로 폴더를 만들지 않고, 대체 폴더 상태(fallback)면 원래 설정값을 파일에 그대로 둔다). 폴더가 없거나 못 읽으면 `/api/notes`가 503을 주고, 화면 위에 배너가 뜬다(`notes_folder`). 같은 자리에 빈 폴더를 다시 만드는 길은 배너의 "이 자리에 빈 폴더 다시 만들기"(확인 후 `POST /api/notes-folder/recreate`, 상위 폴더가 없으면 거부) 하나뿐이다.
 - 버려지는 글(강제 덮어쓰기, 충돌 "다시 불러오기")은 `history::snapshot`으로 `<노트 폴더>/.history/<경로>/<시각>.md`에 먼저 보관한다. 보관에 실패하면 덮어쓰지 않는다.
 - 노트 안전 브라우저 확인은 `e2e/note-safety/run.sh`(도커 Playwright, 결과는 `e2e/.work/`).
 - Windows·Linux의 "덮어쓰지 않는 이름 바꾸기"는 하드 링크를 만든 뒤 옛 이름을 지운다(`notes::rename_no_replace`). OneDrive·Dropbox 폴더에서는 이것이 "지우고 새로 만듦"으로 동기화되어 클라우드의 버전 기록이 새로 시작될 수 있다.

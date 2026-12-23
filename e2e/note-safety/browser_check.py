@@ -226,6 +226,29 @@ def main() -> int:
         assert not os.path.exists(other), "the missing folder was re-created"
         page.screenshot(path=os.path.join(WORK, "banner.png"))
         print("banner:", banner.inner_text().splitlines()[0][:120])
+
+        # "Create an empty folder here" asks first; "Cancel" creates nothing.
+        recreate = banner.get_by_role("button", name="이 자리에 빈 폴더 다시 만들기")
+        asked = []
+        page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+        recreate.click()
+        wait_for(lambda: asked, 5, "confirmation asked")
+        assert "먼저 그 폴더를 고르세요" in asked[0], asked[0]
+        time.sleep(0.5)
+        assert not os.path.exists(other), "created although the user cancelled"
+        # "OK" creates exactly that folder, empty, and the banner goes away.
+        page.once("dialog", lambda d: d.accept())
+        recreate.click()
+        wait_for(lambda: os.path.isdir(other), 10, "empty folder created")
+        wait_for(lambda: page.get_by_test_id("notes-folder-banner").count() == 0, 10, "banner gone after create")
+        assert os.listdir(other) == [], os.listdir(other)
+        print("ok: create an empty folder here (asks first)")
+
+        # The stick comes back: put the real folder in place and check again.
+        os.rmdir(other)
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        banner.wait_for(timeout=10000)
         os.rename(other + "-unplugged", other)
         banner.get_by_role("button", name="다시 확인").click()
         wait_for(lambda: page.get_by_test_id("notes-folder-banner").count() == 0, 10, "banner gone")

@@ -102,10 +102,26 @@ export async function reloadKeepingText(deps: {
 }
 
 /**
+ * Why "Keep both" stopped: no free copy name, or the text kept changing (the copy at
+ * `copyPath` was made, the editor still holds the newest text).
+ */
+export class KeepBothError extends Error {
+  kind: 'no_free_name' | 'kept_changing';
+  copyPath?: string;
+  constructor(kind: 'no_free_name' | 'kept_changing', copyPath?: string) {
+    super(kind);
+    this.name = 'KeepBothError';
+    this.kind = kind;
+    this.copyPath = copyPath;
+  }
+}
+
+/**
  * Conflict "Keep both": saves the editor text as a new note (`create(n, text)` with the
  * n-th copy name; `isTaken` says a name exists, so the next one is tried), brings the copy
- * up to date with anything typed meanwhile, then reloads the original. Throws when the copy
- * can't be made or kept current (the text then stays on screen).
+ * up to date with anything typed meanwhile, then reloads the original. Throws (a
+ * `KeepBothError`, or the server's error) when the copy can't be made or kept current; the
+ * text then stays on screen.
  */
 export async function keepBothKeepingText(deps: {
   current: () => string;
@@ -123,14 +139,14 @@ export async function keepBothKeepingText(deps: {
       if (!deps.isTaken(err)) throw err;
     }
   }
-  if (!created) throw new Error('no free copy name');
+  if (!created) throw new KeepBothError('no_free_name');
   let hash = created.hash;
   for (let i = 0; i < MAX_CATCH_UP && deps.current() !== text; i++) {
     const now = deps.current();
     hash = (await deps.update(created.path, now, hash)).hash;
     text = now;
   }
-  if (deps.current() !== text) throw new Error('the text kept changing');
+  if (deps.current() !== text) throw new KeepBothError('kept_changing', created.path);
   await deps.reload();
   return { path: created.path };
 }

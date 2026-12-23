@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -432,4 +432,14 @@ test('createNote sends the notes folder id when given', async () => {
   await createNote('a', 'x', 'r1');
   await createNote('b');
   assert.deepEqual(bodies, [{ name: 'a', content: 'x', root_id: 'r1' }, { name: 'b', content: '' }]);
+});
+
+test('recreateNotesFolder posts and returns the new folder status', async () => {
+  const calls: Array<{ url: string; method?: string }> = [];
+  mockFetch(async (url, init) => {
+    calls.push({ url, method: init.method });
+    return Response.json({ notes_folder: { status: 'ok', path: '/n' } });
+  });
+  assert.deepEqual(await recreateNotesFolder(), { status: 'ok', path: '/n' });
+  assert.deepEqual(calls, [{ url: '/api/notes-folder/recreate', method: 'POST' }]);
 });

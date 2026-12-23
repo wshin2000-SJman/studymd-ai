@@ -29,6 +29,7 @@ import {
   listFolders,
   listNotesInfo,
   renameNote,
+  recreateNotesFolder,
   saveNote,
   snapshotNote,
   listPlugins,
@@ -65,6 +66,7 @@ import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } fr
 import {
   copyNoteName,
   diskCheckAction,
+  KeepBothError,
   keepBothKeepingText,
   notesFolderProblem,
   reloadKeepingText,
@@ -642,7 +644,16 @@ export default function App() {
         return 'saved';
       } catch (err) {
         void refreshNotes(false).catch(() => {});
-        showToast(t().keepBothFailed((err as Error).message || t().unknownError));
+        if (err instanceof KeepBothError) {
+          showToast(
+            err.kind === 'kept_changing' && err.copyPath
+              ? t().keepBothKeptChanging(err.copyPath)
+              : t().keepBothNoFreeName
+          );
+        } else {
+          // Server and network errors already come in the user's language.
+          showToast(t().keepBothFailed((err as Error).message || t().unknownError));
+        }
         return 'failed';
       }
     },
@@ -934,6 +945,20 @@ export default function App() {
       if (!showFolderProblemFrom(err)) showToast(t().loadNoteListFailed((err as Error).message));
     }
   }, [refreshFolderStatus, refreshNotes, showFolderProblemFrom, showToast]);
+
+  /** "Create an empty folder here" on the missing-folder banner (asks first). */
+  const handleRecreateNotesFolder = useCallback(async () => {
+    const folder = notesFolderRef.current;
+    if (!folder || folder.status !== 'missing') return;
+    if (!window.confirm(t().notesFolderRecreateConfirm(folder.path))) return;
+    try {
+      setNotesFolder(notesFolderProblem(await recreateNotesFolder()));
+    } catch (err) {
+      showToast(t().notesFolderRecreateFailed((err as Error).message || t().unknownError));
+      return;
+    }
+    await handleRetryNotesFolder();
+  }, [handleRetryNotesFolder, showToast]);
 
   // Back in the window: the open note may have changed on disk (sync tools, another
   // editor), and a missing notes folder may be back (drive plugged in).
@@ -1513,6 +1538,15 @@ export default function App() {
                 ? tr.notesFolderUnreadable(notesFolder.path)
                 : tr.notesFolderFallback(notesFolder.configured ?? '', notesFolder.path)}
           </span>
+          {notesFolder.status === 'missing' && (
+            <button
+              type="button"
+              onClick={() => void handleRecreateNotesFolder()}
+              className="shrink-0 rounded-md border border-amber-400/60 px-2 py-0.5 text-[11px] hover:bg-amber-900"
+            >
+              {tr.notesFolderRecreate}
+            </button>
+          )}
           {notesFolder.status !== 'fallback' && (
             <button
               type="button"

@@ -253,6 +253,57 @@ pub(crate) fn folder_status(state: &AppState) -> NotesFolderStatus {
     }
 }
 
+/// "Create an empty folder here" on the missing-folder banner (the user confirmed it): creates
+/// exactly the configured notes folder. Never its parents (a drive that isn't plugged in must
+/// not get a look-alike path), and never during a fallback (the folder in use isn't the
+/// configured one). Answers the new folder status.
+pub async fn recreate_notes_folder(State(state): State<Arc<AppState>>) -> Response {
+    let settings = match state.config.try_load() {
+        Ok(s) => s,
+        Err(_) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, settings_busy_msg()),
+    };
+    if state.config.notes_dir_fallback().is_some() {
+        return err_resp(
+            StatusCode::CONFLICT,
+            crate::tr!(
+                "설정한 노트 폴더를 쓸 수 없는 상태라 만들지 않았습니다. 설정에서 노트 폴더를 골라 주세요.",
+                "The notes folder you chose can't be used right now, so nothing was created. Please pick a notes folder in Settings."
+            ),
+        );
+    }
+    let dir = PathBuf::from(&settings.notes_dir);
+    let made = tokio::task::spawn_blocking(move || recreate_dir_at(&dir)).await;
+    match made {
+        Ok(Ok(())) => Json(serde_json::json!({ "notes_folder": folder_status(&state) })).into_response(),
+        Ok(Err(r)) => r,
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("서버 오류가 발생했습니다.", "A server error occurred.")),
+    }
+}
+
+fn recreate_dir_at(dir: &Path) -> Result<(), Response> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if !dir.parent().map(|p| p.is_dir()).unwrap_or(false) {
+        return Err(err_resp(
+            StatusCode::CONFLICT,
+            crate::tr!(
+                "노트 폴더가 들어 있던 상위 폴더나 드라이브도 없어 만들지 않았습니다: {}",
+                "The folder or drive that held the notes folder is missing too, so nothing was created: {}",
+                dir.to_string_lossy()
+            ),
+        ));
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::tr!("노트 폴더를 만들지 못했습니다: {}", "Couldn't create the notes folder: {}", file_error_text(&e)),
+        )),
+    }
+}
+
 /// 503 for a notes folder that is missing or can't be read. The text says the notes were not
 /// deleted; `notes_folder` lets the UI show its banner.
 fn folder_problem_resp(root: &Path, status: &'static str) -> Response {
