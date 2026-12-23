@@ -1973,10 +1973,11 @@ mod tests {
     }
 
     // S-M2: existing names follow the disk's rules (except on Windows); new names stay strict.
+    // A leading space is a legal Windows name, so " lead" is accepted there too.
     #[test]
     fn existing_names_are_looser_than_new_ones() {
         for awkward in ["a:b", "why?", "CON", "dir /x", "end.", " lead", "Stats/x", "search", "folders/y"] {
-            assert_eq!(validate_segments_as(awkward, Names::Existing).is_ok(), !cfg!(windows) || awkward.starts_with("Stats") || awkward == "search" || awkward.starts_with("folders"), "{awkward:?}");
+            assert_eq!(validate_segments_as(awkward, Names::Existing).is_ok(), !cfg!(windows) || awkward == " lead" || awkward.starts_with("Stats") || awkward == "search" || awkward.starts_with("folders"), "{awkward:?}");
         }
         for awkward in ["a:b", "why?", "CON", "dir /x", "end."] {
             assert!(validate_segments_as(awkward, Names::New).is_err(), "{awkward:?}");
