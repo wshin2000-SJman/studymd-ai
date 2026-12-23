@@ -197,6 +197,10 @@ fn mask_secret_fields(s: &str) -> String {
                         j += 7;
                     }
                     let start = j;
+                    let mask: Vec<char> = MASK.chars().collect();
+                    if chars[start..].starts_with(&mask) {
+                        break; // already masked (a registered secret)
+                    }
                     while j < chars.len() && !is_value_end(chars[j]) {
                         j += 1;
                     }
@@ -429,10 +433,19 @@ pub fn error(area: &str, message: &str) {
 // Panics
 
 /// The log entry for a panic: message, where it happened, and the backtrace.
+/// The backtrace is cut to `PANIC_BACKTRACE_LINES` lines, so "Copy diagnostic info" (the last 200
+/// log lines) still shows the panic line itself.
 pub fn panic_message(payload: &str, location: Option<String>, backtrace: &str) -> String {
     let at = location.unwrap_or_else(|| "unknown place".into());
-    format!("the app hit an internal error (panic) at {at}: {payload}\n{backtrace}")
+    let lines: Vec<&str> = backtrace.lines().collect();
+    let mut bt = lines.iter().take(PANIC_BACKTRACE_LINES).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > PANIC_BACKTRACE_LINES {
+        bt.push_str(&format!("\n…({} more backtrace lines)", lines.len() - PANIC_BACKTRACE_LINES));
+    }
+    format!("the app hit an internal error (panic) at {at}: {payload}\n{bt}")
 }
+
+pub const PANIC_BACKTRACE_LINES: usize = 80;
 
 /// Writes every panic (message, location, backtrace) to the log, then runs the default hook.
 /// Release builds use `panic = "abort"`: the hook still runs first, then the process stops.
@@ -609,6 +622,7 @@ mod tests {
         register_secret("short"); // ignored: too short to be a real key
         let r = redact("cookie mtl_x my-very-own-test-session-value end; short word");
         assert!(!r.contains("my-very-own-test-session-value"), "{r}");
+        assert_eq!(redact("token=my-very-own-test-session-value!"), "token=[hidden]!");
         assert!(r.contains("short word"), "{r}");
     }
 
@@ -697,5 +711,9 @@ mod tests {
         let e = format_entry("2026-12-24T10:00:00Z", Level::Error, "panic", &m);
         assert!(e.starts_with("2026-12-24T10:00:00Z ERROR panic: the app hit an internal error (panic) at src/x.rs:1:2: index out of bounds\n"), "{e}");
         assert!(e.contains("\n     0: frame_one\n"), "{e}");
+        let long: String = (0..200).map(|i| format!("  {i}: f\n")).collect();
+        let m = panic_message("x", None, &long);
+        assert_eq!(m.lines().count(), 1 + PANIC_BACKTRACE_LINES + 1);
+        assert!(m.ends_with("…(120 more backtrace lines)"), "{m}");
     }
 }
