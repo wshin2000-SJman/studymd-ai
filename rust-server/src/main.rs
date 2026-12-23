@@ -1398,4 +1398,56 @@ mod tests {
         assert_eq!(content_type_for("m.onnx"), "application/octet-stream");
         assert_eq!(content_type_for("a.mjs"), "text/javascript");
     }
+
+    async fn put_settings(t: &TmpDir, body: &str) -> Response {
+        send(t, json_req(Method::PUT, "/api/settings", body)).await
+    }
+
+    #[tokio::test]
+    async fn voice_settings_update_and_key_reset() {
+        let t = TmpDir::new();
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"local","voice":"","speed":1.0,"local_base":"http://127.0.0.1:9000","stt_model":"","tts_model":"","barge_in":true},"api_keys":{"voice_local":"k1-secret-value"}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["voice"]["engine"], "local");
+        assert_eq!(v["voice"]["local_base"], "http://127.0.0.1:9000");
+        assert_eq!(v["has_api_keys"]["voice_local"], true);
+        assert_ne!(v["api_keys_masked"]["voice_local"], "k1-secret-value");
+        assert_ne!(v["api_keys_masked"]["voice_local"], "");
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"local","voice":"","speed":1.0,"local_base":"http://127.0.0.1:9001","stt_model":"","tts_model":"","barge_in":true}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["voice_local"], false);
+    }
+
+    #[tokio::test]
+    async fn voice_engine_rejects_unknown() {
+        let t = TmpDir::new();
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"azure","voice":"","speed":1.0,"local_base":"","stt_model":"","tts_model":"","barge_in":true}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn voice_speed_clamped() {
+        let t = TmpDir::new();
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"openai","voice":"","speed":5.0,"local_base":"","stt_model":"","tts_model":"","barge_in":true}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["voice"]["speed"], 2.0);
+    }
 }

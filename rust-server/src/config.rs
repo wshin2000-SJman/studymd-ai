@@ -111,6 +111,42 @@ pub const BASE_URL_PROVIDERS: &[&str] = &["ollama", "custom"];
 
 pub const KNOWN_PROVIDERS: &[&str] = &["gemini", "openai", "anthropic", "openrouter", "ollama", "custom"];
 
+/// Key slots in `api_keys` that are not providers (accepted by PUT /api/settings).
+pub const KEY_SLOTS: &[&str] = &["voice_local"];
+
+pub const VOICE_ENGINES: &[&str] = &["openai", "gemini", "local"];
+
+/// Voice chat settings (engine, voice, speed, local server, models, barge-in).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    /// "openai" | "gemini" | "local"
+    pub engine: String,
+    /// "" = engine default
+    pub voice: String,
+    /// 0.5..=2.0
+    pub speed: f32,
+    pub local_base: String,
+    /// "" = default
+    pub stt_model: String,
+    pub tts_model: String,
+    pub barge_in: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            engine: "openai".into(),
+            voice: String::new(),
+            speed: 1.0,
+            local_base: String::new(),
+            stt_model: String::new(),
+            tts_model: String::new(),
+            barge_in: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_provider")]
@@ -132,6 +168,8 @@ pub struct AppSettings {
     /// Providers whose API key is a free-tier key (web search is blocked for them).
     #[serde(default)]
     pub free_keys: HashMap<String, bool>,
+    #[serde(default)]
+    pub voice: VoiceSettings,
 }
 
 fn default_provider() -> String {
@@ -146,7 +184,7 @@ fn default_system_prompt() -> String {
 }
 fn default_api_keys() -> HashMap<String, String> {
     let mut m = HashMap::new();
-    for k in ["gemini", "openai", "anthropic", "openrouter", "custom"] {
+    for k in ["gemini", "openai", "anthropic", "openrouter", "custom", "voice_local"] {
         m.insert(k.to_string(), String::new());
     }
     m
@@ -163,6 +201,7 @@ impl AppSettings {
             notes_dir: notes_dir.to_string_lossy().to_string(),
             system_prompt: default_system_prompt(),
             free_keys: HashMap::new(),
+            voice: VoiceSettings::default(),
         }
     }
 
@@ -198,6 +237,7 @@ pub struct SettingsUpdate {
     pub notes_dir: Option<String>,
     pub system_prompt: Option<String>,
     pub free_keys: Option<HashMap<String, bool>>,
+    pub voice: Option<VoiceSettings>,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,6 +254,7 @@ pub struct PublicSettings {
     pub free_keys: HashMap<String, bool>,
     pub web_search_providers: Vec<String>,
     pub paid_only_models: Vec<String>,
+    pub voice: VoiceSettings,
     /// Set once (GET /api/settings) after a broken settings.json was backed up and reset:
     /// the backup's file name, e.g. `settings.json.bak-20261221-101500`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1052,6 +1093,11 @@ impl ConfigManager {
             masked.insert(k.clone(), mask_key(v));
             has.insert(k.clone(), !v.trim().is_empty());
         }
+        // Settings files written before the voice slot existed still report it.
+        for k in KEY_SLOTS {
+            masked.entry(k.to_string()).or_insert_with(String::new);
+            has.entry(k.to_string()).or_insert(false);
+        }
         PublicSettings {
             provider: settings.provider.clone(),
             model: settings.model.clone(),
@@ -1065,6 +1111,7 @@ impl ConfigManager {
             free_keys: settings.free_keys.clone(),
             web_search_providers: WEB_SEARCH_PROVIDERS.iter().map(|s| s.to_string()).collect(),
             paid_only_models: paid_only_models(),
+            voice: settings.voice.clone(),
             settings_reset_backup: None,
         }
     }
@@ -1704,5 +1751,27 @@ mod tests {
         );
         assert!(t.0.join("sub/.deep.md.7.tmp").exists());
         assert_eq!(cleanup_stale_temp_files(&t.0.join("missing"), day), 0);
+    }
+
+    #[test]
+    fn voice_settings_default_when_missing() {
+        let s: AppSettings = serde_json::from_str(r#"{"provider":"gemini"}"#).unwrap();
+        assert_eq!(s.voice.engine, "openai");
+        assert_eq!(s.voice.speed, 1.0);
+        assert!(s.voice.barge_in);
+    }
+
+    #[test]
+    fn public_settings_include_voice() {
+        let t = TmpDir::new();
+        let cm = cm_in(&t);
+        let s = AppSettings::default_with_notes_dir(&cm.default_notes_dir);
+        let p = cm.to_public(&s);
+        assert_eq!(p.voice.engine, "openai");
+        assert_eq!(p.has_api_keys.get("voice_local"), Some(&false));
+        // an older file without the slot still reports it
+        let mut old = s.clone();
+        old.api_keys.remove("voice_local");
+        assert_eq!(cm.to_public(&old).has_api_keys.get("voice_local"), Some(&false));
     }
 }

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
-use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS, WEB_SEARCH_PROVIDERS};
+use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KEY_SLOTS, KNOWN_PROVIDERS, VOICE_ENGINES, WEB_SEARCH_PROVIDERS};
 use crate::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -425,11 +425,35 @@ pub async fn update_settings(
         settings.system_prompt = prompt;
     }
 
+    let mut voice_base_changed = false;
+    if let Some(mut v) = req.voice {
+        v.engine = v.engine.trim().to_lowercase();
+        if !VOICE_ENGINES.contains(&v.engine.as_str()) {
+            return err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("지원하지 않는 음성 엔진입니다.", "That voice engine isn't supported."));
+        }
+        v.speed = if v.speed.is_finite() { v.speed.clamp(0.5, 2.0) } else { 1.0 };
+        v.voice = v.voice.trim().to_string();
+        v.stt_model = v.stt_model.trim().to_string();
+        v.tts_model = v.tts_model.trim().to_string();
+        let raw = v.local_base.trim().trim_end_matches('/').to_string();
+        v.local_base = if raw.is_empty() {
+            String::new()
+        } else {
+            match validate_base_async(raw, true).await {
+                Ok(b) => b.url,
+                Err(r) => return r,
+            }
+        };
+        voice_base_changed = v.local_base != settings.voice.local_base;
+        settings.voice = v;
+    }
+
     let mut new_custom_key = false;
+    let mut new_voice_key = false;
     if let Some(keys) = req.api_keys {
         for (k, v) in keys {
             let k = k.trim().to_lowercase();
-            if !KNOWN_PROVIDERS.contains(&k.as_str()) {
+            if !KNOWN_PROVIDERS.contains(&k.as_str()) && !KEY_SLOTS.contains(&k.as_str()) {
                 continue;
             }
             let existing = settings.api_keys.get(&k).cloned().unwrap_or_default();
@@ -440,6 +464,9 @@ pub async fn update_settings(
             if k == "custom" && !v.is_empty() {
                 new_custom_key = true;
             }
+            if k == "voice_local" && !v.is_empty() {
+                new_voice_key = true;
+            }
             settings.api_keys.insert(k, v);
         }
     }
@@ -449,6 +476,10 @@ pub async fn update_settings(
     // Never send an old custom key to a new, different server.
     if custom_base_changed && !new_custom_key {
         settings.api_keys.insert("custom".into(), String::new());
+    }
+    // Same rule for the local voice server key.
+    if voice_base_changed && !new_voice_key {
+        settings.api_keys.insert("voice_local".into(), String::new());
     }
 
     // Saving waits for the disk (and on Windows for icacls): keep it off the async runtime.
