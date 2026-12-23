@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import type { Draft, DraftMeta, DraftStore } from '../utils/drafts.ts';
 import type { ClientLogEntry } from '../utils/clientLog.ts';
+import { browserEnv, forgetToken, obtainToken } from './session.ts';
 
 // Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
 const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
@@ -81,10 +82,8 @@ let sessionTokenPromise: Promise<string> | null = null;
 
 async function fetchFreshSessionToken(): Promise<string> {
   if (!sessionTokenPromise) {
-    sessionTokenPromise = fetch('/api/session')
-      .then((res) => (res.ok ? res.json() : { token: '' }))
-      .then((data: { token?: string }) => {
-        const token = data.token || '';
+    sessionTokenPromise = obtainToken(browserEnv())
+      .then((token) => {
         if (token) cachedSessionToken = token;
         return token;
       })
@@ -98,7 +97,7 @@ async function fetchFreshSessionToken(): Promise<string> {
 
 async function getSessionToken(): Promise<string> {
   if (cachedSessionToken) return cachedSessionToken;
-  // The server hands the token out only to the browser holding its HttpOnly launch cookie.
+  // From this tab's launch code (traded once) or its sessionStorage copy (`api/session.ts`).
   return fetchFreshSessionToken();
 }
 
@@ -114,6 +113,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   // Auto-recover once on 401 (e.g., local backend restarted with a fresh session token)
   if (res.status === 401 && !init.signal?.aborted) {
     cachedSessionToken = null;
+    forgetToken(browserEnv());
     const freshToken = await fetchFreshSessionToken();
     if (freshToken) {
       const retryHeaders = new Headers(init.headers);

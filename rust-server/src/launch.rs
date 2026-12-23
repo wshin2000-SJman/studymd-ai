@@ -16,14 +16,20 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a launch code (and a server challenge) stays valid.
-pub const CODE_TTL: Duration = Duration::from_secs(60);
+/// How long a launch code stays valid. Counted from when the server makes it, so it also covers
+/// a slow browser start (profile picker, first-run wizard, a cold start on an old disk).
+pub const LAUNCH_CODE_TTL: Duration = Duration::from_secs(120);
+/// How long a server challenge stays valid: the second start answers within milliseconds.
+pub const CHALLENGE_TTL: Duration = Duration::from_secs(10);
 /// At most this many codes wait at once; the oldest is dropped first.
 const MAX_WAITING: usize = 16;
+/// Challenges handed out per second at most (`/api/instance/challenge`).
+pub const CHALLENGES_PER_SECOND: u32 = 10;
 
 /// Domain labels, so a proof made for one direction can never be replayed as the other.
-const CLIENT_LABEL: &str = "mtl-open-request-v1";
-const SERVER_LABEL: &str = "mtl-instance-proof-v1";
+/// v2: the port is part of the message (v1 copies never accept v2 proofs, nor the other way).
+const CLIENT_LABEL: &str = "mtl-open-request-v2";
+const SERVER_LABEL: &str = "mtl-instance-proof-v2";
 
 /// `n` random bytes from the operating system, as lowercase hex.
 pub fn random_hex(n: usize) -> String {
@@ -72,35 +78,36 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     out
 }
 
-fn proof(secret: &str, label: &str, server_challenge: &str, client_challenge: &str) -> String {
-    let msg = format!("{label}\n{server_challenge}\n{client_challenge}");
+fn proof(secret: &str, label: &str, port: u16, server_challenge: &str, client_challenge: &str) -> String {
+    let msg = format!("{label}\n{port}\n{server_challenge}\n{client_challenge}");
     hex(&hmac_sha256(secret.as_bytes(), msg.as_bytes()))
 }
 
-/// What the second start sends to show it knows the instance secret.
-pub fn client_proof(secret: &str, server_challenge: &str, client_challenge: &str) -> String {
-    proof(secret, CLIENT_LABEL, server_challenge, client_challenge)
+/// What the second start sends to show it knows the instance secret (bound to the port it asks).
+pub fn client_proof(secret: &str, port: u16, server_challenge: &str, client_challenge: &str) -> String {
+    proof(secret, CLIENT_LABEL, port, server_challenge, client_challenge)
 }
 
 /// What the running copy sends back to show it knows the instance secret too.
-pub fn server_proof(secret: &str, server_challenge: &str, client_challenge: &str) -> String {
-    proof(secret, SERVER_LABEL, server_challenge, client_challenge)
+pub fn server_proof(secret: &str, port: u16, server_challenge: &str, client_challenge: &str) -> String {
+    proof(secret, SERVER_LABEL, port, server_challenge, client_challenge)
 }
 
-/// Random values that work once and only for [`CODE_TTL`] (launch codes, server challenges).
+/// Random values that work once and only for a while (launch codes, server challenges).
 pub struct OneTimeCodes {
+    ttl: Duration,
     waiting: Mutex<Vec<(String, Instant)>>,
 }
 
-impl Default for OneTimeCodes {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OneTimeCodes {
-    pub fn new() -> Self {
-        OneTimeCodes { waiting: Mutex::new(Vec::new()) }
+    pub fn new(ttl: Duration) -> Self {
+        OneTimeCodes { ttl, waiting: Mutex::new(Vec::new()) }
+    }
+
+    /// True while `code` waits (not used, not expired). Does not use it up: the page served for
+    /// a launch link trades the code itself (`POST /api/session`).
+    pub fn is_waiting(&self, code: &str) -> bool {
+        self.find_at(code, Instant::now(), false)
     }
 
     pub fn mint(&self) -> String {
@@ -110,7 +117,7 @@ impl OneTimeCodes {
     fn mint_at(&self, now: Instant) -> String {
         let code = random_hex(32);
         let mut g = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        g.retain(|(_, made)| now.saturating_duration_since(*made) <= CODE_TTL);
+        g.retain(|(_, made)| now.saturating_duration_since(*made) <= self.ttl);
         while g.len() >= MAX_WAITING {
             g.remove(0);
         }
@@ -118,14 +125,18 @@ impl OneTimeCodes {
         code
     }
 
-    /// True once for a code that was minted here less than [`CODE_TTL`] ago; the code is gone after.
+    /// True once for a code that was minted here less than `ttl` ago; the code is gone after.
     pub fn take(&self, code: &str) -> bool {
         self.take_at(code, Instant::now())
     }
 
     fn take_at(&self, code: &str, now: Instant) -> bool {
+        self.find_at(code, now, true)
+    }
+
+    fn find_at(&self, code: &str, now: Instant, remove: bool) -> bool {
         let mut g = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-        g.retain(|(_, made)| now.saturating_duration_since(*made) <= CODE_TTL);
+        g.retain(|(_, made)| now.saturating_duration_since(*made) <= self.ttl);
         // Look at every entry (no early exit), so timing does not tell how far a guess got.
         let mut found = None;
         for (i, (c, _)) in g.iter().enumerate() {
@@ -135,11 +146,80 @@ impl OneTimeCodes {
         }
         match found {
             Some(i) => {
-                g.remove(i);
+                if remove {
+                    g.remove(i);
+                }
                 true
             }
             None => false,
         }
+    }
+}
+
+/// At most `max` events per `window` (a fixed window: simple, and enough against a loop).
+pub struct RateLimit {
+    max: u32,
+    window: Duration,
+    state: Mutex<Option<(Instant, u32)>>,
+}
+
+impl RateLimit {
+    pub fn new(max: u32, window: Duration) -> Self {
+        RateLimit { max, window, state: Mutex::new(None) }
+    }
+
+    pub fn allow(&self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    fn allow_at(&self, now: Instant) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut *g {
+            Some((start, n)) if now.saturating_duration_since(*start) < self.window => {
+                if *n >= self.max {
+                    return false;
+                }
+                *n += 1;
+                true
+            }
+            _ => {
+                *g = Some((now, 1));
+                true
+            }
+        }
+    }
+}
+
+/// Counts an event and says when to write one log line about it: the first time, then at most
+/// once per `every`, with how many happened since the last line.
+pub struct LogThrottle {
+    every: Duration,
+    state: Mutex<(Option<Instant>, u32)>,
+}
+
+impl LogThrottle {
+    pub fn new(every: Duration) -> Self {
+        LogThrottle { every, state: Mutex::new((None, 0)) }
+    }
+
+    /// `Some(count)` when a line is due now (count includes this event).
+    pub fn note(&self) -> Option<u32> {
+        self.note_at(Instant::now())
+    }
+
+    fn note_at(&self, now: Instant) -> Option<u32> {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.1 += 1;
+        let due = match g.0 {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.every,
+        };
+        if !due {
+            return None;
+        }
+        let n = g.1;
+        *g = (Some(now), 0);
+        Some(n)
     }
 }
 
@@ -215,7 +295,7 @@ pub async fn ask_running_instance(port: u16, secret: &str) -> Result<String, Che
         .ok_or_else(|| CheckFailed::NotProven("no challenge in the answer".into()))?;
     let client_challenge = random_hex(32);
     let req = OpenRequest {
-        proof: client_proof(secret, &challenge, &client_challenge),
+        proof: client_proof(secret, port, &challenge, &client_challenge),
         challenge: challenge.clone(),
         client_challenge: client_challenge.clone(),
     };
@@ -232,7 +312,7 @@ pub async fn ask_running_instance(port: u16, secret: &str) -> Result<String, Che
         .json()
         .await
         .map_err(|e| CheckFailed::NotProven(format!("open answer: {e}")))?;
-    let expected = server_proof(secret, &challenge, &client_challenge);
+    let expected = server_proof(secret, port, &challenge, &client_challenge);
     if !ct_eq(answer.proof.as_bytes(), expected.as_bytes()) {
         return Err(CheckFailed::NotProven("wrong proof".into()));
     }
@@ -279,13 +359,17 @@ mod tests {
     }
 
     #[test]
-    fn proofs_differ_by_direction_secret_and_challenge() {
-        let a = client_proof("secret-one", "s1", "c1");
-        assert_eq!(a, client_proof("secret-one", "s1", "c1"));
-        assert_ne!(a, server_proof("secret-one", "s1", "c1"));
-        assert_ne!(a, client_proof("secret-two", "s1", "c1"));
-        assert_ne!(a, client_proof("secret-one", "s2", "c1"));
-        assert_ne!(a, client_proof("secret-one", "s1", "c2"));
+    fn proofs_differ_by_direction_secret_port_and_challenge() {
+        let a = client_proof("secret-one", 8000, "s1", "c1");
+        assert_eq!(a, client_proof("secret-one", 8000, "s1", "c1"));
+        assert_ne!(a, server_proof("secret-one", 8000, "s1", "c1"));
+        assert_ne!(a, client_proof("secret-two", 8000, "s1", "c1"));
+        assert_ne!(a, client_proof("secret-one", 8001, "s1", "c1"));
+        assert_ne!(a, client_proof("secret-one", 8000, "s2", "c1"));
+        assert_ne!(a, client_proof("secret-one", 8000, "s1", "c2"));
+        // The exact message, so a change of format is a conscious one.
+        let want = hex(&hmac_sha256(b"secret-one", b"mtl-open-request-v2\n8000\ns1\nc1"));
+        assert_eq!(a, want);
     }
 
     #[test]
@@ -298,28 +382,62 @@ mod tests {
 
     #[test]
     fn launch_code_works_once() {
-        let codes = OneTimeCodes::new();
+        let codes = OneTimeCodes::new(LAUNCH_CODE_TTL);
         let c = codes.mint();
         assert_eq!(c.len(), 64, "256 bits");
+        assert!(codes.is_waiting(&c) && codes.is_waiting(&c), "looking does not use it up");
+        assert!(!codes.is_waiting("wrong"));
         assert!(!codes.take("wrong"));
         assert!(!codes.take(""));
         assert!(codes.take(&c));
         assert!(!codes.take(&c), "second use is refused");
+        assert!(!codes.is_waiting(&c));
     }
 
     #[test]
-    fn launch_code_expires_after_60_seconds() {
-        let codes = OneTimeCodes::new();
+    fn launch_code_expires_after_120_seconds() {
+        let codes = OneTimeCodes::new(LAUNCH_CODE_TTL);
         let t0 = Instant::now();
         let fresh = codes.mint_at(t0);
         let old = codes.mint_at(t0);
-        assert!(codes.take_at(&fresh, t0 + Duration::from_secs(59)));
-        assert!(!codes.take_at(&old, t0 + Duration::from_secs(61)), "expired");
+        assert!(codes.take_at(&fresh, t0 + Duration::from_secs(119)));
+        assert!(!codes.take_at(&old, t0 + Duration::from_secs(121)), "expired");
+    }
+
+    #[test]
+    fn challenge_expires_after_10_seconds() {
+        let codes = OneTimeCodes::new(CHALLENGE_TTL);
+        let t0 = Instant::now();
+        let a = codes.mint_at(t0);
+        let b = codes.mint_at(t0);
+        assert!(codes.take_at(&a, t0 + Duration::from_secs(9)));
+        assert!(!codes.take_at(&b, t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn rate_limit_allows_max_per_window() {
+        let r = RateLimit::new(10, Duration::from_secs(1));
+        let t0 = Instant::now();
+        assert!((0..10).all(|_| r.allow_at(t0)));
+        assert!(!r.allow_at(t0 + Duration::from_millis(900)));
+        assert!(r.allow_at(t0 + Duration::from_millis(1001)), "a new window");
+    }
+
+    #[test]
+    fn log_throttle_writes_once_a_minute_with_a_count() {
+        let l = LogThrottle::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(l.note_at(t0), Some(1), "the first one is written");
+        for i in 1..=5 {
+            assert_eq!(l.note_at(t0 + Duration::from_secs(i)), None);
+        }
+        assert_eq!(l.note_at(t0 + Duration::from_secs(61)), Some(6), "five held back plus this one");
+        assert_eq!(l.note_at(t0 + Duration::from_secs(62)), None);
     }
 
     #[test]
     fn only_a_few_codes_wait_at_once() {
-        let codes = OneTimeCodes::new();
+        let codes = OneTimeCodes::new(LAUNCH_CODE_TTL);
         let first = codes.mint();
         let rest: Vec<String> = (0..MAX_WAITING).map(|_| codes.mint()).collect();
         assert!(!codes.take(&first), "the oldest was dropped");

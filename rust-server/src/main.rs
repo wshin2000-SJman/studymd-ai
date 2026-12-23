@@ -24,6 +24,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -95,9 +96,11 @@ p{margin:0;color:#5c4f42}
 <body>
 <main>
 <h1>이 링크는 더 이상 쓸 수 없습니다</h1>
-<p>이 링크는 이미 쓰였거나 만료되었습니다. 앱을 다시 실행해 주세요. 보안을 위해 앱을 여는 링크는 한 번만, 1분 안에만 쓸 수 있습니다.</p>
+<p>이 링크는 이미 쓰였거나 만료되었습니다. 앱을 다시 실행해 주세요. 보안을 위해 앱을 여는 링크는 한 번만, 2분 안에만 쓸 수 있습니다.</p>
 <h1 style="margin-top:2rem">This link no longer works</h1>
-<p>This link was already used or has expired. Please start the app again. For security, the link that opens the app works only once, within one minute.</p>
+<p>This link was already used or has expired. Please start the app again. For security, the link that opens the app works only once, within two minutes.</p>
+<p style="margin-top:2rem"><a href="/" style="display:inline-block;padding:.6rem 1.2rem;border-radius:.5rem;background:#3b3127;color:#f6f0e4;text-decoration:none">앱으로 돌아가기 / Back to the app</a></p>
+<p style="margin-top:.75rem;font-size:.9rem">이 창에서 앱을 쓰던 중이었다면 이 단추로 돌아갈 수 있습니다. 안 되면 앱을 다시 실행해 주세요. / If this window was already showing the app, this button takes you back. If it does not, start the app again.</p>
 </main>
 </body>
 </html>
@@ -115,10 +118,14 @@ pub struct AppState {
     /// Long-lived secret in `instance.json`, only for the second-start check (`launch.rs`).
     /// Never put in a URL or on a command line.
     pub instance_secret: String,
-    /// One-time launch codes for `/?launch=` (60 s, once).
+    /// One-time launch codes for `/?launch=` (120 s, once).
     pub launch_codes: launch::OneTimeCodes,
-    /// Server challenges for the second-start check (60 s, once).
+    /// Server challenges for the second-start check (10 s, once).
     pub instance_challenges: launch::OneTimeCodes,
+    /// At most `CHALLENGES_PER_SECOND` challenges a second.
+    pub challenge_rate: launch::RateLimit,
+    /// The "did not prove the instance secret" warning: at most once a minute, with a count.
+    pub bad_proof_log: launch::LogThrottle,
     /// `MTL_DEV=1` in a debug build: no cookie required (Vite dev server on another port).
     pub dev_mode: bool,
     pub port: u16,
@@ -374,8 +381,21 @@ async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     .into_response()
 }
 
-async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let headers = req.headers();
+#[derive(Deserialize, Default)]
+struct SessionRequest {
+    #[serde(default)]
+    code: String,
+}
+
+/// `POST /api/session {code}`: the page served for a launch link trades the one-time launch code
+/// for the API token (kept by the page in sessionStorage, per tab) and the cookie that lets
+/// `<img>`/plugin `import()` load files. The cookie alone never gives out the token (SEC-L3):
+/// a local program that sees the cookie cannot turn it into API access.
+async fn post_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<SessionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
     let sfs = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -392,7 +412,18 @@ async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Respon
         )
             .into_response();
     }
-    if !state.dev_mode && !(cookie_context_ok(headers) && has_valid_cookie(&state, headers)) {
+    let token = || {
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "token": state.session_token })),
+        )
+    };
+    // Debug builds with MTL_DEV=1 only: the Vite dev server page has no launch link.
+    if state.dev_mode {
+        return token().into_response();
+    }
+    let code = body.map(|Json(b)| b.code).unwrap_or_default();
+    if code.is_empty() || !state.launch_codes.take(&code) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -400,11 +431,13 @@ async fn get_session(State(state): State<Arc<AppState>>, req: Request) -> Respon
         )
             .into_response();
     }
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "token": state.session_token })),
-    )
-        .into_response()
+    let cookie = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/",
+        launch::cookie_name(state.port),
+        state.cookie_secret
+    );
+    let (cache, json) = token();
+    ([(header::SET_COOKIE, cookie)], cache, json).into_response()
 }
 
 /// Content-Type for the embedded frontend files (the set of extensions Vite emits).
@@ -458,6 +491,10 @@ fn expired_link_page() -> Response {
 
 /// Second start, step 1: a fresh server challenge (works once, 60 s).
 async fn instance_challenge(State(state): State<Arc<AppState>>) -> Response {
+    // A loop minting challenges could push out a real second start's challenge.
+    if !state.challenge_rate.allow() {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "challenge": state.instance_challenges.mint() })),
@@ -489,17 +526,23 @@ async fn instance_open(
     if req.client_challenge.is_empty() || req.client_challenge.len() > 128 {
         return refused();
     }
-    let expected = launch::client_proof(&state.instance_secret, &req.challenge, &req.client_challenge);
+    let expected =
+        launch::client_proof(&state.instance_secret, state.port, &req.challenge, &req.client_challenge);
     if !ct_eq(req.proof.as_bytes(), expected.as_bytes()) {
-        applog::warn("app", "a second start did not prove it knows the instance secret");
+        if let Some(n) = state.bad_proof_log.note() {
+            applog::warn(
+                "app",
+                &format!("{n} second start(s) did not prove they know the instance secret (logged at most once a minute)"),
+            );
+        }
         return refused();
     }
     let code = state.launch_codes.mint();
-    applog::register_secret(&code);
+    applog::register_one_time_secret(&code);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(launch::OpenAnswer {
-            proof: launch::server_proof(&state.instance_secret, &req.challenge, &req.client_challenge),
+            proof: launch::server_proof(&state.instance_secret, state.port, &req.challenge, &req.client_challenge),
             code,
         }),
     )
@@ -528,6 +571,10 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
         .map(|s| s.contains("gzip"))
         .unwrap_or(false);
 
+    // Where a tab without its own token is sent (frontend `api/session.ts`).
+    if raw_path == "relaunch" {
+        return relaunch_page();
+    }
     if !raw_path.is_empty() && raw_path != "index.html" {
         if raw_path.contains('\\') || raw_path.contains("..") || raw_path.contains('\0') {
             return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
@@ -552,28 +599,15 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
         }
     }
 
-    // Launch link from the app icon: trade the one-time launch code for an HttpOnly session cookie.
-    if let Some(code) = query_param(req.uri().query(), "launch") {
-        if !state.launch_codes.take(&code) {
+    // Launch link from the app icon: serve the page, which trades the one-time code itself at
+    // `POST /api/session` (so the token never depends on the cookie). Looking does not use the
+    // code up; a used or expired code shows the "already used or expired" page.
+    let launch_code = query_param(req.uri().query(), "launch");
+    if let Some(code) = &launch_code {
+        if !state.launch_codes.is_waiting(code) {
             return expired_link_page();
         }
-        let cookie = format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/",
-            launch::cookie_name(state.port),
-            state.cookie_secret
-        );
-        return (
-            StatusCode::SEE_OTHER,
-            [
-                (header::LOCATION, "/".to_string()),
-                (header::SET_COOKIE, cookie),
-                (header::CACHE_CONTROL, "no-store".to_string()),
-            ],
-        )
-            .into_response();
-    }
-
-    if !state.dev_mode && !has_valid_cookie(&state, req.headers()) {
+    } else if !state.dev_mode && !has_valid_cookie(&state, req.headers()) {
         return relaunch_page();
     }
 
@@ -712,7 +746,7 @@ fn startup_fail(data_dir: Option<&Path>, detail: &str) -> ! {
 /// again (also with `--no-browser`) prints a fresh one.
 fn print_launch_url(launch_url: &str) {
     println!("  브라우저에서 이 주소로 여세요 / Open this address in your browser: {launch_url}");
-    println!("  (1분 안에 한 번만 쓸 수 있습니다. 새 주소가 필요하면 앱을 다시 실행하세요. / Works once, within one minute. Start the app again for a new one.)");
+    println!("  (2분 안에 한 번만 쓸 수 있습니다. 새 주소가 필요하면 앱을 다시 실행하세요. / Works once, within two minutes. Start the app again for a new one.)");
 }
 
 fn launch_app_window(url: &str) {
@@ -791,7 +825,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(diag::client_log).layer(DefaultBodyLimit::max(diag::CLIENT_LOG_MAX_BODY)),
         )
         .route("/api/diagnostics", get(diag::diagnostics))
-        .route("/api/session", get(get_session))
+        .route("/api/session", post(post_session))
         .route("/api/instance/challenge", get(instance_challenge))
         .route("/api/instance/open", post(instance_open))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
@@ -894,7 +928,7 @@ async fn main() {
     if let Some(prev) = &previous {
         match launch::ask_running_instance(prev.port, &prev.instance_secret).await {
             Ok(code) => {
-                applog::register_secret(&code);
+                applog::register_one_time_secret(&code);
                 applog::info("app", &format!("already running on port {}: opening its window", prev.port));
                 println!(
                     "{}",
@@ -996,8 +1030,10 @@ async fn main() {
         session_token,
         cookie_secret,
         instance_secret,
-        launch_codes: launch::OneTimeCodes::new(),
-        instance_challenges: launch::OneTimeCodes::new(),
+        launch_codes: launch::OneTimeCodes::new(launch::LAUNCH_CODE_TTL),
+        instance_challenges: launch::OneTimeCodes::new(launch::CHALLENGE_TTL),
+        challenge_rate: launch::RateLimit::new(launch::CHALLENGES_PER_SECOND, Duration::from_secs(1)),
+        bad_proof_log: launch::LogThrottle::new(Duration::from_secs(60)),
         dev_mode,
         port,
         sse_semaphore: Arc::new(Semaphore::new(4)),
@@ -1042,7 +1078,7 @@ async fn main() {
     );
     // The first launch code, for the window this start opens (or prints with --no-browser).
     let launch_code = state.launch_codes.mint();
-    applog::register_secret(&launch_code);
+    applog::register_one_time_secret(&launch_code);
     let app = build_app(state);
 
     let url = format!("http://127.0.0.1:{port}");
@@ -1194,6 +1230,10 @@ mod tests {
     }
 
     fn test_state(t: &TmpDir) -> Arc<AppState> {
+        test_state_on(t, 8000)
+    }
+
+    fn test_state_on(t: &TmpDir, port: u16) -> Arc<AppState> {
         Arc::new(AppState {
             config: ConfigManager::for_test(&t.0),
             stats_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -1202,10 +1242,12 @@ mod tests {
             session_token: TOKEN.into(),
             cookie_secret: COOKIE.into(),
             instance_secret: SECRET.into(),
-            launch_codes: launch::OneTimeCodes::new(),
-            instance_challenges: launch::OneTimeCodes::new(),
+            launch_codes: launch::OneTimeCodes::new(launch::LAUNCH_CODE_TTL),
+            instance_challenges: launch::OneTimeCodes::new(launch::CHALLENGE_TTL),
+            challenge_rate: launch::RateLimit::new(launch::CHALLENGES_PER_SECOND, Duration::from_secs(1)),
+            bad_proof_log: launch::LogThrottle::new(Duration::from_secs(60)),
             dev_mode: false,
-            port: 8000,
+            port,
             sse_semaphore: Arc::new(Semaphore::new(4)),
             started: Instant::now(),
             last_seen_secs: AtomicU64::new(0),
@@ -1291,29 +1333,56 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    fn session_post(code: &str, sfs: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/session")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("sec-fetch-site", sfs.to_string())
+            .body(Body::from(serde_json::json!({ "code": code }).to_string()))
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn launch_code_sets_the_session_cookie_once() {
+    async fn launch_link_serves_the_page_and_the_code_works_once() {
         let t = TmpDir::new();
         let state = test_state(&t);
         let code = state.launch_codes.mint();
-        let resp = send_to(&state, get(&format!("/?launch={code}")).body(Body::empty()).unwrap()).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(resp.headers()[header::LOCATION], "/");
-        let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+        let link = || get(&format!("/?launch={code}")).header(header::ACCEPT_ENCODING, "gzip").body(Body::empty()).unwrap();
+        // The link serves the page (no cookie yet, nothing set) and does not use the code up.
+        for _ in 0..2 {
+            let resp = send_to(&state, link()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get(header::SET_COOKIE).is_none());
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        // The page trades the code: token plus the file cookie.
+        let resp = send_to(&state, session_post(&code, "same-origin")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
         assert_eq!(cookie, format!("mtl_session_8000={COOKIE}; HttpOnly; SameSite=Strict; Path=/"));
         assert!(!cookie.contains(TOKEN), "the cookie is not the API token");
+        assert_eq!(body_json(resp).await["token"], TOKEN);
 
-        // Used once: the same link now shows the expired page, without a cookie.
-        let resp = send_to(&state, get(&format!("/?launch={code}")).body(Body::empty()).unwrap()).await;
+        // Used once: the code no longer trades, and the link shows the expired page.
+        let resp = send_to(&state, session_post(&code, "same-origin")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let resp = send_to(&state, link()).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
         let page = body_string(resp).await;
         assert!(page.contains("이 링크는 이미 쓰였거나 만료되었습니다. 앱을 다시 실행해 주세요."), "{page}");
         assert!(page.contains("This link was already used or has expired."), "{page}");
+        assert!(page.contains(r#"<a href="/""#) && page.contains("앱으로 돌아가기 / Back to the app"), "{page}");
 
         for wrong in ["wrong", SECRET, TOKEN, COOKIE, ""] {
             let resp = send_to(&state, get(&format!("/?launch={wrong}")).body(Body::empty()).unwrap()).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{wrong}");
+            let resp = send_to(&state, session_post(wrong, "same-origin")).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{wrong}");
             assert!(resp.headers().get(header::SET_COOKIE).is_none());
         }
     }
@@ -1335,33 +1404,37 @@ mod tests {
         assert_eq!(send_to(&state, page(Some(format!("mtl_session_8001={COOKIE}")))).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(send_to(&state, page(Some(format!("mtl_session_8000={TOKEN}")))).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(send_to(&state, page(Some(format!("mtl_session_8000={COOKIE}")))).await.status(), StatusCode::OK);
+        // The "reopen the app" page for a tab without its own token, also with the cookie.
+        let resp = send_to(&state, get("/relaunch").header(header::COOKIE, format!("mtl_session_8000={COOKIE}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(body_string(resp).await.contains("앱 아이콘으로 다시 열어 주세요"));
     }
 
     #[tokio::test]
-    async fn session_exchange_gives_the_token_only_for_the_cookie() {
+    async fn session_gives_the_token_only_for_a_launch_code_never_for_the_cookie() {
         let t = TmpDir::new();
         let state = test_state(&t);
-        let session = |cookie: &str, sfs: &str| {
-            get("/api/session")
-                .header(header::COOKIE, cookie.to_string())
-                .header("sec-fetch-site", sfs.to_string())
-                .body(Body::empty())
+        // The cookie alone (as a local program that saw it would replay it, with a forged
+        // Origin): no token, by GET or POST.
+        let with_cookie = |method: Method| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri("/api/session")
+                .header(header::HOST, "127.0.0.1:8000")
+                .header(header::ORIGIN, "http://127.0.0.1:8000")
+                .header(header::COOKIE, format!("mtl_session_8000={COOKIE}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
                 .unwrap()
         };
-        let resp = send_to(&state, session(&format!("mtl_session_8000={COOKIE}"), "same-origin")).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
-        assert_eq!(body_json(resp).await["token"], TOKEN);
-        // No cookie, the token as cookie, a wrong port's cookie: refused.
-        for c in ["", "mtl_session_8000=nope", &format!("mtl_session_8000={TOKEN}"), &format!("mtl_session_8001={COOKIE}")] {
-            let resp = send_to(&state, session(c, "same-origin")).await;
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{c}");
-        }
-        // From another local site (same-site, other port): refused even with the cookie.
-        let resp = send_to(&state, session(&format!("mtl_session_8000={COOKIE}"), "same-site")).await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let resp = send_to(&state, session(&format!("mtl_session_8000={COOKIE}"), "cross-site")).await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(send_to(&state, with_cookie(Method::POST)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send_to(&state, with_cookie(Method::GET)).await.status(), StatusCode::METHOD_NOT_ALLOWED);
+        // A valid code from another local site (same-site, other port) or cross-site: refused,
+        // and the code is not used up by the refused try.
+        let code = state.launch_codes.mint();
+        assert_eq!(send_to(&state, session_post(&code, "same-site")).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(send_to(&state, session_post(&code, "cross-site")).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(send_to(&state, session_post(&code, "same-origin")).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1408,28 +1481,33 @@ mod tests {
         let state = test_state(&t);
         let s = new_challenge(&state).await;
         let c = "client-challenge-1";
-        let resp = send_to(&state, open_req(&s, c, &launch::client_proof(SECRET, &s, c))).await;
+        let resp = send_to(&state, open_req(&s, c, &launch::client_proof(SECRET, 8000, &s, c))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
-        assert_eq!(v["proof"], launch::server_proof(SECRET, &s, c));
+        assert_eq!(v["proof"], launch::server_proof(SECRET, 8000, &s, c));
         let code = v["code"].as_str().unwrap().to_string();
-        let resp = send_to(&state, get(&format!("/?launch={code}")).body(Body::empty()).unwrap()).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "the code opens the app once");
+        let resp = send_to(&state, session_post(&code, "same-origin")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the code opens the app once");
+        assert_eq!(send_to(&state, session_post(&code, "same-origin")).await.status(), StatusCode::UNAUTHORIZED);
+        // A proof made for another port does not count (the port is in the HMAC message).
+        let s4 = new_challenge(&state).await;
+        let resp = send_to(&state, open_req(&s4, c, &launch::client_proof(SECRET, 8001, &s4, c))).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // The same challenge does not work twice.
-        let resp = send_to(&state, open_req(&s, c, &launch::client_proof(SECRET, &s, c))).await;
+        let resp = send_to(&state, open_req(&s, c, &launch::client_proof(SECRET, 8000, &s, c))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         // A wrong secret, a made-up challenge, the server's own proof replayed: refused.
         let s2 = new_challenge(&state).await;
-        let resp = send_to(&state, open_req(&s2, c, &launch::client_proof("other-secret", &s2, c))).await;
+        let resp = send_to(&state, open_req(&s2, c, &launch::client_proof("other-secret", 8000, &s2, c))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let resp = send_to(&state, open_req(&s2, c, &launch::client_proof(SECRET, &s2, c))).await;
+        let resp = send_to(&state, open_req(&s2, c, &launch::client_proof(SECRET, 8000, &s2, c))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "a wrong guess uses the challenge up");
         let made_up = "a".repeat(64);
-        let resp = send_to(&state, open_req(&made_up, c, &launch::client_proof(SECRET, &made_up, c))).await;
+        let resp = send_to(&state, open_req(&made_up, c, &launch::client_proof(SECRET, 8000, &made_up, c))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let s3 = new_challenge(&state).await;
-        let resp = send_to(&state, open_req(&s3, c, &launch::server_proof(SECRET, &s3, c))).await;
+        let resp = send_to(&state, open_req(&s3, c, &launch::server_proof(SECRET, 8000, &s3, c))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         // Not JSON: refused, not a 500.
         let bad = axum::http::Request::builder()
@@ -1445,17 +1523,37 @@ mod tests {
     async fn serve_on_loopback(router: Router) -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        serve_listener(listener, router);
+        port
+    }
+
+    fn serve_listener(listener: TcpListener, router: Router) {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        port
+    }
+
+    #[tokio::test]
+    async fn challenges_are_rate_limited() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let mut statuses = Vec::new();
+        for _ in 0..(launch::CHALLENGES_PER_SECOND + 1) {
+            let resp = send_to(&state, get("/api/instance/challenge").body(Body::empty()).unwrap()).await;
+            statuses.push(resp.status());
+        }
+        let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+        assert!(ok <= launch::CHALLENGES_PER_SECOND as usize, "{statuses:?}");
+        assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS), "{statuses:?}");
     }
 
     #[tokio::test]
     async fn second_start_trusts_only_a_copy_that_knows_the_secret() {
         let t = TmpDir::new();
-        let state = test_state(&t);
-        let port = serve_on_loopback(build_app(Arc::clone(&state))).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = test_state_on(&t, port);
+        serve_listener(listener, build_app(Arc::clone(&state)));
         // The real copy: a fresh code that works once.
         let code = launch::ask_running_instance(port, SECRET).await.unwrap();
         assert!(state.launch_codes.take(&code));
@@ -1483,6 +1581,11 @@ mod tests {
         let old = Router::new().fallback(|| async { (StatusCode::UNAUTHORIZED, "token") });
         let old = serve_on_loopback(old).await;
         assert!(matches!(launch::ask_running_instance(old, SECRET).await, Err(launch::CheckFailed::NotProven(_))));
+
+        // The right secret, but a copy that thinks it is on another port (a relay): refused.
+        let t2 = TmpDir::new();
+        let relay = serve_on_loopback(build_app(test_state_on(&t2, 8000))).await;
+        assert!(matches!(launch::ask_running_instance(relay, SECRET).await, Err(launch::CheckFailed::NotProven(_))));
 
         // Nothing listening: the usual case after a restart.
         let closed = {
