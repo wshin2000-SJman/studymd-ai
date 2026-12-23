@@ -35,6 +35,7 @@ import {
   setHistoryWarningHandler,
   setRelaunchGuard,
   openPresence,
+  putUiState,
   snapshotNote,
   type SaveReason,
   listDrafts,
@@ -88,6 +89,15 @@ import {
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
 import { Presence, browserPresenceLock } from './utils/presence';
+import {
+  START_FAILURES_KEY,
+  STARTED_AFTER_MS,
+  markPluginStart,
+  markStarted,
+  safeModeReason,
+  withoutSafe,
+  type SafeModeReason,
+} from './utils/safeMode';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import {
@@ -149,6 +159,25 @@ function noteNameOf(path: string): string {
 }
 /** `reason`: a plugin or AI write replacing the note (the server always keeps the old text). */
 type SaveOptions = { force?: boolean; manual?: boolean; reason?: SaveReason };
+
+/** localStorage for the plugin start count, or null when the browser blocks it. */
+function pluginStartStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Puts the plugin start count on the server too (ui-state), waiting at most 2 s. */
+async function sharePluginStartCount(store: Storage | null): Promise<void> {
+  const value = store?.getItem(START_FAILURES_KEY);
+  if (value == null) return;
+  await Promise.race([
+    putUiState({ [START_FAILURES_KEY]: { value, at: Date.now() } }).catch(() => undefined),
+    new Promise((r) => setTimeout(r, 2_000)),
+  ]);
+}
 
 export default function App() {
   const lang = useLang();
@@ -345,8 +374,20 @@ export default function App() {
     if (pluginsStartedRef.current) return;
     pluginsStartedRef.current = true;
     listPlugins()
-      .then((res) =>
-        loadPlugins(
+      .then(async (res) => {
+        const store = pluginStartStorage();
+        const any = res.plugins.some((p) => p.enabled && p.kind === 'web');
+        if (!any) return;
+        // S-L5: two starts in a row that never got past the plugins, or ?safe=1: plugins stay off.
+        const reason = safeModeReason(window.location.search, store);
+        if (reason) {
+          setPluginSafeMode(reason);
+          return;
+        }
+        markPluginStart(store);
+        // Also on the server, before any plugin code runs (a hang stops this page for good).
+        await sharePluginStartCount(store);
+        await loadPlugins(
           res.plugins,
           (url) => import(/* @vite-ignore */ url) as Promise<PluginModule>,
           (p) =>
@@ -389,10 +430,24 @@ export default function App() {
             reportClientError(err, `plugin ${p.id} ${p.version} failed to start`);
             showToast(t().pluginLoadFailed(p.name[getLang()] || p.id));
           }
-        )
-      )
+        );
+        // Still running a while after the plugins loaded: this start counts as good.
+        setTimeout(() => {
+          markStarted(store);
+          void sharePluginStartCount(store);
+        }, STARTED_AFTER_MS);
+      })
       .catch(() => {});
   }, [pluginSlots, showToast]);
+
+  const [pluginSafeMode, setPluginSafeMode] = useState<SafeModeReason | null>(null);
+  /** "Turn back on" on the safe-mode banner: clear the count and start again with plugins. */
+  const handleReenablePlugins = useCallback(async () => {
+    const store = pluginStartStorage();
+    markStarted(store);
+    await sharePluginStartCount(store);
+    window.location.replace(withoutSafe(window.location.href));
+  }, []);
 
   /** Stores settings fetched from the server; tells the user once if the server had to reset a corrupt file. */
   const applyLoadedSettings = useCallback(
@@ -2016,6 +2071,25 @@ export default function App() {
 
       {/* Main 3-Pane Body (Responsive) */}
       {/* The notes folder can't be used: say so (never an empty library that looks normal) */}
+      {pluginSafeMode && (
+        <div
+          role="alert"
+          data-testid="plugin-safe-mode-banner"
+          className="flex shrink-0 items-center gap-2 border-b border-amber-500/50 bg-amber-950/80 px-4 py-2 text-xs text-amber-100"
+        >
+          <span className="min-w-0 flex-1">
+            {pluginSafeMode === 'url' ? t().pluginSafeModeUrlBanner : t().pluginSafeModeBanner}
+          </span>
+          <button
+            type="button"
+            data-testid="plugin-safe-mode-reenable"
+            onClick={() => void handleReenablePlugins()}
+            className="shrink-0 rounded-md border border-amber-400/60 px-2 py-1 font-medium text-amber-50 hover:bg-amber-900"
+          >
+            {t().pluginSafeModeReenable}
+          </button>
+        </div>
+      )}
       {relaunchKept && (
         <div
           role="alert"
