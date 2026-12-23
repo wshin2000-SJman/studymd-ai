@@ -25,6 +25,13 @@ pub struct ImeGuard {
 }
 
 impl ImeGuard {
+    /// 편집 칸이 초점을 잃었거나 창이 비활성이 되면 조합 상태를 잊는다.
+    /// (맥은 조합 중 다른 곳을 누르면 끝났다는 신호를 보내지 않으므로, 잊지 않으면 다음 Enter가 묶인다.)
+    pub fn reset(&mut self) {
+        self.composing = false;
+        self.held_enter.clear();
+    }
+
     pub fn filter(&mut self, events: &mut Vec<Event>) {
         let mut out = Vec::with_capacity(events.len());
         for ev in events.drain(..) {
@@ -175,6 +182,11 @@ impl<B: Backend> NativeApp<B> {
     /// 창 하나를 그린다(시험에서도 이 함수를 그대로 쓴다).
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let editor_focused = self.editor_id.is_some() && ctx.memory(|m| m.focused()) == self.editor_id;
+        let window_blurred = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(false))));
+        if !editor_focused || window_blurred {
+            self.ime.reset();
+        }
         ctx.input_mut(|i| self.ime.filter(&mut i.events));
         self.poll_jobs(&ctx);
         let lang = self.lang;
@@ -845,6 +857,47 @@ mod tests {
         h.run();
         assert!(h.query_by_label("문단0끝").is_some());
         assert!(h.query_by_label("문단399끝").is_none(), "off-screen blocks must not be laid out");
+    }
+
+    #[test]
+    fn enter_works_after_composition_abandoned_by_losing_focus() {
+        let dir = data_dir();
+        let mut h = opened(&dir.0);
+        focus_editor(&mut h);
+        h.event(preedit("한"));
+        h.run();
+        // 조합 중에 다른 곳으로 초점이 감(맥은 이때 아무 신호도 보내지 않음)
+        h.key_press(Key::Escape);
+        h.run();
+        focus_editor(&mut h);
+        let before = h.state().editor_text().unwrap().matches('\n').count();
+        h.key_press(Key::Enter);
+        h.run();
+        let after = h.state().editor_text().unwrap().matches('\n').count();
+        assert_eq!(after, before + 1, "{:?}", h.state().editor_text());
+    }
+
+    #[test]
+    fn ime_guard_holds_enter_until_commit() {
+        let mut g = ImeGuard::default();
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut ev = vec![preedit("한"), enter.clone()];
+        g.filter(&mut ev);
+        assert_eq!(ev.len(), 1);
+        let mut ev = vec![Event::Ime(ImeEvent::Commit("한".into()))];
+        g.filter(&mut ev);
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(ev[1], Event::Key { key: Key::Enter, .. }));
+        // 조합이 없을 때 Enter는 그대로
+        let mut ev = vec![enter];
+        g.filter(&mut ev);
+        assert_eq!(ev.len(), 1);
     }
 
     #[test]
