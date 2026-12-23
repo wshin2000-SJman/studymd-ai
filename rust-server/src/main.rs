@@ -8,6 +8,7 @@ mod i18n;
 mod links;
 mod plugins;
 mod llm;
+mod history;
 mod notes;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
@@ -717,6 +718,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/folders/*path", delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
         .route("/api/notes/assets/:filename", get(notes::get_asset))
+        .route("/api/history/snapshot", post(notes::snapshot_note))
         .route(
             "/api/notes/*path",
             get(notes::read_note)
@@ -1243,6 +1245,76 @@ mod tests {
         assert!(t.0.join("data").join(&name).is_file());
         let second = body_json(app.oneshot(req()).await.unwrap()).await;
         assert!(second.get("settings_reset_backup").is_none(), "{second}");
+    }
+
+    // S-M3: a configured notes folder that disappeared is reported, never shown as an empty
+    // library and never re-created.
+    #[tokio::test]
+    async fn missing_notes_folder_is_reported_and_not_recreated() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        let gone = t.0.join("usb-notes");
+        std::fs::write(
+            t.0.join("data/settings.json"),
+            serde_json::json!({ "notes_dir": gone.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let app = build_app(test_state(&t));
+        let auth = |b: axum::http::request::Builder| b.header("x-studymd-token", TOKEN);
+
+        let resp = app.clone().oneshot(auth(get("/api/notes")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(resp).await;
+        assert_eq!(body["notes_folder"]["status"], "missing");
+        assert!(body["detail"].as_str().unwrap().contains("노트는 지워지지 않았습니다"), "{body}");
+
+        let req = auth(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/notes")
+                .header(header::HOST, "127.0.0.1:8000")
+                .header(header::CONTENT_TYPE, "application/json"),
+        )
+        .body(Body::from(r#"{"name":"new"}"#))
+        .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let settings = body_json(app.clone().oneshot(auth(get("/api/settings")).body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(settings["notes_folder"]["status"], "missing");
+        assert_eq!(settings["notes_folder"]["path"], gone.to_string_lossy().as_ref());
+        assert!(!gone.exists(), "the missing folder must not be re-created empty");
+
+        // Plugged back in: everything works again.
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("a.md"), "x").unwrap();
+        let resp = app.clone().oneshot(auth(get("/api/notes")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let settings = body_json(app.oneshot(auth(get("/api/settings")).body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(settings["notes_folder"]["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn notes_folder_fallback_is_reported() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        std::fs::write(t.0.join("data/settings.json"), r#"{"notes_dir":"relative/notes"}"#).unwrap();
+        let resp = send(&t, get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap()).await;
+        let settings = body_json(resp).await;
+        assert_eq!(settings["notes_folder"]["status"], "fallback");
+        assert_eq!(settings["notes_folder"]["configured"], "relative/notes");
+    }
+
+    #[tokio::test]
+    async fn partly_broken_settings_report_the_reset_fields() {
+        let t = TmpDir::new();
+        std::fs::create_dir_all(t.0.join("data")).unwrap();
+        std::fs::write(t.0.join("data/settings.json"), r#"{"provider":"openai","model":3}"#).unwrap();
+        let resp = send(&t, get("/api/settings").header("x-studymd-token", TOKEN).body(Body::empty()).unwrap()).await;
+        let settings = body_json(resp).await;
+        assert_eq!(settings["provider"], "openai");
+        assert_eq!(settings["settings_reset_fields"], serde_json::json!(["model"]));
+        assert!(settings["settings_reset_backup"].as_str().unwrap().starts_with("settings.json.bak-"));
     }
 
     // ---- Startup error log ----
