@@ -1,4 +1,4 @@
-//! 한글 글꼴: 운영체제 글꼴을 먼저, 없으면 앱에 든 D2Coding.
+//! 글꼴: 앱에 든 D2Coding(웹 화면과 같음), 없을 때만 운영체제 한글 글꼴.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -39,29 +39,29 @@ pub fn embedded_d2coding() -> Option<Vec<u8>> {
     }
 }
 
-/// 기본 글꼴 뒤에 한글 글꼴을 대체 글꼴로 붙인다(영문은 기본 글꼴, 한글은 여기서).
+/// 웹 화면처럼 모든 글을 D2Coding으로(앱에 들어 있음, 약 4 MB). 기본 글꼴(egui)은 기호 등의 대체용으로 뒤에 둔다.
+/// D2Coding을 못 꺼낼 때만 운영체제 한글 글꼴을 읽는다(맥 글꼴은 55 MB라 평소엔 읽지 않는다).
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let os_font = korean_font_candidates()
-        .into_iter()
-        .find_map(|p| std::fs::read(p).ok());
-    let mut added = Vec::new();
-    if let Some(bytes) = os_font {
+    let (name, bytes) = match embedded_d2coding() {
+        Some(b) => ("d2coding", Some(b)),
+        None => (
+            "korean-os",
+            korean_font_candidates()
+                .into_iter()
+                .find_map(|p| std::fs::read(p).ok()),
+        ),
+    };
+    if let Some(bytes) = bytes {
         fonts
             .font_data
-            .insert("korean-os".into(), Arc::new(FontData::from_owned(bytes)));
-        added.push("korean-os");
-    }
-    if let Some(bytes) = embedded_d2coding() {
-        fonts
-            .font_data
-            .insert("d2coding".into(), Arc::new(FontData::from_owned(bytes)));
-        added.push("d2coding");
-    }
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        let list = fonts.families.entry(family).or_default();
-        for name in &added {
-            list.push((*name).to_string());
+            .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, name.to_string());
         }
     }
     ctx.set_fonts(fonts);

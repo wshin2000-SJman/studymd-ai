@@ -28,8 +28,8 @@ eframe = { version = "=0.38.1", optional = true, default-features = false, featu
 pulldown-cmark = { version = "=0.13.6", optional = true, default-features = false }
 
 [features]
-native-ui = ["dep:eframe", "dep:pulldown-cmark", "eframe/glow"]
-native-wgpu = ["native-ui", "eframe/wgpu"]
+# 그리기는 wgpu(맥 Metal·Windows DX12). glow(OpenGL)와 비교해 고름: 설계 10절.
+native-ui = ["dep:eframe", "dep:pulldown-cmark", "eframe/wgpu"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

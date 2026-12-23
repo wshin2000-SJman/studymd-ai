@@ -55,6 +55,7 @@ struct OpenNote {
     name: String,
     text: String,
     blocks: Vec<Block>,
+    heights: PreviewHeights,
     preview_stale: bool,
     last_edit: Instant,
 }
@@ -73,6 +74,8 @@ pub struct NativeApp<B: Backend> {
     error: Option<String>,
     show_notice: bool,
     ime: ImeGuard,
+    editor_id: Option<egui::Id>,
+    bench: Option<Bench>,
 }
 
 fn error_text(lang: Lang, e: &BackendError) -> String {
@@ -100,6 +103,8 @@ impl<B: Backend> NativeApp<B> {
             error: None,
             show_notice,
             ime: ImeGuard::default(),
+            editor_id: None,
+            bench: None,
         }
     }
 
@@ -142,6 +147,7 @@ impl<B: Backend> NativeApp<B> {
                             name: note.name,
                             text: note.content,
                             blocks,
+                            heights: PreviewHeights::default(),
                             preview_stale: false,
                             last_edit: Instant::now(),
                         });
@@ -217,6 +223,7 @@ impl<B: Backend> NativeApp<B> {
             }
         });
 
+        let mut editor_id = None;
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(note) = self.current.as_mut() else {
                 return;
@@ -233,6 +240,7 @@ impl<B: Backend> NativeApp<B> {
                                 .desired_rows(30),
                         )
                         .accessible_name(t(lang, Msg::Editor));
+                        editor_id = Some(resp.id);
                         if resp.changed() {
                             note.preview_stale = true;
                             note.last_edit = Instant::now();
@@ -250,9 +258,15 @@ impl<B: Backend> NativeApp<B> {
                 cols[1].weak(t(lang, Msg::Preview));
                 egui::ScrollArea::vertical()
                     .id_salt("preview-scroll")
-                    .show(&mut cols[1], |ui| show_blocks(ui, &note.blocks));
+                    .show_viewport(&mut cols[1], |ui, viewport| {
+                        show_blocks(ui, viewport, &note.blocks, &mut note.heights)
+                    });
             });
         });
+
+        if editor_id.is_some() {
+            self.editor_id = editor_id;
+        }
 
         if self.show_notice {
             let mut ok = false;
@@ -291,52 +305,262 @@ fn spans_job(ui: &egui::Ui, spans: &[Span], size: f32) -> LayoutJob {
     job
 }
 
-fn show_blocks(ui: &mut egui::Ui, blocks: &[Block]) {
-    let body = 14.0;
+/// 미리보기 덩어리 높이 기억. 화면에 보이는 덩어리만 그리므로(큰 노트에서 메모리·시간 절약)
+/// 안 보이는 덩어리는 기억한 높이(처음엔 어림값)로 자리만 잡는다.
+/// 덩어리 내용으로 찾으므로 다시 나눈 뒤에도 안 바뀐 덩어리는 높이를 그대로 쓴다(스크롤이 튀지 않게).
+#[derive(Default)]
+struct PreviewHeights {
+    width: f32,
+    by_key: std::collections::HashMap<u64, f32>,
+}
+
+const BODY_SIZE: f32 = 14.0;
+const BLOCK_GAP: f32 = 4.0;
+
+fn block_key(b: &Block) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match b {
+        Block::Heading { level, text, .. } => (0u8, level, text).hash(&mut h),
+        Block::Paragraph { spans, .. } => {
+            1u8.hash(&mut h);
+            for s in spans {
+                (&s.text, s.bold, s.italic, s.code).hash(&mut h);
+            }
+        }
+        Block::ListItem { depth, spans, .. } => {
+            (2u8, depth).hash(&mut h);
+            for s in spans {
+                (&s.text, s.bold, s.italic, s.code).hash(&mut h);
+            }
+        }
+        Block::Code { lang, text, .. } => (3u8, lang, text).hash(&mut h),
+        Block::Rule => 4u8.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// 그리기 전 어림 높이: 글자 수 × 글자 폭으로 줄 수를 어림한다.
+fn estimate_height(b: &Block, width: f32) -> f32 {
+    let line = BODY_SIZE * 1.4;
+    let lines = |chars: usize| ((chars as f32 * BODY_SIZE * 0.6) / width.max(50.0)).ceil().max(1.0);
+    match b {
+        Block::Heading { .. } => 34.0,
+        Block::Paragraph { spans, .. } | Block::ListItem { spans, .. } => {
+            let n: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+            lines(n) * line + BLOCK_GAP
+        }
+        Block::Code { text, .. } => text.lines().count().max(1) as f32 * line + 12.0 + BLOCK_GAP,
+        Block::Rule => 8.0,
+    }
+}
+
+fn show_blocks(ui: &mut egui::Ui, viewport: egui::Rect, blocks: &[Block], heights: &mut PreviewHeights) {
+    let width = ui.available_width();
+    if (heights.width - width).abs() > 0.5 {
+        heights.width = width;
+        heights.by_key.clear();
+    }
+    let top = ui.max_rect().top();
+    let left = ui.max_rect().left();
+    let mut y = 0.0;
+    let mut changed = false;
     for b in blocks {
-        match b {
-            Block::Heading { level, text, .. } => {
-                let size = match level {
-                    1 => 26.0,
-                    2 => 22.0,
-                    3 => 19.0,
-                    _ => 16.0,
-                };
-                ui.add_space(6.0);
-                ui.label(RichText::new(text).size(size).strong());
+        let key = block_key(b);
+        let h = heights.by_key.get(&key).copied().unwrap_or_else(|| estimate_height(b, width));
+        if y + h >= viewport.top() && y <= viewport.bottom() {
+            let rect = egui::Rect::from_min_size(egui::pos2(left, top + y), egui::vec2(width, f32::INFINITY));
+            let used = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| show_block(ui, b))
+                .response
+                .rect
+                .height();
+            if (used - h).abs() > 0.5 {
+                heights.by_key.insert(key, used);
+                changed = true;
             }
-            Block::Paragraph { spans, .. } => {
-                let job = spans_job(ui, spans, body);
+            y += used;
+        } else {
+            y += h;
+        }
+    }
+    // 내용 전체 높이만큼 자리를 잡아야 스크롤 막대가 맞다.
+    ui.set_min_height(y);
+    if changed {
+        ui.ctx().request_repaint();
+    }
+}
+
+fn show_block(ui: &mut egui::Ui, b: &Block) {
+    match b {
+        Block::Heading { level, text, .. } => {
+            let size = match level {
+                1 => 26.0,
+                2 => 22.0,
+                3 => 19.0,
+                _ => 16.0,
+            };
+            ui.add_space(6.0);
+            ui.label(RichText::new(text).size(size).strong());
+        }
+        Block::Paragraph { spans, .. } => {
+            let job = spans_job(ui, spans, BODY_SIZE);
+            ui.label(job);
+            ui.add_space(BLOCK_GAP);
+        }
+        Block::ListItem { depth, spans, .. } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(12.0 + 16.0 * f32::from(*depth));
+                ui.label("•");
+                let job = spans_job(ui, spans, BODY_SIZE);
                 ui.label(job);
-                ui.add_space(4.0);
-            }
-            Block::ListItem { depth, spans, .. } => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(12.0 + 16.0 * f32::from(*depth));
-                    ui.label("•");
-                    let job = spans_job(ui, spans, body);
-                    ui.label(job);
+            });
+        }
+        Block::Code { text, .. } => {
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text.trim_end_matches('\n')).monospace());
                 });
-            }
-            Block::Code { text, .. } => {
-                egui::Frame::new()
-                    .fill(ui.visuals().faint_bg_color)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(text.trim_end_matches('\n')).monospace());
-                    });
-                ui.add_space(4.0);
-            }
-            Block::Rule => {
-                ui.separator();
-            }
+            ui.add_space(BLOCK_GAP);
+        }
+        Block::Rule => {
+            ui.separator();
         }
     }
 }
 
 impl<B: Backend> eframe::App for NativeApp<B> {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.bench.is_none() && std::env::var("MTL_NATIVE_BENCH").is_ok_and(|v| v == "1") {
+            self.bench = Some(Bench::new());
+        }
+        if self.bench.is_some() {
+            self.bench_step(ui.ctx(), frame.info().cpu_usage);
+        }
         self.show(ui);
+    }
+}
+
+/// 측정 모드(`MTL_NATIVE_BENCH=1`): 10초 쉬고 → 가장 큰 노트를 열고 3초 → 200글자를 치고 3초 → 창을 닫는다.
+/// 단계마다 `BENCH stage=...`를 찍어 `scripts/native/measure-mem.sh`가 그때 메모리를 잰다.
+/// 프레임 시간은 eframe이 재는 앞 프레임의 CPU 시간(화면 만들기+그리기 준비)이다.
+struct Bench {
+    started: Instant,
+    stage: u8,
+    stage_at: Instant,
+    typed: usize,
+    bytes_before: usize,
+    idle: Vec<f32>,
+    typing: Vec<f32>,
+}
+
+const BENCH_KEYS: usize = 200;
+
+impl Bench {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            stage: 0,
+            stage_at: Instant::now(),
+            typed: 0,
+            bytes_before: 0,
+            idle: Vec::new(),
+            typing: Vec::new(),
+        }
+    }
+}
+
+fn bench_stats(v: &mut [f32]) -> String {
+    if v.is_empty() {
+        return "n=0".into();
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let ms = |s: f32| s * 1000.0;
+    let avg = v.iter().sum::<f32>() / v.len() as f32;
+    let p95 = v[((v.len() as f32 * 0.95) as usize).saturating_sub(1)];
+    format!(
+        "n={} avg={:.2} p95={:.2} max={:.2}",
+        v.len(),
+        ms(avg),
+        ms(p95),
+        ms(*v.last().unwrap_or(&0.0))
+    )
+}
+
+impl<B: Backend> NativeApp<B> {
+    fn bench_step(&mut self, ctx: &egui::Context, cpu: Option<f32>) {
+        let Some(mut b) = self.bench.take() else { return };
+        // 치는 동안만 쉬지 않고 그린다. 기다리는 동안은 평소처럼 드물게(초당 10번) 그려
+        // 메모리가 평소 쓰임과 같게 재지게 한다.
+        if b.stage == 3 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        match b.stage {
+            0 if b.started.elapsed() >= Duration::from_secs(10) && !self.notes.is_empty() => {
+                println!("BENCH stage=idle");
+                // 안내 창이 떠 있으면 그 뒤의 편집 칸에 초점이 가지 않는다(저장은 하지 않음).
+                self.show_notice = false;
+                b.stage = 6;
+                b.stage_at = Instant::now();
+            }
+            // 메모리를 잴 틈(2초)을 두고 연다.
+            6 if b.stage_at.elapsed() >= Duration::from_secs(2) => {
+                let biggest = self.notes.iter().max_by_key(|n| n.size).map(|n| n.path.clone());
+                if let Some(p) = biggest {
+                    self.open(ctx, p);
+                }
+                b.stage = 1;
+            }
+            1 if self.current.is_some() => {
+                if let Some(id) = self.editor_id {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    println!("BENCH stage=open");
+                    b.bytes_before = self.current.as_ref().map_or(0, |n| n.text.len());
+                    b.stage = 2;
+                    b.stage_at = Instant::now();
+                }
+            }
+            2 => {
+                if let Some(c) = cpu {
+                    b.idle.push(c);
+                }
+                if b.stage_at.elapsed() >= Duration::from_secs(3) {
+                    b.stage = 3;
+                }
+            }
+            3 => {
+                // 앞 프레임에 친 글자의 시간이 이번 프레임에 들어온다.
+                if b.typed > 0 {
+                    if let Some(c) = cpu {
+                        b.typing.push(c);
+                    }
+                }
+                if b.typed < BENCH_KEYS {
+                    let ch = if b.typed % 2 == 0 { "가" } else { "나" };
+                    ctx.input_mut(|i| i.events.push(Event::Text(ch.into())));
+                    b.typed += 1;
+                } else {
+                    println!("BENCH stage=typed");
+                    let after = self.current.as_ref().map_or(0, |n| n.text.len());
+                    println!("BENCH text_bytes before={} after={} (200타면 +600)", b.bytes_before, after);
+                    println!("BENCH idle_frame_ms {}", bench_stats(&mut b.idle));
+                    println!("BENCH typing_frame_ms {}", bench_stats(&mut b.typing));
+                    b.stage = 4;
+                    b.stage_at = Instant::now();
+                }
+            }
+            4 if b.stage_at.elapsed() >= Duration::from_secs(3) => {
+                println!("BENCH stage=done");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                b.stage = 5;
+            }
+            _ => {}
+        }
+        self.bench = Some(b);
     }
 }
 
@@ -480,6 +704,147 @@ mod tests {
         let t = h.state().editor_text().unwrap().to_string();
         assert!(!t.contains("\n한"), "{t:?}");
         assert!(t.contains("본문한"), "{t:?}");
+    }
+
+    /// 측정용(평소엔 건너뜀): `MTL_LARGE_NOTE=<파일> cargo test --release --features native-ui -- --ignored large_note`
+    /// 550 KB 노트를 연 창에 한 글자씩 200번 쳐서 프레임마다 걸린 시간을 잰다(화면 그리기 전 단계, CPU).
+    #[test]
+    #[ignore]
+    fn large_note_typing_frame_times() {
+        struct Large(String);
+        impl Backend for Large {
+            fn list_notes(&self) -> Result<NoteList, BackendError> {
+                Ok(NoteList {
+                    notes: vec![NoteSummary {
+                        path: "큰.md".into(),
+                        name: "큰".into(),
+                        updated_at: String::new(),
+                        size: self.0.len() as u64,
+                        mtime_ns: 0,
+                    }],
+                    truncated: false,
+                })
+            }
+            fn get_note(&self, path: &str) -> Result<NoteContent, BackendError> {
+                Ok(NoteContent {
+                    path: path.into(),
+                    name: "큰".into(),
+                    content: self.0.clone(),
+                    updated_at: String::new(),
+                    mtime: 0,
+                })
+            }
+        }
+        let Ok(file) = std::env::var("MTL_LARGE_NOTE") else {
+            eprintln!("MTL_LARGE_NOTE not set; skipped");
+            return;
+        };
+        let text = std::fs::read_to_string(file).unwrap();
+        let dir = data_dir();
+        let prefs = NativePrefs { web_history_notice_shown: true, ..Default::default() };
+        let app = NativeApp::new(Arc::new(Large(text.clone())), prefs, dir.0.clone(), Lang::Ko);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1400.0, 900.0))
+            .with_context_setup(crate::native::fonts::install_fonts)
+            .build_ui_state(|ui, app: &mut NativeApp<Large>| app.show(ui), app);
+        for _ in 0..200 {
+            h.step();
+            if h.state().notes.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let t0 = Instant::now();
+        h.get_by_label("큰").click();
+        for _ in 0..400 {
+            h.step();
+            if h.state().current.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+        let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        h.get_by_role(egui::accesskit::Role::MultilineTextInput).focus();
+        h.run();
+
+        let t1 = Instant::now();
+        let blocks = preview_blocks(&text);
+        let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let mut idle = Vec::new();
+        for _ in 0..20 {
+            let s = Instant::now();
+            h.step();
+            idle.push(s.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut frames = Vec::new();
+        for i in 0..200 {
+            h.event(Event::Text(if i % 2 == 0 { "가".into() } else { "나".into() }));
+            let s = Instant::now();
+            h.step();
+            frames.push(s.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(h.state().editor_text().unwrap().len() >= text.len() + 600);
+        let stats = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let avg = v.iter().sum::<f64>() / v.len() as f64;
+            let p95 = v[(v.len() as f64 * 0.95) as usize - 1];
+            (avg, p95, *v.last().unwrap())
+        };
+        let (a, p, m) = stats(&mut frames);
+        let (ia, ip, im) = stats(&mut idle);
+        println!("MEASURE note_bytes={} blocks={} open_ms={open_ms:.1} parse_ms={parse_ms:.1}", text.len(), blocks.len());
+        println!("MEASURE typing_frame_ms avg={a:.2} p95={p:.2} max={m:.2}");
+        println!("MEASURE idle_frame_ms avg={ia:.2} p95={ip:.2} max={im:.2}");
+    }
+
+    #[test]
+    fn preview_draws_only_visible_blocks() {
+        struct Many;
+        impl Backend for Many {
+            fn list_notes(&self) -> Result<NoteList, BackendError> {
+                Ok(NoteList {
+                    notes: vec![NoteSummary {
+                        path: "긴.md".into(),
+                        name: "긴".into(),
+                        updated_at: String::new(),
+                        size: 1,
+                        mtime_ns: 0,
+                    }],
+                    truncated: false,
+                })
+            }
+            fn get_note(&self, path: &str) -> Result<NoteContent, BackendError> {
+                let content = (0..400).map(|i| format!("문단{i}끝")).collect::<Vec<_>>().join("\n\n");
+                Ok(NoteContent { path: path.into(), name: "긴".into(), content, updated_at: String::new(), mtime: 0 })
+            }
+        }
+        let dir = data_dir();
+        let prefs = NativePrefs { web_history_notice_shown: true, ..Default::default() };
+        let app = NativeApp::new(Arc::new(Many), prefs, dir.0.clone(), Lang::Ko);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .with_context_setup(crate::native::fonts::install_fonts)
+            .build_ui_state(|ui, app: &mut NativeApp<Many>| app.show(ui), app);
+        for _ in 0..200 {
+            h.step();
+            if !h.state().notes.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.get_by_label("긴").click();
+        for _ in 0..200 {
+            h.step();
+            if h.state().current.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+        assert!(h.query_by_label("문단0끝").is_some());
+        assert!(h.query_by_label("문단399끝").is_none(), "off-screen blocks must not be laid out");
     }
 
     #[test]
