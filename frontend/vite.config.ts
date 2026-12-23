@@ -24,6 +24,10 @@ function pruneLegacyKatexFonts() {
 
 export default defineConfig({
   plugins: [react(), pruneLegacyKatexFonts()],
+  define: {
+    // Browser-check hooks (`TestCrash`): only when built with MTL_TEST_HOOKS=1, never in a release.
+    __MTL_TEST_HOOKS__: JSON.stringify(process.env.MTL_TEST_HOOKS === '1'),
+  },
   build: {
     rollupOptions: {
       output: {

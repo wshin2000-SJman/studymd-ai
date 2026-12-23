@@ -1,9 +1,12 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { t } from '../i18n/index.ts';
+import { reportClientError } from '../utils/clientLog.ts';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
+  /** Which part of the screen this is, for the app log (`sidebar`, `workspace`, …). */
+  name?: string;
   title?: string;
   description?: string;
   resetKey?: string | number | null;
@@ -37,6 +40,8 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[ErrorBoundary]', error, info.componentStack);
+    // To the app log (data/logs/app.log), so a crash on the user's PC can be looked into.
+    reportClientError(error, `screen part "${this.props.name ?? 'app'}" crashed`);
     this.props.onError?.(error);
   }
 
@@ -90,13 +95,23 @@ export class ErrorBoundary extends React.Component<
   }
 }
 
-/** Small inline fallback for a side panel; the rest of the app stays usable. */
-export function panelFallback(reset: () => void): React.ReactNode {
+/**
+ * Small inline fallback for one panel; the rest of the app stays usable. `note` is an extra line
+ * (the editor says the text being written is kept: it lives in App, and the draft journal keeps
+ * running while the panel is down).
+ */
+export function panelFallback(reset: () => void, _error?: Error, note?: string): React.ReactNode {
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center">
-      <p className="text-xs text-slate-400">{t().panelFailed}</p>
+    <div
+      data-testid="panel-error"
+      role="alert"
+      className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center"
+    >
+      <p className="text-xs text-slate-300">{t().panelFailed}</p>
+      {note && <p className="text-xs text-slate-400">{note}</p>}
       <button
         type="button"
+        data-testid="panel-retry"
         onClick={reset}
         className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition hover:bg-indigo-500"
       >
@@ -104,4 +119,27 @@ export function panelFallback(reset: () => void): React.ReactNode {
       </button>
     </div>
   );
+}
+
+/**
+ * Browser-check hook: `window.dispatchEvent(new CustomEvent('mtl-test-crash', { detail: 'sidebar' }))`
+ * makes that panel throw while rendering. Only in builds made with MTL_TEST_HOOKS=1 (the
+ * e2e/diagnosis check); in normal builds `__MTL_TEST_HOOKS__` is false and this is removed.
+ */
+export function TestCrash({ panel }: { panel: string }): React.ReactNode {
+  if (!__MTL_TEST_HOOKS__) return null;
+  return <TestCrashArmed panel={panel} />;
+}
+
+function TestCrashArmed({ panel }: { panel: string }): React.ReactNode {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const on = (e: Event) => {
+      if ((e as CustomEvent).detail === panel) setArmed(true);
+    };
+    window.addEventListener('mtl-test-crash', on);
+    return () => window.removeEventListener('mtl-test-crash', on);
+  }, [panel]);
+  if (armed) throw new Error(`test crash in the ${panel} panel`);
+  return null;
 }
