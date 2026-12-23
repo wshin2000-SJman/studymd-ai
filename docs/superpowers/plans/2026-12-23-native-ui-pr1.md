@@ -1,5 +1,7 @@
 # 전용 화면(egui) 0단계·PR 1 (뼈대·위험 확인) Implementation Plan
 
+> **상태: Task 0~9 완료, Task 10 관문에서 중단(2026-12-23, A안).** 결과·이유는 설계 문서 10-1절·11절.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** `--native`로 여는 egui 창에서 노트 목록·노트 열기·간단한 미리보기·한글 입력이 되고, 메모리·한글 입력·550 KB 노트 편집을 실측해 계속/중단을 정할 수 있게 한다.
