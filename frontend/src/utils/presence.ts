@@ -11,6 +11,9 @@
  * - `wake()` (the window became visible again) tries at once instead of waiting.
  * - Only one window per site holds the connection (`lock`, Web Locks): browsers allow few open
  *   connections per site, and one open window is enough to keep the server running.
+ * - Only a window with a working token keeps the lock: a 401/403/429 answer gives it up and asks
+ *   for it again after the wait, so a waiting window that can connect gets it first. A window whose
+ *   app was restarted (relaunch banner) calls `stop()`.
  */
 
 export interface PresenceOptions {
@@ -28,6 +31,11 @@ export interface PresenceOptions {
 
 const DEFAULT_RETRY_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000];
 const DEFAULT_SILENT_MS = 45_000;
+
+/** Answers that mean "this window can't hold the connection" (old token, too many windows). */
+const REFUSED = new Set([401, 403, 429]);
+
+type Outcome = 'open' | 'failed' | 'refused';
 
 export class Presence {
   private readonly opts: PresenceOptions;
@@ -48,9 +56,28 @@ export class Presence {
   start(): void {
     if (this.running || this.stopped) return;
     this.running = true;
-    const body = () => this.loop();
-    const run = this.opts.lock ? this.opts.lock(this.stopAll.signal, body) : body();
-    void run.catch(() => undefined);
+    void this.run().catch(() => undefined);
+  }
+
+  /** Holds the lock while connecting; a refusal leaves it, waits, and asks for it again. */
+  private async run(): Promise<void> {
+    while (!this.stopped) {
+      let refused = false;
+      const body = async () => {
+        refused = await this.loop();
+      };
+      if (this.opts.lock) await this.opts.lock(this.stopAll.signal, body);
+      else await body();
+      if (!refused || this.stopped) return;
+      await this.wait(this.nextDelay());
+    }
+  }
+
+  private nextDelay(): number {
+    const retry = this.opts.retryMs ?? DEFAULT_RETRY_MS;
+    const delay = retry[Math.min(this.attempt, retry.length - 1)];
+    this.attempt += 1;
+    return delay;
   }
 
   stop(): void {
@@ -81,35 +108,47 @@ export class Presence {
     });
   }
 
-  private async loop(): Promise<void> {
-    const retry = this.opts.retryMs ?? DEFAULT_RETRY_MS;
+  /** Connects again and again; true when it stopped because the server refused this window. */
+  private async loop(): Promise<boolean> {
     while (!this.stopped) {
-      const delay = retry[Math.min(this.attempt, retry.length - 1)];
-      this.attempt += 1;
+      // After a refusal the wait already happened outside the lock.
+      const delay = this.refusedBefore ? 0 : this.nextDelay();
+      this.refusedBefore = false;
       if (delay > 0) await this.wait(delay);
-      if (this.stopped) return;
-      const ok = await this.connectOnce();
-      if (ok) this.attempt = 1; // it worked: the next try is 1 s after it ends
+      if (this.stopped) return false;
+      const outcome = await this.connectOnce();
+      if (outcome === 'open') this.attempt = 1; // it worked: the next try is 1 s after it ends
+      if (outcome === 'refused') {
+        this.refusedBefore = true;
+        return true;
+      }
     }
+    return false;
   }
 
-  /** One connection, until it ends. True when it was open. */
-  private async connectOnce(): Promise<boolean> {
+  private refusedBefore = false;
+
+  /** One connection, until it ends. */
+  private async connectOnce(): Promise<Outcome> {
     const ac = new AbortController();
     this.current = ac;
     let res: Response;
     try {
       res = await this.opts.open(ac.signal);
     } catch {
-      if (this.stopped) return false;
+      if (this.stopped) return 'failed';
       this.failures += 1;
       if (this.failures >= 2) this.opts.onGone(true);
-      return false;
+      return 'failed';
     }
     // Any answer means the server is there.
     this.failures = 0;
     this.opts.onGone(false);
-    if (!res.ok || !res.body) return false;
+    if (REFUSED.has(res.status)) {
+      void res.body?.cancel().catch(() => undefined);
+      return 'refused';
+    }
+    if (!res.ok || !res.body) return 'failed';
     this.opened += 1;
     const reader = res.body.getReader();
     // Stopping or going silent ends the read at once.
@@ -133,7 +172,7 @@ export class Presence {
       if (silent !== null) clearTimeout(silent);
       ac.abort();
     }
-    return true;
+    return 'open';
   }
 }
 

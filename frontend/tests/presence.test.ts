@@ -159,3 +159,74 @@ test('with a lock, only the holder connects', async () => {
   await until(() => calls === 1, 'connected after the lock');
   p.stop();
 });
+
+/** A Web Locks stand-in: one holder at a time, waiters in order. */
+function fakeLock() {
+  let tail: Promise<void> = Promise.resolve();
+  let holder = '';
+  const lockFor =
+    (name: string) =>
+    (signal: AbortSignal, body: () => Promise<void>): Promise<void> => {
+      const turn = tail.then(async () => {
+        if (signal.aborted) return;
+        holder = name;
+        try {
+          await body();
+        } finally {
+          holder = '';
+        }
+      });
+      tail = turn.catch(() => undefined);
+      return turn;
+    };
+  return { lockFor, holder: () => holder };
+}
+
+test('a window whose token stopped working gives the lock to one that can connect', async () => {
+  const locks = fakeLock();
+  let staleCalls = 0;
+  const stale = new Presence({
+    open: async () => {
+      staleCalls += 1;
+      return new Response('{}', { status: 401 });
+    },
+    onGone: () => {},
+    lock: locks.lockFor('stale'),
+    retryMs: [0, 30],
+  });
+  const fresh = new Presence({
+    open: async () => openStream().response,
+    onGone: () => {},
+    lock: locks.lockFor('fresh'),
+    retryMs: [0, 30],
+  });
+  stale.start();
+  await until(() => staleCalls >= 1, 'stale tried');
+  fresh.start();
+  await until(() => fresh.opened === 1, 'the fresh window connected');
+  assert.equal(locks.holder(), 'fresh');
+  const before = staleCalls;
+  await sleep(100);
+  assert.equal(staleCalls, before, 'the stale window waits for the lock');
+  stale.stop();
+  fresh.stop();
+});
+
+for (const status of [403, 429]) {
+  test(`a ${status} answer also gives the lock up`, async () => {
+    const locks = fakeLock();
+    const a = new Presence({
+      open: async () => new Response('{}', { status }),
+      onGone: () => {},
+      lock: locks.lockFor('a'),
+      retryMs: [0, 30],
+    });
+    const b = new Presence({ open: async () => openStream().response, onGone: () => {}, lock: locks.lockFor('b') });
+    a.start();
+    await sleep(10);
+    b.start();
+    await until(() => b.opened === 1, 'b connected');
+    a.stop();
+    b.stop();
+  });
+}

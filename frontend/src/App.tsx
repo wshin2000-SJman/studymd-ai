@@ -1132,6 +1132,7 @@ export default function App() {
   // Check in with the server so it knows the window is open; it stops by itself a few
   // minutes after the window is closed (there is no console window to close on Windows).
   // The heartbeat stays as a fallback beside the presence connection.
+  const presenceRef = useRef<Presence | null>(null);
   useEffect(() => {
     let failures = 0;
     const ping = () => {
@@ -1151,6 +1152,7 @@ export default function App() {
     // The presence connection (S-M7): open while this window is open, also while the page's
     // timers are paused (frozen tab, sleep), so the server doesn't stop under an open window.
     const presence = new Presence({ open: openPresence, onGone: setServerGone, lock: browserPresenceLock() });
+    presenceRef.current = presence;
     presence.start();
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
@@ -1165,6 +1167,7 @@ export default function App() {
     return () => {
       clearInterval(timer);
       presence.stop();
+      presenceRef.current = null;
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('online', onBack);
       window.removeEventListener('pageshow', onBack);
@@ -1857,6 +1860,8 @@ export default function App() {
       relaunchKeptRef.current = true;
       const d = currentDraft();
       if (d) void journal.write(d, { force: true });
+      // No working token any more: leave the presence lock to a window that has one.
+      presenceRef.current?.stop();
       setRelaunchKept(true);
       return true;
     });
