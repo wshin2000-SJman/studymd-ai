@@ -92,6 +92,9 @@ pub struct ChatStreamRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub web_search: bool,
+    /// `"voice"` = short spoken answers, web search off. Other values are ignored.
+    #[serde(default)]
+    pub style: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1688,6 +1691,43 @@ pub(crate) fn normalize_messages(msgs: &[ChatMessage]) -> Result<Vec<(String, St
     Ok(out)
 }
 
+pub(crate) fn voice_style_prompt(l: crate::i18n::Lang) -> &'static str {
+    crate::i18n::tr_for(
+        l,
+        "\n\n[음성 대화] 답은 소리로 읽힙니다. 2~4문장으로 짧게, 말하듯이 답하세요. 표·코드·목록 기호·마크다운을 쓰지 마세요. 사용자가 쓴 언어로 답하세요.",
+        "\n\n[Voice chat] Your answer will be read aloud. Answer in 2–4 short spoken sentences. Don't use tables, code, list markers or Markdown. Answer in the language the user used.",
+    )
+}
+
+/// System prompt for chat: base prompt, optional note context, then the voice style (last).
+pub(crate) fn chat_system_prompt(
+    settings_prompt: &str,
+    l: crate::i18n::Lang,
+    note: Option<(Option<&str>, &str)>,
+    style: Option<&str>,
+) -> String {
+    use crate::i18n::Lang;
+    let mut out = crate::i18n::effective_system_prompt(settings_prompt, l);
+    if let Some((title, ctx)) = note {
+        if !ctx.trim().is_empty() {
+            let excerpt: String = ctx.chars().take(8000).collect();
+            let title = title.unwrap_or(crate::i18n::tr_for(l, "현재 노트", "Current note"));
+            out.push_str(&match l {
+                Lang::Ko => format!(
+                    "\n\n[사용자가 현재 보고 있는 마크다운 노트: {title}]\n```markdown\n{excerpt}\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요."
+                ),
+                Lang::En => format!(
+                    "\n\n[Markdown note the user is currently viewing: {title}]\n```markdown\n{excerpt}\n```\nUse this note's context when helpful. Answer in the language the user asked in."
+                ),
+            });
+        }
+    }
+    if style == Some("voice") {
+        out.push_str(voice_style_prompt(l));
+    }
+    out
+}
+
 pub async fn chat_stream(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatStreamRequest>,
@@ -1697,23 +1737,16 @@ pub async fn chat_stream(
         Err(msg) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, msg),
     };
 
-    let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
+    let voice = req.style.as_deref() == Some("voice");
+    let web_search = req.web_search && !voice;
+    let target = match resolve_target(&state, req.model.as_deref(), web_search).await {
         Ok(t) => t,
         Err(r) => return r,
     };
 
     let settings = state.config.load();
-    let mut system_content = crate::i18n::effective_system_prompt(&settings.system_prompt, crate::i18n::current());
-    if let Some(ctx) = req.note_context {
-        if !ctx.trim().is_empty() {
-            let excerpt: String = ctx.chars().take(8000).collect();
-            let title = req.note_title.unwrap_or_else(|| crate::i18n::tr("현재 노트", "Current note").into());
-            system_content.push_str(&crate::tr!(
-                "\n\n[사용자가 현재 보고 있는 마크다운 노트: {title}]\n```markdown\n{excerpt}\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요.",
-                "\n\n[Markdown note the user is currently viewing: {title}]\n```markdown\n{excerpt}\n```\nUse this note's context when helpful. Answer in the language the user asked in."
-            ));
-        }
-    }
+    let note = req.note_context.as_deref().map(|ctx| (req.note_title.as_deref(), ctx));
+    let system_content = chat_system_prompt(&settings.system_prompt, crate::i18n::current(), note, req.style.as_deref());
 
     spawn_sse_stream(state, target, system_content, clean_msgs)
 }
@@ -1776,6 +1809,34 @@ pub async fn followup_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_style_prompt_both_languages() {
+        use crate::i18n::Lang;
+        assert!(voice_style_prompt(Lang::Ko).contains("2~4문장"));
+        assert!(voice_style_prompt(Lang::En).contains("2–4 short"));
+    }
+
+    #[test]
+    fn chat_stream_request_accepts_style() {
+        let r = serde_json::from_str::<ChatStreamRequest>(r#"{"messages":[],"style":"voice"}"#).unwrap();
+        assert_eq!(r.style.as_deref(), Some("voice"));
+        let r = serde_json::from_str::<ChatStreamRequest>(r#"{"messages":[]}"#).unwrap();
+        assert_eq!(r.style, None);
+    }
+
+    #[test]
+    fn voice_style_appended_last() {
+        use crate::i18n::Lang;
+        let base = chat_system_prompt("", Lang::En, Some((Some("T"), "body")), None);
+        assert!(base.contains("[Markdown note the user is currently viewing: T]"));
+        assert!(!base.contains("[Voice chat]"));
+        let v = chat_system_prompt("", Lang::En, Some((Some("T"), "body")), Some("voice"));
+        assert_eq!(v, format!("{base}{}", voice_style_prompt(Lang::En)));
+        assert_eq!(chat_system_prompt("", Lang::En, None, Some("other")), chat_system_prompt("", Lang::En, None, None));
+        let k = chat_system_prompt("", Lang::Ko, None, Some("voice"));
+        assert!(k.ends_with(voice_style_prompt(Lang::Ko)));
+    }
 
     #[test]
     fn followup_prompt_has_language_sentence_in_both_languages() {
