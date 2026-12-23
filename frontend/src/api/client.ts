@@ -15,6 +15,7 @@ import type {
   TrashItem,
   VoiceSettings,
 } from '../types';
+import type { Draft, DraftMeta, DraftStore } from '../utils/drafts.ts';
 
 // Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
 const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
@@ -301,7 +302,7 @@ export async function createNote(name: string, content = '', rootId?: string): P
   });
 }
 
-export type SaveReason = 'plugin' | 'ai';
+export type SaveReason = 'plugin' | 'ai' | 'recover';
 
 /**
  * Saves a note. `baseHash` (or, from older callers, `baseMtime`) is the version we
@@ -364,6 +365,97 @@ export async function deleteNote(notePath: string): Promise<{ moved_to_trash?: b
     { method: 'DELETE' }
   ));
 }
+
+/** A kept unsaved text (`<data_dir>/drafts/` on the server, see utils/drafts.ts). */
+type ServerDraft = { root_id: string; path: string; text: string; base_hash?: string | null; saved_at: number };
+type ServerDraftMeta = Omit<ServerDraft, 'text'>;
+
+function fromServerDraft<T extends ServerDraftMeta>(d: T): DraftMeta & Partial<Pick<Draft, 'text'>> {
+  const out: DraftMeta & Partial<Pick<Draft, 'text'>> = { rootId: d.root_id, path: d.path, savedAt: d.saved_at };
+  if (d.base_hash) out.baseHash = d.base_hash;
+  if (typeof (d as { text?: unknown }).text === 'string') out.text = (d as { text?: string }).text;
+  return out;
+}
+
+function draftBody(d: Draft): string {
+  return JSON.stringify({
+    root_id: d.rootId,
+    path: d.path,
+    text: d.text,
+    saved_at: d.savedAt,
+    ...(d.baseHash ? { base_hash: d.baseHash } : {}),
+  });
+}
+
+function draftQuery(rootId: string, path: string): string {
+  return `root_id=${encodeURIComponent(rootId)}&path=${encodeURIComponent(path)}`;
+}
+
+/** Kept unsaved texts of the notes folder in use (`root_id`), newest first, without text. */
+export async function listDrafts(): Promise<{ rootId: string; drafts: DraftMeta[] }> {
+  const data = await apiJson<{ root_id: string; drafts: ServerDraftMeta[] }>('/api/drafts');
+  return { rootId: data.root_id, drafts: data.drafts.map((d) => fromServerDraft(d)) };
+}
+
+/** One kept unsaved text; null when there is none. */
+export async function getDraft(rootId: string, path: string): Promise<Draft | null> {
+  try {
+    const d = await apiJson<ServerDraft>(`/api/drafts/item?${draftQuery(rootId, path)}`);
+    return fromServerDraft(d) as Draft;
+  } catch (err) {
+    if (getErrorStatus(err) === 404) return null;
+    throw err;
+  }
+}
+
+export async function putDraft(d: Draft): Promise<void> {
+  await apiJson<{ saved: boolean }>('/api/drafts', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: draftBody(d),
+  });
+}
+
+export async function deleteDraft(rootId: string, path: string): Promise<void> {
+  await apiJson<{ deleted: boolean }>(`/api/drafts?${draftQuery(rootId, path)}`, { method: 'DELETE' });
+}
+
+/** Browsers send at most 64 KB of keepalive bodies per page; stay under it. */
+export const KEEPALIVE_MAX_BYTES = 60_000;
+
+/**
+ * The page is closing: sends the draft with a keepalive request that outlives the page.
+ * Uses the session token already in memory (no time to fetch one). False when it can't be
+ * sent (no token yet, or the text is too big for a keepalive request): the IndexedDB copy
+ * must do then.
+ */
+export function putDraftKeepalive(d: Draft): boolean {
+  if (!cachedSessionToken) return false;
+  const body = draftBody(d);
+  if (new TextEncoder().encode(body).length > KEEPALIVE_MAX_BYTES) return false;
+  try {
+    void fetch('/api/drafts', {
+      method: 'PUT',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json', 'X-StudyMD-Token': cachedSessionToken, 'X-MTL-Lang': getLang() },
+      body,
+    }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The server copy of the draft journal. */
+export const serverDraftStore: DraftStore = {
+  put: putDraft,
+  get: getDraft,
+  remove: deleteDraft,
+  async list(rootId) {
+    const { rootId: active, drafts } = await listDrafts();
+    return active === rootId ? drafts : [];
+  },
+};
 
 /** The note's earlier versions, newest first. */
 export async function listHistory(notePath: string): Promise<HistoryVersion[]> {

@@ -35,6 +35,9 @@ import {
   setHistoryWarningHandler,
   snapshotNote,
   type SaveReason,
+  listDrafts,
+  putDraftKeepalive,
+  serverDraftStore,
   listPlugins,
   getPluginConfig,
   setPluginConfig,
@@ -59,6 +62,18 @@ import { AboutModal } from './components/AboutModal';
 import { HistoryModal } from './components/HistoryModal';
 import { TrashModal } from './components/TrashModal';
 import { restoreVersionFlow } from './utils/historyRestore';
+import { DraftRecoveryModal } from './components/DraftRecoveryModal';
+import {
+  DRAFT_INTERVAL_MS,
+  DraftJournal,
+  draftKey,
+  findRecoverable,
+  restoreIntoNote,
+  saveAsNewNote,
+  type Draft,
+  type Recoverable,
+} from './utils/drafts';
+import { idbDraftStore } from './utils/draftStoreIdb';
 import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
@@ -120,6 +135,11 @@ const FALLBACK_SETTINGS: AppSettings = {
 };
 
 type ConflictChoice = 'overwrite' | 'reload' | 'keep' | 'cancel';
+
+/** `dir/name.md` -> `name` (for messages). */
+function noteNameOf(path: string): string {
+  return path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/i, '');
+}
 /** `reason`: a plugin or AI write replacing the note (the server always keeps the old text). */
 type SaveOptions = { force?: boolean; manual?: boolean; reason?: SaveReason };
 
@@ -185,6 +205,17 @@ export default function App() {
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Every save, and every rename/move/delete, runs through this queue one at a time.
   const [saveQueue] = useState(() => new SaveQueue());
+  // Unsaved text journal (S-M6): IndexedDB first, then the server's drafts folder.
+  const [journal] = useState(() => new DraftJournal([idbDraftStore, serverDraftStore], undefined, putDraftKeepalive));
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Drafts waiting for the recovery dialog (the first one is shown). */
+  const [recovery, setRecovery] = useState<Recoverable[]>([]);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  /** The start-up draft check is done; from then on each opened note is checked too. */
+  const recoveryReadyRef = useRef(false);
+  const checkDraftsRef = useRef<(onlyPath?: string) => Promise<void>>(async () => {});
+  /** A save got 404: offer "Save as a new note" for the text on screen. */
+  const [noteGone, setNoteGone] = useState<{ path: string; name: string } | null>(null);
   // Bumped synchronously whenever a different note is shown (rename/move keep it).
   const sessionRef = useRef(0);
   // Text last confirmed on disk for the open note.
@@ -233,6 +264,30 @@ export default function App() {
   const hasUnsavedEdits = useCallback(
     () => Boolean(activeNotePathRef.current) && contentRef.current !== lastSavedBodyRef.current,
     []
+  );
+
+  /** The open note's text as a draft (null without a note or a known notes folder). */
+  const currentDraft = useCallback((): Omit<Draft, 'savedAt'> | null => {
+    const path = activeNotePathRef.current;
+    const rootId = rootIdRef.current;
+    if (!path || !rootId) return null;
+    return { rootId, path, text: contentRef.current, baseHash: baseHashRef.current };
+  }, []);
+
+  /** Journals the open note's text now, if it has unsaved edits. */
+  const journalNow = useCallback(() => {
+    if (!hasUnsavedEdits()) return;
+    const d = currentDraft();
+    if (d) void journal.write(d);
+  }, [currentDraft, hasUnsavedEdits, journal]);
+
+  /** The open note's draft is no longer needed (`path` reached the disk or was resolved). */
+  const dropDraft = useCallback(
+    (path: string): Promise<void> => {
+      const rootId = rootIdRef.current;
+      return rootId ? journal.remove(rootId, path) : Promise.resolve();
+    },
+    [journal]
   );
 
   const showToast = useCallback((message: string) => {
@@ -594,6 +649,12 @@ export default function App() {
           if (!showFolderProblemFrom(err)) await refreshFolderStatus();
         } else showToast(t().loadNoteListFailed((err as Error).message));
       }
+      // Unsaved text from an earlier run (a crash, a closed window, the server gone).
+      try {
+        await checkDraftsRef.current();
+      } finally {
+        recoveryReadyRef.current = true;
+      }
     })();
 
     return () => {
@@ -644,7 +705,11 @@ export default function App() {
           create: (n, text) => createNote(copyNoteName(path, lang, n), text, rootId),
           update: (copy, text, baseHash) => saveNote(copy, text, { baseHash, rootId }),
           isTaken: (err) => getErrorStatus(err) === 409,
-          reload: async () => sessionRef.current === session && loadNoteByPath(path),
+          reload: async () => {
+            if (sessionRef.current !== session) return false;
+            await dropDraft(path); // the text is in the copy now
+            return loadNoteByPath(path);
+          },
         });
         void refreshNotes(false).catch(() => {});
         showToast(t().keptBothToast(copyPath));
@@ -664,7 +729,7 @@ export default function App() {
         return 'failed';
       }
     },
-    [loadNoteByPath, refreshNotes, showToast]
+    [dropDraft, loadNoteByPath, refreshNotes, showToast]
   );
 
   /**
@@ -689,7 +754,11 @@ export default function App() {
             current: () => contentRef.current,
             saved: () => lastSavedBodyRef.current,
             snapshot: (text) => snapshotNote(failedPath, text, rootIdRef.current),
-            reload: () => loadNoteByPath(failedPath),
+            // The text is in the note's history now: its draft is not needed.
+            reload: async () => {
+              await dropDraft(failedPath);
+              return loadNoteByPath(failedPath);
+            },
           });
           if (result === 'failed') showToast(t().notSavedRetryToast);
           return result;
@@ -704,7 +773,7 @@ export default function App() {
       showToast(t().notSavedRetryToast);
       return 'failed';
     },
-    [askConflict, keepBoth, loadNoteByPath, setBlocked, setEditLocked, showToast]
+    [askConflict, dropDraft, keepBoth, loadNoteByPath, setBlocked, setEditLocked, showToast]
   );
 
   /**
@@ -789,6 +858,10 @@ export default function App() {
             if (unansweredSaveRef.current?.path === targetPath) unansweredSaveRef.current = null;
             markSaved(body);
             setSaveErrorCount(0);
+            // The draft is done when this text is all there is; newer typing is journaled
+            // again on the new base, so a later recovery is not taken for a conflict.
+            if (contentRef.current === body) void dropDraft(targetPath);
+            else journalNow();
           }
           void refreshStats();
           return 'saved';
@@ -806,6 +879,8 @@ export default function App() {
       });
 
       if (result !== 'failed') return result;
+      // Keep the text that didn't reach the disk (the server may be gone: IndexedDB too).
+      if (sessionRef.current === session) journalNow();
       const status = getErrorStatus(failure);
       const message = (failure as Error).message || t().unknownError;
 
@@ -826,10 +901,10 @@ export default function App() {
         return 'failed';
       }
       if (status === 404) {
+        // The note is gone: never drop the text; offer to save it as a new note.
         setBlocked(failedPath);
-        showToast(
-          t().noteFileMissing
-        );
+        if (sessionRef.current === session) setNoteGone({ path: failedPath, name: activeNoteNameRef.current });
+        else showToast(t().noteFileMissing);
         return 'failed';
       }
       if (options.manual || saveErrorCountRef.current === 0) {
@@ -843,7 +918,7 @@ export default function App() {
       setSaveErrorCount((c) => c + 1);
       return 'failed';
     },
-    [clearAutoSaveTimer, handleConflict, markSaved, refreshStats, saveQueue, setBlocked, setReadOnly, showFolderProblemFrom, showToast]
+    [clearAutoSaveTimer, dropDraft, handleConflict, journalNow, markSaved, refreshStats, saveQueue, setBlocked, setReadOnly, showFolderProblemFrom, showToast]
   );
   handleSaveNoteRef.current = handleSaveNote;
 
@@ -915,6 +990,40 @@ export default function App() {
     }, delay);
     return clearAutoSaveTimer;
   }, [activeNotePath, isDirty, content, saveErrorCount, autosaveNudge, conflictOpen, handleSaveNote, clearAutoSaveTimer]);
+
+  // Unsaved text journal: every 2 s while the note has unsaved edits (a timer started by the
+  // first edit, not reset by later ones, so steady typing is still kept every 2 s and a big
+  // note is not copied on every key).
+  useEffect(() => {
+    if (!isDirty || !activeNotePath || draftTimerRef.current !== null) return;
+    draftTimerRef.current = setTimeout(() => {
+      draftTimerRef.current = null;
+      // Conflict "Reload"/"Keep both" keep the text themselves while the editor is locked.
+      if (editLockedRef.current) return;
+      journalNow();
+    }, DRAFT_INTERVAL_MS);
+  }, [activeNotePath, content, isDirty, journalNow]);
+
+  // The page is being hidden or closed (also when the computer turns off or the app is
+  // force-quit, at best): keep the text at once, IndexedDB plus a keepalive request.
+  useEffect(() => {
+    const flush = () => {
+      if (!hasUnsavedEdits() || editLockedRef.current) return;
+      const d = currentDraft();
+      if (d) journal.flushNow(d);
+    };
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onHidden);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onHidden);
+      if (draftTimerRef.current !== null) clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    };
+  }, [currentDraft, hasUnsavedEdits, journal]);
 
   // Check in with the server so it knows the window is open; it stops by itself a few
   // minutes after the window is closed (there is no console window to close on Windows).
@@ -1043,6 +1152,176 @@ export default function App() {
     },
     [fetchNoteToShow, hasUnsavedEdits, saveBeforeLeave, showLoadedNote]
   );
+
+  /** Reads a note for the draft check: null when it is gone (404); other errors throw. */
+  const readNoteForDraft = useCallback(async (path: string) => {
+    try {
+      const n = await getNote(path);
+      return { text: toEditorText(n.content), hash: n.hash ?? '' };
+    } catch (err) {
+      if (getErrorStatus(err) === 404) return null;
+      throw err;
+    }
+  }, []);
+
+  /**
+   * Looks for kept unsaved text that differs from the note on disk (all notes of the notes
+   * folder in use, or `onlyPath`) and queues it for the recovery dialog.
+   */
+  const checkDrafts = useCallback(
+    async (onlyPath?: string) => {
+      await journal.idle();
+      let rootId = rootIdRef.current;
+      if (!onlyPath) {
+        try {
+          rootId = (await listDrafts()).rootId;
+        } catch {
+          // the server copy can't be listed now; IndexedDB may still have some
+        }
+      }
+      if (!rootId) return;
+      let found: Recoverable[];
+      try {
+        found = await findRecoverable({
+          rootId,
+          stores: [idbDraftStore, serverDraftStore],
+          readNote: readNoteForDraft,
+          onlyPath,
+        });
+      } catch {
+        return;
+      }
+      if (found.length === 0) return;
+      setRecovery((prev) => {
+        const known = new Set(prev.map((r) => draftKey(r.draft.rootId, r.draft.path)));
+        return [...prev, ...found.filter((r) => !known.has(draftKey(r.draft.rootId, r.draft.path)))];
+      });
+    },
+    [journal, readNoteForDraft]
+  );
+  checkDraftsRef.current = checkDrafts;
+
+  // Opening a note (after the start-up check): is there kept text for it?
+  useEffect(() => {
+    const path = activeNotePathRef.current;
+    if (!recoveryReadyRef.current || !path) return;
+    void checkDrafts(path);
+  }, [noteSessionKey, checkDrafts]);
+
+  const finishRecoveryItem = useCallback((item: Recoverable) => {
+    setRecovery((prev) => prev.filter((r) => r !== item));
+  }, []);
+
+  /** Shows `path` (a restored or new note): reloads it if it is open and untouched. */
+  const showRecoveredNote = useCallback(
+    async (path: string) => {
+      await refreshNotes(false).catch(() => {});
+      if (activeNotePathRef.current === path) {
+        if (!hasUnsavedEdits()) await loadNoteByPath(path);
+      } else {
+        await handleSelectNote(path);
+      }
+    },
+    [handleSelectNote, hasUnsavedEdits, loadNoteByPath, refreshNotes]
+  );
+
+  const handleRecoveryRestore = useCallback(async () => {
+    const item = recovery[0];
+    if (!item) return;
+    setRecoveryBusy(true);
+    try {
+      const { draft } = item;
+      const result = await restoreIntoNote({
+        draft,
+        readNote: readNoteForDraft,
+        // In the save queue, so it never runs between another save's steps. The reason
+        // makes the server keep the replaced text as an earlier version first.
+        save: async (text, baseHash) => {
+          await saveQueue.enqueue(() => saveNote(draft.path, text, { baseHash, rootId: draft.rootId, reason: 'recover' }));
+        },
+        isConflict: (err) => getErrorStatus(err) === 409,
+        isMissing: (err) => getErrorStatus(err) === 404,
+      });
+      if (result === 'restored') {
+        await journal.remove(draft.rootId, draft.path);
+        finishRecoveryItem(item);
+        await showRecoveredNote(draft.path);
+        showToast(t().draftRestored(noteNameOf(draft.path)));
+        return;
+      }
+      // Changed or gone since: say so; only "Save as a new note" and "Discard" stay.
+      const disk = result === 'missing' ? null : await readNoteForDraft(draft.path).catch(() => item.disk);
+      setRecovery((prev) => prev.map((r) => (r === item ? { ...item, disk, changed: true } : r)));
+    } catch (err) {
+      showToast(t().draftActionFailed((err as Error).message || t().unknownError));
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }, [finishRecoveryItem, journal, readNoteForDraft, recovery, saveQueue, showRecoveredNote, showToast]);
+
+  const handleRecoverySaveAsNew = useCallback(async () => {
+    const item = recovery[0];
+    if (!item) return;
+    setRecoveryBusy(true);
+    try {
+      const { draft } = item;
+      const created = await saveAsNewNote({
+        path: draft.path,
+        text: draft.text,
+        lang: getLang(),
+        create: (name, text) => createNote(name, text, draft.rootId),
+        isTaken: (err) => getErrorStatus(err) === 409,
+      });
+      await journal.remove(draft.rootId, draft.path);
+      finishRecoveryItem(item);
+      await showRecoveredNote(created.path);
+      showToast(t().draftSavedAsNew(created.path));
+    } catch (err) {
+      showToast(t().draftActionFailed((err as Error).message || t().unknownError));
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }, [finishRecoveryItem, journal, recovery, showRecoveredNote, showToast]);
+
+  const handleRecoveryDiscard = useCallback(async () => {
+    const item = recovery[0];
+    if (!item || !window.confirm(t().draftDiscardConfirm)) return;
+    setRecoveryBusy(true);
+    try {
+      await journal.remove(item.draft.rootId, item.draft.path);
+      finishRecoveryItem(item);
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }, [finishRecoveryItem, journal, recovery]);
+
+  /** A save got 404: the text on screen goes to a new note next to where the note was. */
+  const handleNoteGoneSaveAsNew = useCallback(async () => {
+    const gone = noteGone;
+    if (!gone) return;
+    setRecoveryBusy(true);
+    setEditLocked(true);
+    try {
+      const rootId = rootIdRef.current;
+      const created = await saveAsNewNote({
+        path: gone.path,
+        text: contentRef.current,
+        lang: getLang(),
+        create: (name, text) => createNote(name, text, rootId),
+        isTaken: (err) => getErrorStatus(err) === 409,
+      });
+      await dropDraft(gone.path);
+      setNoteGone(null);
+      if (activeNotePathRef.current === gone.path) showLoadedNote(created);
+      await refreshNotes(false).catch(() => {});
+      showToast(t().draftSavedAsNew(created.path));
+    } catch (err) {
+      showToast(t().draftActionFailed((err as Error).message || t().unknownError));
+    } finally {
+      setEditLocked(false);
+      setRecoveryBusy(false);
+    }
+  }, [dropDraft, noteGone, refreshNotes, setEditLocked, showLoadedNote, showToast]);
 
   const handleCreateNote = useCallback(
     async (name: string) => {
@@ -1213,6 +1492,8 @@ export default function App() {
       return saveQueue.enqueue(() => withPathOp(oldPath, async () => {
         const renamed = await renameNote(oldPath, target);
         reportChatSave(migrateChatHistory(oldPath, renamed.path), showToast);
+        // A kept draft of the note follows it.
+        if (rootIdRef.current) void journal.rename(rootIdRef.current, oldPath, renamed.path);
         if (unansweredSaveRef.current?.path === oldPath) {
           unansweredSaveRef.current = { ...unansweredSaveRef.current, path: renamed.path };
         }
@@ -1226,7 +1507,7 @@ export default function App() {
         return renamed;
       }));
     },
-    [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, saveQueue, setBlocked, showToast, withPathOp]
+    [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, journal, saveQueue, setBlocked, showToast, withPathOp]
   );
 
   const handleRenameNote = useCallback(
@@ -1936,6 +2217,39 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {recovery.length > 0 && (
+        <DraftRecoveryModal
+          mode="recover"
+          noteName={noteNameOf(recovery[0].draft.path)}
+          savedAt={recovery[0].draft.savedAt}
+          draftText={recovery[0].draft.text}
+          diskText={recovery[0].disk?.text ?? null}
+          changed={recovery[0].changed}
+          more={recovery.length - 1}
+          busy={recoveryBusy}
+          onRestore={() => void handleRecoveryRestore()}
+          onSaveAsNew={() => void handleRecoverySaveAsNew()}
+          onDiscard={() => void handleRecoveryDiscard()}
+          onLater={() => {}}
+        />
+      )}
+
+      {noteGone && recovery.length === 0 && (
+        <DraftRecoveryModal
+          mode="gone"
+          noteName={noteGone.name}
+          draftText=""
+          diskText={null}
+          changed={false}
+          more={0}
+          busy={recoveryBusy}
+          onRestore={() => {}}
+          onSaveAsNew={() => void handleNoteGoneSaveAsNew()}
+          onDiscard={() => {}}
+          onLater={() => setNoteGone(null)}
+        />
       )}
 
       {serverGone && (
