@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::config::{atomic_write_bytes, file_error_text};
 use crate::llm::err_resp;
-use crate::notes::{blocking, get_notes_root, root_id, MAX_NOTE_BYTES};
+use crate::notes::{blocking, notes_root, root_id, MAX_NOTE_BYTES};
 use crate::AppState;
 
 pub const DRAFTS_DIR: &str = "drafts";
@@ -277,7 +277,7 @@ pub fn cleanup(data_dir: &Path) {
 }
 
 pub async fn list_drafts(State(state): State<Arc<AppState>>) -> Response {
-    let root = root_id(&get_notes_root(&state));
+    let root = root_id(&notes_root(&state).await);
     let data_dir = state.config.data_dir.clone();
     blocking(move || {
         let drafts = list_for(&data_dir, &root);

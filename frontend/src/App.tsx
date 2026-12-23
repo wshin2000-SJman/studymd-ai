@@ -85,6 +85,7 @@ import {
   stableToc,
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
+import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import {
@@ -449,7 +450,7 @@ export default function App() {
   );
 
   /** `text` is now on disk: the note is clean if the editor still shows it. */
-  // Bumped 1.5 s after a save finishes, so backlink counts pick up new [[links]] (one fetch per pause).
+  // Bumped 5 s after the last save, so backlink counts pick up new [[links]] (one fetch per pause, S-L3).
   const [savedTick, setSavedTick] = useState(0);
   const savedTickTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -465,7 +466,7 @@ export default function App() {
       savedTickTimerRef.current = window.setTimeout(() => {
         savedTickTimerRef.current = null;
         setSavedTick((n) => n + 1);
-      }, 1500);
+      }, LINKS_REFRESH_DEBOUNCE_MS);
     },
     [clearDirtyCheck]
   );
@@ -618,6 +619,9 @@ export default function App() {
       // ignore non-critical stats refresh errors
     }
   }, []);
+  // After saves the stats wait for a 30 s pause: each refresh walks every note (S-L3).
+  const statsAfterSave = useRef(new Debouncer(STATS_REFRESH_DEBOUNCE_MS));
+  useEffect(() => () => statsAfterSave.current.cancel(), []);
 
   const fetchNoteList = useCallback(async () => {
     const info = await listNotesInfo();
@@ -899,7 +903,7 @@ export default function App() {
             const cur = currentDraft();
             if (cur) void journal.afterSave(cur, body);
           }
-          void refreshStats();
+          statsAfterSave.current.schedule(() => void refreshStats());
           return 'saved';
         } catch (err) {
           failure = err;

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::config::{atomic_write_bytes, file_error_text};
 use crate::llm::err_resp;
 use crate::notes::{
-    blocking, get_notes_root, notes_root_for_write, rename_no_replace, resolve_existing_folder_path,
+    blocking, notes_root, notes_root_writable, rename_no_replace, resolve_existing_folder_path,
     resolve_existing_note_path, TRASH_DIR,
 };
 use crate::AppState;
@@ -454,12 +454,12 @@ pub(crate) fn empty_at(root: &Path, ids: &[String]) -> Response {
 }
 
 pub async fn list_trash(State(state): State<Arc<AppState>>) -> Response {
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     blocking(move || Json(serde_json::json!({ "items": list_items(&root) })).into_response()).await
 }
 
 pub async fn restore_item(State(state): State<Arc<AppState>>, Json(req): Json<TrashIdRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -467,7 +467,7 @@ pub async fn restore_item(State(state): State<Arc<AppState>>, Json(req): Json<Tr
 }
 
 pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<TrashIdRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -475,7 +475,7 @@ pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<Tra
 }
 
 pub async fn empty_trash(State(state): State<Arc<AppState>>, Json(req): Json<EmptyRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
