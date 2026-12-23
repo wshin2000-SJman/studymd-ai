@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
-use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KNOWN_PROVIDERS, WEB_SEARCH_PROVIDERS};
+use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KEY_SLOTS, KNOWN_PROVIDERS, VOICE_ENGINES, WEB_SEARCH_PROVIDERS};
 use crate::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,6 +92,9 @@ pub struct ChatStreamRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub web_search: bool,
+    /// `"voice"` = short spoken answers, web search off. Other values are ignored.
+    #[serde(default)]
+    pub style: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,7 +247,7 @@ pub(crate) fn check_base_policy(
 }
 
 #[derive(Debug, Clone)]
-pub struct ValidatedBase {
+pub(crate) struct ValidatedBase {
     pub url: String,
     /// Host name to pin to `addrs` (None for IP literals).
     domain: Option<String>,
@@ -322,7 +325,7 @@ async fn with_dns_timeout<T>(
         .unwrap_or_else(|_| Err(err_resp(StatusCode::BAD_REQUEST, dns_timeout_msg())))
 }
 
-async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
+pub(crate) async fn validate_base_async(raw: String, allow_private: bool) -> Result<ValidatedBase, Response> {
     with_dns_timeout(DNS_TIMEOUT, async move {
         tokio::task::spawn_blocking(move || validate_api_base(&raw, allow_private))
             .await
@@ -334,7 +337,7 @@ async fn validate_base_async(raw: String, allow_private: bool) -> Result<Validat
 
 /// HTTP client that can only connect to the addresses checked during validation
 /// (prevents DNS rebinding between the check and the request).
-fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
+pub(crate) fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
@@ -425,11 +428,35 @@ pub async fn update_settings(
         settings.system_prompt = prompt;
     }
 
+    let mut voice_base_changed = false;
+    if let Some(mut v) = req.voice {
+        v.engine = v.engine.trim().to_lowercase();
+        if !VOICE_ENGINES.contains(&v.engine.as_str()) {
+            return err_resp(StatusCode::BAD_REQUEST, crate::i18n::tr("지원하지 않는 음성 엔진입니다.", "That voice engine isn't supported."));
+        }
+        v.speed = if v.speed.is_finite() { v.speed.clamp(0.5, 2.0) } else { 1.0 };
+        v.voice = v.voice.trim().to_string();
+        v.stt_model = v.stt_model.trim().to_string();
+        v.tts_model = v.tts_model.trim().to_string();
+        let raw = v.local_base.trim().trim_end_matches('/').to_string();
+        v.local_base = if raw.is_empty() {
+            String::new()
+        } else {
+            match validate_base_async(raw, true).await {
+                Ok(b) => b.url,
+                Err(r) => return r,
+            }
+        };
+        voice_base_changed = same_base_key(&v.local_base) != same_base_key(&settings.voice.local_base);
+        settings.voice = v;
+    }
+
     let mut new_custom_key = false;
+    let mut new_voice_key = false;
     if let Some(keys) = req.api_keys {
         for (k, v) in keys {
             let k = k.trim().to_lowercase();
-            if !KNOWN_PROVIDERS.contains(&k.as_str()) {
+            if !KNOWN_PROVIDERS.contains(&k.as_str()) && !KEY_SLOTS.contains(&k.as_str()) {
                 continue;
             }
             let existing = settings.api_keys.get(&k).cloned().unwrap_or_default();
@@ -440,6 +467,9 @@ pub async fn update_settings(
             if k == "custom" && !v.is_empty() {
                 new_custom_key = true;
             }
+            if k == "voice_local" && !v.is_empty() {
+                new_voice_key = true;
+            }
             settings.api_keys.insert(k, v);
         }
     }
@@ -449,6 +479,10 @@ pub async fn update_settings(
     // Never send an old custom key to a new, different server.
     if custom_base_changed && !new_custom_key {
         settings.api_keys.insert("custom".into(), String::new());
+    }
+    // Same rule for the local voice server key.
+    if voice_base_changed && !new_voice_key {
+        settings.api_keys.insert("voice_local".into(), String::new());
     }
 
     // Saving waits for the disk (and on Windows for icacls): keep it off the async runtime.
@@ -515,7 +549,7 @@ fn map_http_error(status: u16) -> String {
     }
 }
 
-async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8> {
+pub(crate) async fn read_body_limited(mut resp: reqwest::Response, limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     while out.len() < limit {
         match resp.chunk().await {
@@ -593,7 +627,7 @@ async fn read_error_detail(resp: reqwest::Response) -> Option<String> {
 }
 
 /// Friendly Korean message plus a short excerpt of what the provider said.
-async fn http_error_message(resp: reqwest::Response) -> String {
+pub(crate) async fn http_error_message(resp: reqwest::Response) -> String {
     let base = map_http_error(resp.status().as_u16());
     match read_error_detail(resp).await {
         Some(detail) => crate::tr!("{base}\n(AI 서버 메시지: {detail})", "{base}\n(AI server message: {detail})"),
@@ -1657,6 +1691,53 @@ pub(crate) fn normalize_messages(msgs: &[ChatMessage]) -> Result<Vec<(String, St
     Ok(out)
 }
 
+/// A base address compared without spaces or trailing `/` (a hand-edited `http://x/` is the same server as `http://x`).
+fn same_base_key(base: &str) -> &str {
+    base.trim().trim_end_matches('/')
+}
+
+/// Voice chat never uses web search (answers are short and spoken).
+pub(crate) fn effective_web_search(requested: bool, style: Option<&str>) -> bool {
+    requested && style != Some("voice")
+}
+
+pub(crate) fn voice_style_prompt(l: crate::i18n::Lang) -> &'static str {
+    crate::i18n::tr_for(
+        l,
+        "\n\n[음성 대화] 답은 소리로 읽힙니다. 2~4문장으로 짧게, 말하듯이 답하세요. 표·코드·목록 기호·마크다운을 쓰지 마세요. 사용자가 쓴 언어로 답하세요.",
+        "\n\n[Voice chat] Your answer will be read aloud. Answer in 2–4 short spoken sentences. Don't use tables, code, list markers or Markdown. Answer in the language the user used.",
+    )
+}
+
+/// System prompt for chat: base prompt, optional note context, then the voice style (last).
+pub(crate) fn chat_system_prompt(
+    settings_prompt: &str,
+    l: crate::i18n::Lang,
+    note: Option<(Option<&str>, &str)>,
+    style: Option<&str>,
+) -> String {
+    use crate::i18n::Lang;
+    let mut out = crate::i18n::effective_system_prompt(settings_prompt, l);
+    if let Some((title, ctx)) = note {
+        if !ctx.trim().is_empty() {
+            let excerpt: String = ctx.chars().take(8000).collect();
+            let title = title.unwrap_or(crate::i18n::tr_for(l, "현재 노트", "Current note"));
+            out.push_str(&match l {
+                Lang::Ko => format!(
+                    "\n\n[사용자가 현재 보고 있는 마크다운 노트: {title}]\n```markdown\n{excerpt}\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요."
+                ),
+                Lang::En => format!(
+                    "\n\n[Markdown note the user is currently viewing: {title}]\n```markdown\n{excerpt}\n```\nUse this note's context when helpful. Answer in the language the user asked in."
+                ),
+            });
+        }
+    }
+    if style == Some("voice") {
+        out.push_str(voice_style_prompt(l));
+    }
+    out
+}
+
 pub async fn chat_stream(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatStreamRequest>,
@@ -1666,23 +1747,15 @@ pub async fn chat_stream(
         Err(msg) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, msg),
     };
 
-    let target = match resolve_target(&state, req.model.as_deref(), req.web_search).await {
+    let web_search = effective_web_search(req.web_search, req.style.as_deref());
+    let target = match resolve_target(&state, req.model.as_deref(), web_search).await {
         Ok(t) => t,
         Err(r) => return r,
     };
 
     let settings = state.config.load();
-    let mut system_content = crate::i18n::effective_system_prompt(&settings.system_prompt, crate::i18n::current());
-    if let Some(ctx) = req.note_context {
-        if !ctx.trim().is_empty() {
-            let excerpt: String = ctx.chars().take(8000).collect();
-            let title = req.note_title.unwrap_or_else(|| crate::i18n::tr("현재 노트", "Current note").into());
-            system_content.push_str(&crate::tr!(
-                "\n\n[사용자가 현재 보고 있는 마크다운 노트: {title}]\n```markdown\n{excerpt}\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요.",
-                "\n\n[Markdown note the user is currently viewing: {title}]\n```markdown\n{excerpt}\n```\nUse this note's context when helpful. Answer in the language the user asked in."
-            ));
-        }
-    }
+    let note = req.note_context.as_deref().map(|ctx| (req.note_title.as_deref(), ctx));
+    let system_content = chat_system_prompt(&settings.system_prompt, crate::i18n::current(), note, req.style.as_deref());
 
     spawn_sse_stream(state, target, system_content, clean_msgs)
 }
@@ -1745,6 +1818,71 @@ pub async fn followup_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_style_prompt_both_languages() {
+        use crate::i18n::Lang;
+        assert!(voice_style_prompt(Lang::Ko).contains("2~4문장"));
+        assert!(voice_style_prompt(Lang::En).contains("2–4 short"));
+    }
+
+    #[test]
+    fn chat_stream_request_accepts_style() {
+        let r = serde_json::from_str::<ChatStreamRequest>(r#"{"messages":[],"style":"voice"}"#).unwrap();
+        assert_eq!(r.style.as_deref(), Some("voice"));
+        let r = serde_json::from_str::<ChatStreamRequest>(r#"{"messages":[]}"#).unwrap();
+        assert_eq!(r.style, None);
+    }
+
+    #[test]
+    fn voice_style_appended_last() {
+        use crate::i18n::Lang;
+        let base = chat_system_prompt("", Lang::En, Some((Some("T"), "body")), None);
+        assert!(base.contains("[Markdown note the user is currently viewing: T]"));
+        assert!(!base.contains("[Voice chat]"));
+        let v = chat_system_prompt("", Lang::En, Some((Some("T"), "body")), Some("voice"));
+        assert_eq!(v, format!("{base}{}", voice_style_prompt(Lang::En)));
+        assert_eq!(chat_system_prompt("", Lang::En, None, Some("other")), chat_system_prompt("", Lang::En, None, None));
+        let k = chat_system_prompt("", Lang::Ko, None, Some("voice"));
+        assert!(k.ends_with(voice_style_prompt(Lang::Ko)));
+    }
+
+    #[test]
+    fn chat_system_prompt_golden_without_style() {
+        use crate::i18n::Lang;
+        assert_eq!(chat_system_prompt("SP", Lang::Ko, None, None), "SP");
+        assert_eq!(chat_system_prompt("SP", Lang::En, None, None), "SP");
+        assert_eq!(
+            chat_system_prompt("SP", Lang::Ko, Some((Some("T"), "body")), None),
+            "SP\n\n[사용자가 현재 보고 있는 마크다운 노트: T]\n```markdown\nbody\n```\n필요 시 이 노트의 맥락을 참고하여 답변해 주세요. 사용자가 질문한 언어로 답해 주세요."
+        );
+        assert_eq!(
+            chat_system_prompt("SP", Lang::En, Some((Some("T"), "body")), None),
+            "SP\n\n[Markdown note the user is currently viewing: T]\n```markdown\nbody\n```\nUse this note's context when helpful. Answer in the language the user asked in."
+        );
+        // No title: the default label; blank note: nothing added.
+        assert!(chat_system_prompt("SP", Lang::Ko, Some((None, "b")), None).contains("[사용자가 현재 보고 있는 마크다운 노트: 현재 노트]"));
+        assert!(chat_system_prompt("SP", Lang::En, Some((None, "b")), None).contains("[Markdown note the user is currently viewing: Current note]"));
+        assert_eq!(chat_system_prompt("SP", Lang::En, Some((Some("T"), "  ")), None), "SP");
+        // Empty saved prompt: the built-in default.
+        assert_eq!(chat_system_prompt("", Lang::En, None, None), crate::i18n::effective_system_prompt("", Lang::En));
+    }
+
+    #[test]
+    fn voice_turns_web_search_off() {
+        assert!(effective_web_search(true, None));
+        assert!(effective_web_search(true, Some("other")));
+        assert!(!effective_web_search(true, Some("voice")));
+        assert!(!effective_web_search(false, None));
+        assert!(!effective_web_search(false, Some("voice")));
+    }
+
+    #[test]
+    fn base_key_ignores_spaces_and_trailing_slash() {
+        assert_eq!(same_base_key(" http://x:9000/ "), same_base_key("http://x:9000"));
+        assert_eq!(same_base_key("http://x//"), "http://x");
+        assert_ne!(same_base_key("http://x:9000"), same_base_key("http://x:9001"));
+    }
 
     #[test]
     fn followup_prompt_has_language_sentence_in_both_languages() {

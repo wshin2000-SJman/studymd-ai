@@ -2,6 +2,7 @@
 // and stops by itself a few minutes after its window is closed.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod audio;
 mod config;
 mod i18n;
 mod links;
@@ -34,10 +35,11 @@ use crate::config::{atomic_write_bytes, cleanup_stale_temp_files, ConfigManager}
 use crate::notes::StatsCache;
 
 const CSP_HEADER: &str = "default-src 'self'; \
-    script-src 'self'; \
+    script-src 'self' 'wasm-unsafe-eval'; \
     style-src 'self' 'unsafe-inline'; \
     font-src 'self' data:; \
     img-src 'self' data: blob:; \
+    media-src 'self' blob:; \
     connect-src 'self'; \
     object-src 'none'; \
     base-uri 'self'; \
@@ -696,6 +698,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/session", get(get_session))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
         .route("/api/models/fetch", post(llm::fetch_live_models))
+        .route("/api/audio/transcribe", post(audio::transcribe))
+        .route("/api/audio/speak", post(audio::speak))
         .route("/api/chat/stream", post(llm::chat_stream))
         .route("/api/chat/followup/stream", post(llm::followup_stream))
         .route("/api/plugins", get(plugins::list_plugins))
@@ -1397,5 +1401,268 @@ mod tests {
         assert_eq!(content_type_for("a.wasm"), "application/wasm");
         assert_eq!(content_type_for("m.onnx"), "application/octet-stream");
         assert_eq!(content_type_for("a.mjs"), "text/javascript");
+    }
+
+    async fn put_settings(t: &TmpDir, body: &str) -> Response {
+        send(t, json_req(Method::PUT, "/api/settings", body)).await
+    }
+
+    #[tokio::test]
+    async fn voice_settings_update_and_key_reset() {
+        let t = TmpDir::new();
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"local","voice":"","speed":1.0,"local_base":"http://127.0.0.1:9000","stt_model":"","tts_model":"","barge_in":true},"api_keys":{"voice_local":"k1-secret-value"}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["voice"]["engine"], "local");
+        assert_eq!(v["voice"]["local_base"], "http://127.0.0.1:9000");
+        assert_eq!(v["has_api_keys"]["voice_local"], true);
+        assert_ne!(v["api_keys_masked"]["voice_local"], "k1-secret-value");
+        assert_ne!(v["api_keys_masked"]["voice_local"], "");
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"local","voice":"","speed":1.0,"local_base":"http://127.0.0.1:9001","stt_model":"","tts_model":"","barge_in":true}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["voice_local"], false);
+    }
+
+    #[tokio::test]
+    async fn voice_key_kept_when_only_trailing_slash_differs() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let mut s = t_settings(&t);
+        s.voice.engine = "local".into();
+        // Hand-edited settings.json with a trailing slash.
+        s.voice.local_base = "http://127.0.0.1:9000/".into();
+        s.api_keys.insert("voice_local".into(), "k1-secret-value".into());
+        t_save(&t, &s);
+        use_voice(&t, "local", "http://127.0.0.1:9000").await;
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["voice_local"], true);
+    }
+
+    #[tokio::test]
+    async fn voice_local_base_invalid_is_400_and_empty_is_ok() {
+        let t = TmpDir::new();
+        let body = |base: &str| {
+            format!(
+                r#"{{"voice":{{"engine":"local","voice":"","speed":1.0,"local_base":"{base}","stt_model":"","tts_model":"","barge_in":true}}}}"#
+            )
+        };
+        assert_eq!(put_settings(&t, &body("ftp://x")).await.status(), StatusCode::BAD_REQUEST);
+        use_voice(&t, "local", "http://127.0.0.1:9000").await;
+        let resp = put_settings(&t, &body("")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["voice"]["local_base"], "");
+    }
+
+    #[tokio::test]
+    async fn speak_bad_json_is_400_when_plugin_on() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, _seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        let r = send(&t, json_req(Method::POST, "/api/audio/speak", "not json")).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn voice_engine_rejects_unknown() {
+        let t = TmpDir::new();
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"azure","voice":"","speed":1.0,"local_base":"","stt_model":"","tts_model":"","barge_in":true}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn voice_speed_clamped() {
+        let t = TmpDir::new();
+        let resp = put_settings(
+            &t,
+            r#"{"voice":{"engine":"openai","voice":"","speed":5.0,"local_base":"","stt_model":"","tts_model":"","barge_in":true}}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["voice"]["speed"], 2.0);
+    }
+
+    // --- voice relay ---
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+    /// Fake OpenAI-compatible server: records (path, content-type, body) and replies per path.
+    async fn fake_upstream() -> (String, Seen) {
+        let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = Arc::clone(&seen);
+        let app = Router::new().fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let rec = Arc::clone(&rec);
+            async move {
+                let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                rec.lock().unwrap().push((uri.path().to_string(), ct, body.to_vec()));
+                if uri.path().ends_with("/transcriptions") {
+                    Response::new(Body::from(r#"{"text":"안녕"}"#))
+                } else {
+                    Response::new(Body::from("ID3"))
+                }
+            }
+        })
+        .layer(DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    async fn use_voice(t: &TmpDir, engine: &str, base: &str) {
+        let body = format!(
+            r#"{{"voice":{{"engine":"{engine}","voice":"","speed":1.0,"local_base":"{base}","stt_model":"","tts_model":"","barge_in":true}}}}"#
+        );
+        assert_eq!(put_settings(t, &body).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn transcribe_requires_wav_content_type_after_gate() {
+        let t = TmpDir::new();
+        let no_ct = || authed(Method::POST, "/api/audio/transcribe");
+        // plugin off: 404 even with a wrong type
+        let r = send(&t, no_ct().header(header::CONTENT_TYPE, "text/plain").body(Body::from("x")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, _seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        let r = send(&t, no_ct().header(header::CONTENT_TYPE, "text/plain").body(Body::from("x")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let r = send(&t, no_ct().body(Body::from("x")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        for ct in ["audio/wav; codecs=1", "audio/x-wav"] {
+            let r = send(&t, no_ct().header(header::CONTENT_TYPE, ct).body(Body::from("x")).unwrap()).await;
+            assert_eq!(r.status(), StatusCode::OK, "{ct}");
+        }
+    }
+
+    fn wav_req(len: usize) -> axum::http::Request<Body> {
+        authed(Method::POST, "/api/audio/transcribe")
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .body(Body::from(vec![7u8; len]))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn audio_routes_404_when_plugin_off() {
+        let t = TmpDir::new();
+        assert_eq!(send(&t, wav_req(10)).await.status(), StatusCode::NOT_FOUND);
+        let r = send(&t, json_req(Method::POST, "/api/audio/speak", r#"{"text":"hi"}"#)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // Bad body and no content type: still 404 (the gate comes first).
+        let r = send(&t, authed(Method::POST, "/api/audio/speak").body(Body::from("not json")).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn transcribe_relays_multipart_and_returns_text() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        let r = send(&t, wav_req(100)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await, serde_json::json!({"text":"안녕"}));
+        let seen = seen.lock().unwrap();
+        let (path, ct, body) = &seen[0];
+        assert_eq!(path, "/v1/audio/transcriptions");
+        assert!(ct.starts_with("multipart/form-data; boundary="), "{ct}");
+        let has = |n: &[u8]| body.windows(n.len()).any(|w| w == n);
+        assert!(has(b"name=\"model\""));
+        assert!(has(&[7u8; 100]));
+    }
+
+    #[tokio::test]
+    async fn transcribe_rejects_over_4mb() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, _seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        assert_eq!(send(&t, wav_req(4 * 1024 * 1024 + 1)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(send(&t, wav_req(4 * 1024 * 1024)).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn speak_relays_and_sets_content_type() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, seen) = fake_upstream().await;
+        use_voice(&t, "local", &format!("{base}/v1")).await;
+        let r = send(&t, json_req(Method::POST, "/api/audio/speak", r#"{"text":"hello"}"#)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "audio/mpeg");
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&bytes[..], b"ID3");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, "/v1/audio/speech");
+        let sent: serde_json::Value = serde_json::from_slice(&seen[0].2).unwrap();
+        assert_eq!(sent["input"], "hello");
+        assert_eq!(sent["response_format"], "mp3");
+    }
+
+    #[tokio::test]
+    async fn speak_rejects_empty_and_long_text() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let (base, _seen) = fake_upstream().await;
+        use_voice(&t, "local", &base).await;
+        for text in [String::new(), "가".repeat(1001)] {
+            let body = serde_json::json!({ "text": text }).to_string();
+            let r = send(&t, json_req(Method::POST, "/api/audio/speak", &body)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_key_is_400() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        use_voice(&t, "openai", "").await;
+        let r = send(&t, wav_req(10)).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(!body_json(r).await["detail"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bad_engine_and_bad_names_are_400() {
+        let t = TmpDir::new();
+        install_fixture(&t, "mtl-voice-chat");
+        let mut s = t_settings(&t);
+        s.voice.engine = "bogus".into();
+        t_save(&t, &s);
+        assert_eq!(send(&t, wav_req(10)).await.status(), StatusCode::BAD_REQUEST);
+        let (base, _seen) = fake_upstream().await;
+        s.voice.engine = "local".into();
+        s.voice.local_base = base;
+        s.voice.stt_model = "a\"\r\nX: y".into();
+        t_save(&t, &s);
+        assert_eq!(send(&t, wav_req(10)).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn t_settings(t: &TmpDir) -> crate::config::AppSettings {
+        ConfigManager::for_test(&t.0).load()
+    }
+
+    fn t_save(t: &TmpDir, s: &crate::config::AppSettings) {
+        ConfigManager::for_test(&t.0).save(s).unwrap();
+    }
+
+    #[test]
+    fn csp_allows_wasm_and_blob_media() {
+        assert!(CSP_HEADER.contains("'wasm-unsafe-eval'"));
+        assert!(CSP_HEADER.contains("media-src 'self' blob:"));
     }
 }

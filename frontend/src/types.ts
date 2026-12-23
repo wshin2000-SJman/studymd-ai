@@ -14,6 +14,17 @@ export interface NoteContent {
   mtime?: number;
 }
 
+/** Voice chat settings (snake_case, as the server stores them). */
+export interface VoiceSettings {
+  engine: string;
+  voice: string;
+  speed: number;
+  local_base: string;
+  stt_model: string;
+  tts_model: string;
+  barge_in: boolean;
+}
+
 export interface AppSettings {
   provider: string;
   model: string;
@@ -34,6 +45,8 @@ export interface AppSettings {
   paid_only_models?: string[];
   /** Backup file name, sent once after the server reset a corrupt settings.json. */
   settings_reset_backup?: string;
+  /** Voice chat settings (newer servers). */
+  voice?: VoiceSettings;
 }
 
 export interface ChatMessage {

@@ -1,16 +1,37 @@
 // What the app hands to each web plugin's `activate(host)`.
 // Plugins run in this page with full access; this object is the supported, stable surface.
 import { getLang, subscribe } from '../i18n/index.ts';
-import type { InstalledPlugin } from '../types.ts';
+import type { InstalledPlugin, NoteContent, VoiceSettings } from '../types.ts';
 import { loadIncludeNote } from '../utils/chatPrefs.ts';
+
+/** Calls plugins may make (they cannot reach /api themselves: every request needs the session token). */
+export interface HostApi {
+  createNote(name: string, content: string): Promise<NoteContent>;
+  saveNote(path: string, content: string, baseMtime: number): Promise<NoteContent>;
+  streamChat(
+    params: { messages: { role: 'user' | 'assistant'; content: string }[]; style?: 'voice' },
+    cb: { onDelta(s: string): void; onDone(): void; onError(e: string): void },
+    signal?: AbortSignal
+  ): Promise<void>;
+  transcribe(wav: Blob, signal?: AbortSignal): Promise<string>;
+  speak(text: string, signal?: AbortSignal): Promise<Blob>;
+  getVoiceSettings(): Promise<{ voice: VoiceSettings; hasLocalKey: boolean; hasKey: Record<string, boolean> }>;
+  /** Always sends the whole block (the server resets omitted fields). */
+  setVoiceSettings(voice: VoiceSettings, localKey?: string): Promise<void>;
+}
 
 export interface MtlHost {
   appVersion: string;
   lang(): 'ko' | 'en';
   /** Called after the UI language changes; returns an unsubscribe function. */
   onLangChange(cb: () => void): () => void;
-  /** topBar: next to the note toolbar buttons. overlay: fixed layer over the whole page. */
-  slots: { topBar: HTMLElement; overlay: HTMLElement };
+  /** topBar: next to the note toolbar buttons. header: the app's top header, always visible. overlay: fixed layer over the whole page. */
+  slots: { topBar: HTMLElement; overlay: HTMLElement; header: HTMLElement };
+  /** Opens a note like the note list does (saves pending edits first). */
+  openNote(path: string): Promise<void>;
+  /** Reloads the note list. */
+  refreshNotes(): Promise<void>;
+  api: HostApi;
   notify(message: string): void;
   currentNote(): { path: string; name: string } | null;
   /** The chat panel's "현재 노트 내용 참고" checkbox. */
@@ -22,6 +43,9 @@ export interface MtlHost {
 export interface HostDeps {
   appVersion: string;
   slots: MtlHost['slots'];
+  openNote(path: string): Promise<void>;
+  refreshNotes(): Promise<void>;
+  api: HostApi;
   notify(m: string): void;
   currentNote(): { path: string; name: string } | null;
   getConfig(id: string): Promise<unknown>;
@@ -34,6 +58,9 @@ export function createHost(pluginId: string, deps: HostDeps): MtlHost {
     lang: getLang,
     onLangChange: subscribe,
     slots: deps.slots,
+    openNote: deps.openNote,
+    refreshNotes: deps.refreshNotes,
+    api: deps.api,
     notify: deps.notify,
     currentNote: deps.currentNote,
     includeNoteInChat: loadIncludeNote,

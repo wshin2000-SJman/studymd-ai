@@ -1,7 +1,7 @@
 // Packs one plugin folder into <id>-<version>.zip (manifest.json + web/**) and prints
 // { id, version, file, size, sha256, entry } as JSON. `entry` is the catalog entry without `url`.
 // CLI: node scripts/plugins/pack-plugin.mjs <pluginDir> <outDir>
-// If the folder has package.json, `npm ci && npm run build` runs first (its build writes web/).
+// If the folder has package.json, `npm ci --ignore-scripts && npm run build` runs first (its build writes web/).
 // No dependencies: the zip is written by hand (deflate from node:zlib).
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -86,7 +86,7 @@ function walk(dir) {
 
 export function packPlugin(pluginDir, outDir) {
   if (existsSync(join(pluginDir, 'package.json'))) {
-    execSync('npm ci && npm run build', { cwd: pluginDir, stdio: 'inherit' });
+    execSync('npm ci --ignore-scripts && npm run build', { cwd: pluginDir, stdio: 'inherit' });
   }
   const manifest = JSON.parse(readFileSync(join(pluginDir, 'manifest.json'), 'utf8'));
   if (!/^[a-z0-9-]+$/.test(manifest.id ?? '')) throw new Error(`bad id ${manifest.id}`);

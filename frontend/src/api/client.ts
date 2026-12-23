@@ -9,6 +9,7 @@ import type {
   NoteSummary,
   PluginList,
   SearchMatch,
+  VoiceSettings,
 } from '../types';
 
 // Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
@@ -280,11 +281,39 @@ export async function updateSettings(payload: {
   notes_dir?: string;
   system_prompt?: string;
   free_keys?: Record<string, boolean>;
+  voice?: VoiceSettings;
 }): Promise<AppSettings> {
   return apiJson<AppSettings>('/api/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+}
+
+/** Longer than the server's 60 s upstream timeout (audio.rs UPSTREAM_TIMEOUT), so its own message reaches the user. */
+export const AUDIO_TIMEOUT_MS = 70_000;
+
+/** Speech to text: a WAV recording in, the recognised text out. */
+export async function transcribeAudio(wav: Blob, signal?: AbortSignal): Promise<string> {
+  const data = await apiJson<{ text?: string }>(
+    '/api/audio/transcribe',
+    { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav, signal },
+    AUDIO_TIMEOUT_MS
+  );
+  return typeof data.text === 'string' ? data.text : '';
+}
+
+/** Text to speech: the audio bytes (audio/mpeg or audio/wav). */
+export async function speakText(text: string, signal?: AbortSignal): Promise<Blob> {
+  return withTimeout(signal, AUDIO_TIMEOUT_MS, async (sig) => {
+    const res = await apiFetch('/api/audio/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+      signal: sig,
+    });
+    if (!res.ok) throw new ApiError(await errorDetail(res), res.status);
+    return res.blob();
   });
 }
 
@@ -484,6 +513,8 @@ export async function streamChat(
     note_context?: string;
     model?: string;
     web_search?: boolean;
+    /** 'voice' = short spoken-style answers. */
+    style?: 'voice';
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal
