@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import type { Draft, DraftMeta, DraftStore } from '../utils/drafts.ts';
 import type { ClientLogEntry } from '../utils/clientLog.ts';
+import type { UiEntry } from '../utils/uiState.ts';
 import { browserEnv, forgetToken, obtainToken } from './session.ts';
 
 // Cap on the unfinished SSE text, counted in UTF-16 chars (string length), not bytes.
@@ -262,16 +263,47 @@ export async function createFolder(path: string): Promise<{ path: string; create
 }
 
 export async function deleteFolder(folderPath: string, recursive = false): Promise<{ moved_to_trash?: boolean }> {
-  const encoded = encodeURIComponent(folderPath).replace(/%2F/g, '/');
-  const qs = recursive ? '?recursive=true' : '';
-  return apiJson<{ moved_to_trash?: boolean }>(`/api/notes/folders/${encoded}${qs}`, {
+  const qs = recursive ? '&recursive=true' : '';
+  return apiJson<{ moved_to_trash?: boolean }>(`/api/notes/folders?path=${encodeURIComponent(folderPath)}${qs}`, {
     method: 'DELETE',
   }, PATH_OP_TIMEOUT_MS);
 }
 
+/** Chat history and UI preferences kept on the server (S-M4, `utils/uiState.ts`). */
+export async function getUiState(): Promise<Record<string, UiEntry>> {
+  const data = await apiJson<{ entries?: Record<string, UiEntry> }>('/api/ui-state', { cache: 'no-store' });
+  return data.entries ?? {};
+}
+
+export async function putUiState(entries: Record<string, UiEntry>, keepalive = false): Promise<Record<string, UiEntry>> {
+  const data = await apiJson<{ newer?: Record<string, UiEntry> }>('/api/ui-state', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entries }),
+    keepalive,
+  });
+  return data.newer ?? {};
+}
+
+/**
+ * The presence stream (S-M7, `utils/presence.ts`): stays open while this window is open, so the
+ * server never stops for being idle while a window is there, even asleep.
+ */
+export function openPresence(signal: AbortSignal): Promise<Response> {
+  return apiFetch('/api/presence', { signal, cache: 'no-store' });
+}
+
+/**
+ * The API address of one note. The path goes in the query, never in the route, so a note or
+ * folder named like a route (`Stats/`, `folders/`) or with `?`, `#`, `%` in it still works (S-M2).
+ */
+export function noteUrl(notePath: string): string {
+  return `/api/note?path=${encodeURIComponent(notePath)}`;
+}
+
 export async function getNote(notePath: string, signal?: AbortSignal): Promise<NoteContent> {
   return apiJson<NoteContent>(
-    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
+    noteUrl(notePath),
     { signal }
   );
 }
@@ -279,7 +311,7 @@ export async function getNote(notePath: string, signal?: AbortSignal): Promise<N
 /** Time, hash and read-only flag of a note, without its text (re-checking an open note). */
 export async function getNoteMeta(notePath: string, signal?: AbortSignal): Promise<NoteMeta> {
   return apiJson<NoteMeta>(
-    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}?meta=1`,
+    `${noteUrl(notePath)}&meta=1`,
     { signal }
   );
 }
@@ -352,7 +384,7 @@ export async function saveNote(
   if (options.force) payload.force = true;
   if (options.reason) payload.reason = options.reason;
   return noteHistoryWarning(await apiJson<NoteContent>(
-    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
+    noteUrl(notePath),
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -363,7 +395,7 @@ export async function saveNote(
 
 export async function renameNote(notePath: string, newName: string): Promise<NoteContent> {
   return noteHistoryWarning(await apiJson<NoteContent>(
-    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}/rename`,
+    noteUrl(notePath),
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -375,7 +407,7 @@ export async function renameNote(notePath: string, newName: string): Promise<Not
 
 export async function deleteNote(notePath: string): Promise<{ moved_to_trash?: boolean }> {
   return noteHistoryWarning(await apiJson<{ moved_to_trash?: boolean }>(
-    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
+    noteUrl(notePath),
     { method: 'DELETE' }
   ));
 }

@@ -22,7 +22,7 @@ export interface NoteContent {
   history_warning?: boolean;
 }
 
-/** Time, hash and read-only flag of a note (`GET /api/notes/<path>?meta=1`). */
+/** Time, hash and read-only flag of a note (`GET /api/note?path=<path>&meta=1`). */
 export interface NoteMeta {
   path: string;
   mtime: number;

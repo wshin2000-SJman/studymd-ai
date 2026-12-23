@@ -142,7 +142,9 @@ def main() -> int:
             " window.__mtlStreams.push(s); return s; };"
         )
         page.goto(LAUNCH)
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
+        # "load" doesn't wait for boot()'s token exchange.
+        page.wait_for_function("() => sessionStorage.getItem('mtl_session_token')", timeout=30_000)
 
         # App settings through the API (with the page's session token): fake chat provider. The
         # voice block stays at its default (OpenAI, no key) for the first-use check below.
@@ -160,7 +162,7 @@ def main() -> int:
         )
         assert r.ok, f"install: {r.status} {r.text()}"
         page.reload()
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
 
         panel = page.locator("div[data-plugin=mtl-voice-chat]")
         mic = page.locator("button[data-plugin=mtl-voice-chat]")
@@ -344,7 +346,7 @@ def main() -> int:
             pg = c2.new_page()
             pg.on("console", lambda m: console.append(f"[refused-mic {m.type}] {m.text}"))
             pg.goto(f"{ORIGIN}/")
-            pg.wait_for_load_state("networkidle")
+            pg.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
             pg.locator("button[data-plugin=mtl-voice-chat]").click()
             st = pg.locator("div[data-plugin=mtl-voice-chat] [data-role=state]")
             wait_for(lambda: st.get_attribute("data-state") == "ended", 60, "ended after refused mic")

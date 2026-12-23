@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use crate::notes::{get_notes_root, scan_markdown_files, MAX_NOTE_BYTES};
+use crate::notes::{notes_root, scan_markdown_files, MAX_NOTE_BYTES};
 use crate::AppState;
 
 const SNIPPET_CHARS: usize = 140;
@@ -205,7 +205,12 @@ fn collect_links_up_to(root: &Path, cache: &LinksCache, max_total: usize) -> Not
         let links = match cached {
             Some(c) => c.links,
             None => {
-                let raw = fs::read_to_string(&target).unwrap_or_default();
+                // A note that can't be read now (offline cloud file, no permission) has no links
+                // this time and is not remembered, so it is read again next time (S-L3).
+                if crate::notes::is_dataless(&target) {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&target) else { continue };
                 let links = Arc::new(extract_wiki_links(&raw));
                 if let Ok(mut g) = cache.write() {
                     g.insert(
@@ -232,7 +237,7 @@ fn collect_links_up_to(root: &Path, cache: &LinksCache, max_total: usize) -> Not
 }
 
 pub async fn get_note_links(State(state): State<Arc<AppState>>) -> Response {
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     let cache = Arc::clone(&state.links_cache);
     let res = tokio::task::spawn_blocking(move || collect_links(&root, &cache))
         .await
@@ -349,6 +354,26 @@ mod tests {
         let total: usize = few.notes.iter().map(|n| n.links.len()).sum();
         assert!(total <= MAX_LINKS_PER_NOTE + 1);
         assert!(few.truncated);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-L3: an unreadable note is not remembered as "no links".
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_notes_are_read_again_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("unreadable");
+        fs::write(root.join("a.md"), "[[b]]").unwrap();
+        fs::set_permissions(root.join("a.md"), fs::Permissions::from_mode(0o000)).unwrap();
+        let cache = LinksCache::default();
+        let locked = fs::read(root.join("a.md")).is_err();
+        let first = collect_links(&root, &cache);
+        if locked {
+            assert!(first.notes.is_empty());
+            assert!(cache.read().unwrap().is_empty());
+        }
+        fs::set_permissions(root.join("a.md"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(collect_links(&root, &cache).notes.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

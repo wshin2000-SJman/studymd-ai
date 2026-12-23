@@ -15,6 +15,8 @@ mod history;
 mod drafts;
 mod trash;
 mod notes;
+mod presence;
+mod uistate;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
@@ -28,7 +30,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -134,6 +136,8 @@ pub struct AppState {
     /// Seconds since `started` when the app window last checked in.
     pub last_seen_secs: AtomicU64,
     pub had_client: AtomicBool,
+    /// Open presence connections (`presence.rs`): while any is open the server never idles out.
+    pub presence_open: AtomicUsize,
     /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
     pub settings_lock: tokio::sync::Mutex<()>,
     /// Catalog and package downloads (https only; fails when no data arrives for 30 s).
@@ -149,31 +153,22 @@ impl AppState {
     }
 }
 
-/// Stop once the window has been closed for this long (the page checks in every 30s;
-/// background windows may be throttled to once a minute).
-const IDLE_EXIT_AFTER: Duration = Duration::from_secs(180);
-/// If no window ever connects (e.g. the browser failed to open), stop after this long.
-const NO_CLIENT_EXIT_AFTER: Duration = Duration::from_secs(600);
-const IDLE_CHECK_EVERY: Duration = Duration::from_secs(15);
-
-fn idle_limit_reached(idle: Duration, had_client: bool) -> bool {
-    idle > if had_client { IDLE_EXIT_AFTER } else { NO_CLIENT_EXIT_AFTER }
-}
-
-fn spawn_idle_watchdog(state: Arc<AppState>) {
+/// Stops the server once no window has been there for the idle limit (`presence.rs`).
+fn spawn_idle_watchdog(state: Arc<AppState>, limits: presence::IdleLimits) {
     tokio::spawn(async move {
         let mut last_tick = Instant::now();
         loop {
-            tokio::time::sleep(IDLE_CHECK_EVERY).await;
+            tokio::time::sleep(limits.check_every).await;
             let now = Instant::now();
             // A long gap means the computer was asleep: don't count that as idle time.
-            if now.duration_since(last_tick) > IDLE_CHECK_EVERY * 4 {
+            // An open presence connection means a window is there, asleep or not.
+            if now.duration_since(last_tick) > limits.check_every * 4 || presence::open_count(&state) > 0 {
                 state.touch();
             }
             last_tick = now;
             let seen = Duration::from_secs(state.last_seen_secs.load(Ordering::Relaxed));
             let idle = state.started.elapsed().saturating_sub(seen);
-            if idle_limit_reached(idle, state.had_client.load(Ordering::Relaxed)) {
+            if presence::should_exit(idle, presence::open_count(&state), state.had_client.load(Ordering::Relaxed), limits) {
                 println!("{}", both!("창이 닫혀 있어 My Tiny Library를 종료합니다.", "The window is closed, so My Tiny Library is exiting."));
                 applog::info("app", "the window is closed: exiting");
                 std::process::exit(0);
@@ -642,11 +637,30 @@ fn read_instance(path: &Path) -> Option<InstanceInfo> {
     serde_json::from_str(&text).ok()
 }
 
-/// Prefers the last used port so the page origin (and its saved browser data) stays the same.
-async fn bind_listener(preferred: Option<u16>) -> std::io::Result<TcpListener> {
-    let mut candidates: Vec<u16> = preferred.filter(|p| *p != 0).into_iter().collect();
-    candidates.extend(8000..=8015);
-    for port in candidates {
+/// Ports to try, in order: the home port (the first one this app used), the last used one, then
+/// 8000-8015. The page's address, and so its saved browser data, stays the same whenever the
+/// home port is free; a start elsewhere goes back home next time (S-M4).
+fn port_candidates(home: Option<u16>, previous: Option<u16>) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for p in [home, previous].into_iter().flatten().chain(8000..=8015) {
+        if p != 0 && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The home port to remember: kept once set; otherwise the old file's port (an older version
+/// had no home port), otherwise the port this start got.
+fn home_port_for(previous: Option<&InstanceInfo>, bound: u16) -> u16 {
+    previous
+        .and_then(|p| p.home_port.or(Some(p.port)))
+        .filter(|p| *p != 0)
+        .unwrap_or(bound)
+}
+
+async fn bind_listener(home: Option<u16>, previous: Option<u16>) -> std::io::Result<TcpListener> {
+    for port in port_candidates(home, previous) {
         if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
             return Ok(l);
         }
@@ -828,6 +842,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/session", post(post_session))
         .route("/api/instance/challenge", get(instance_challenge))
         .route("/api/instance/open", post(instance_open))
+        .route("/api/presence", get(presence::presence))
+        .route("/api/ui-state", get(uistate::get_ui_state).put(uistate::put_ui_state))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
         .route("/api/models/fetch", post(llm::fetch_live_models))
         .route("/api/audio/transcribe", post(audio::transcribe))
@@ -845,8 +861,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/stats", get(notes::get_library_stats))
         .route("/api/notes/links", get(links::get_note_links))
         .route("/api/notes/search", get(notes::search_notes))
-        .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder))
-        .route("/api/notes/folders/*path", delete(notes::delete_folder))
+        .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder).delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
         .route("/api/notes/assets/:filename", get(notes::get_asset))
         .route("/api/history", get(notes::list_history))
@@ -860,12 +875,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/trash/delete", post(trash::delete_item))
         .route("/api/trash/empty", post(trash::empty_trash))
         .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
+        // A note's path goes in `?path=`, never in the route (S-M2).
         .route(
-            "/api/notes/*path",
-            get(notes::read_note)
-                .put(notes::update_note)
-                .patch(notes::rename_note)
-                .delete(notes::delete_note),
+            "/api/note",
+            get(notes::read_note).put(notes::update_note).patch(notes::rename_note).delete(notes::delete_note),
         )
         .fallback(serve_spa)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -958,7 +971,7 @@ async fn main() {
         }
     }
 
-    let listener = bind_listener(previous.as_ref().map(|p| p.port))
+    let listener = bind_listener(previous.as_ref().and_then(|p| p.home_port), previous.as_ref().map(|p| p.port))
         .await
         .unwrap_or_else(|e| {
             startup_fail(
@@ -983,6 +996,7 @@ async fn main() {
     let info = InstanceInfo {
         port,
         instance_secret: instance_secret.clone(),
+        home_port: Some(home_port_for(previous.as_ref(), port)),
     };
     match serde_json::to_vec_pretty(&info) {
         Ok(bytes) => {
@@ -1040,14 +1054,16 @@ async fn main() {
         started: Instant::now(),
         last_seen_secs: AtomicU64::new(0),
         had_client: AtomicBool::new(false),
+        presence_open: AtomicUsize::new(0),
         settings_lock: tokio::sync::Mutex::new(()),
         plugin_client,
         plugin_lock: tokio::sync::Mutex::new(()),
     });
     // Without a console window there is nothing to close, so stop when the app window is gone.
     // Not with --no-browser or the dev server, where the user stops it by hand.
-    if !no_browser && !dev_mode {
-        spawn_idle_watchdog(Arc::clone(&state));
+    let idle_test = std::env::var("MTL_IDLE_EXIT_SECS").ok();
+    if let Some(limits) = presence::idle_limits(no_browser, dev_mode, idle_test.as_deref(), cfg!(debug_assertions)) {
+        spawn_idle_watchdog(Arc::clone(&state), limits);
     }
 
     // Housekeeping at start and then every hour, in the background so a large or slow folder
@@ -1116,12 +1132,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_exit_limits() {
-        assert!(!idle_limit_reached(Duration::from_secs(60), true));
-        assert!(idle_limit_reached(Duration::from_secs(181), true));
-        // Before any window connects, wait longer.
-        assert!(!idle_limit_reached(Duration::from_secs(300), false));
-        assert!(idle_limit_reached(Duration::from_secs(601), false));
+    fn the_home_port_comes_first_and_stays() {
+        assert_eq!(&port_candidates(Some(8000), Some(8001))[..3], &[8000, 8001, 8002]);
+        assert_eq!(port_candidates(None, None)[0], 8000);
+        assert_eq!(port_candidates(None, None).len(), 16);
+        assert_eq!(&port_candidates(None, Some(8005))[..2], &[8005, 8000]);
+        let old = InstanceInfo { port: 8000, instance_secret: String::new(), home_port: None };
+        assert_eq!(home_port_for(Some(&old), 8001), 8000, "an older version's port becomes home");
+        let moved = InstanceInfo { port: 8001, instance_secret: String::new(), home_port: Some(8000) };
+        assert_eq!(home_port_for(Some(&moved), 8002), 8000, "home stays");
+        assert_eq!(home_port_for(None, 8003), 8003, "first start");
+        // v1.0.6's file (launch_secret, no instance_secret) still gives its port.
+        let v106: InstanceInfo = serde_json::from_str(r#"{"port":8000,"launch_secret":"x"}"#).unwrap();
+        assert_eq!(home_port_for(Some(&v106), 8001), 8000);
     }
 
     #[test]
@@ -1252,6 +1275,7 @@ mod tests {
             started: Instant::now(),
             last_seen_secs: AtomicU64::new(0),
             had_client: AtomicBool::new(false),
+            presence_open: AtomicUsize::new(0),
             settings_lock: tokio::sync::Mutex::new(()),
             plugin_client: plugins::build_client().unwrap(),
             plugin_lock: tokio::sync::Mutex::new(()),
@@ -1818,6 +1842,161 @@ mod tests {
         assert_eq!(folders, serde_json::json!([]));
     }
 
+    // S-M2: names that are fine on the disk (Mac, Linux) but not ones the app would create, and
+    // top-level folders named like API routes, can be opened, saved, renamed, deleted and restored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn awkward_names_open_save_rename_and_delete() {
+        let t = TmpDir::new();
+        let notes = t.0.join("notes");
+        for dir in ["Stats", "stats", "folders", "Search", "assets-not", "dir "] {
+            let _ = std::fs::create_dir_all(notes.join(dir));
+        }
+        let names = [
+            "왜 그럴까?.md",
+            "Q&A: networking.md",
+            "a*b \"c\" <d> |e.md",
+            "CON.md",
+            "aux.txt.md",
+            "Stats/x.md",
+            "stats/y.md",
+            "stats.md",
+            "folders/z.md",
+            "folders.md",
+            "Search/w.md",
+            "search.md",
+            "dir /v.md",
+            "ends with dot..md",
+            "100% #1 + more.md",
+        ];
+        let app = build_app(test_state(&t));
+        let q = |p: &str| url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>();
+        for (i, name) in names.iter().enumerate() {
+            if notes.join(name).exists() {
+                continue; // "stats/y.md" and "Stats/x.md" share a folder on a case-blind disk
+            }
+            std::fs::write(notes.join(name), format!("text {i}")).unwrap();
+            let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}", q(name))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "open {name}");
+            let v = body_json(r).await;
+            assert_eq!(v["content"], format!("text {i}"), "{name}");
+            assert_eq!(v["path"], *name);
+            let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}&meta=1", q(name))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "meta {name}");
+            let r = app
+                .clone()
+                .oneshot(json_req(Method::PUT, &format!("/api/note?path={}", q(name)), &serde_json::json!({ "content": "saved" }).to_string()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "save {name}");
+            assert_eq!(std::fs::read_to_string(notes.join(name)).unwrap(), "saved");
+            let new_name = format!("renamed-{i}.md");
+            let r = app
+                .clone()
+                .oneshot(json_req(Method::PATCH, &format!("/api/note?path={}", q(name)), &serde_json::json!({ "new_name": new_name }).to_string()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "rename {name}");
+            assert!(!notes.join(name).exists() && notes.join(&new_name).is_file(), "{name}");
+            // Back to the old place to delete it under its awkward name.
+            std::fs::rename(notes.join(&new_name), notes.join(name)).unwrap();
+            let r = app.clone().oneshot(authed(Method::DELETE, &format!("/api/note?path={}", q(name))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "delete {name}");
+            assert!(!notes.join(name).exists(), "{name}");
+        }
+        // Every deleted note can be restored from the trash to its own name.
+        let items = body_json(app.clone().oneshot(authed(Method::GET, "/api/trash").body(Body::empty()).unwrap()).await.unwrap()).await;
+        for item in items["items"].as_array().unwrap() {
+            let id = item["id"].as_str().unwrap();
+            let r = app.clone().oneshot(json_req(Method::POST, "/api/trash/restore", &serde_json::json!({ "id": id }).to_string())).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "restore {id}");
+        }
+        assert!(notes.join("Q&A: networking.md").is_file());
+        assert!(notes.join("왜 그럴까?.md").is_file());
+        // A top-level folder named like a route can be deleted (to the trash) too.
+        let r = app.clone().oneshot(authed(Method::DELETE, "/api/notes/folders?path=Search&recursive=true").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!notes.join("Search").exists());
+        // The fixed routes still answer.
+        let r = app.clone().oneshot(authed(Method::GET, "/api/notes/stats").body(Body::empty()).unwrap()).await.unwrap();
+        assert!(body_json(r).await["total_notes"].as_u64().unwrap() > 0);
+        // New names keep the strict, works-everywhere rules, but Stats/ is fine now.
+        let create = |name: &str| json_req(Method::POST, "/api/notes", &serde_json::json!({ "name": name }).to_string());
+        for bad in ["new?.md", "a:b.md", "NUL.md", "x|y.md"] {
+            assert_eq!(app.clone().oneshot(create(bad)).await.unwrap().status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(app.clone().oneshot(create("Stats/new.md")).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(app.clone().oneshot(create("folders.md")).await.unwrap().status(), StatusCode::CONFLICT, "exists already");
+        // Renaming to an awkward name is refused; the note stays.
+        let r = app
+            .clone()
+            .oneshot(json_req(Method::PATCH, "/api/note?path=Stats%2Fnew.md", &serde_json::json!({ "new_name": "why?.md" }).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(notes.join("Stats/new.md").is_file());
+        // Hidden folders stay closed.
+        for hidden in [".trash/x.md", ".history/x.md", "../x.md", "assets/x.md", "a/../../x.md"] {
+            let r = app.clone().oneshot(authed(Method::GET, &format!("/api/note?path={}", q(hidden))).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{hidden}");
+        }
+    }
+
+    // S-M7: the presence stream needs the token, counts while open and stops counting when the
+    // window goes away (the response body is dropped).
+    #[tokio::test]
+    async fn presence_connection_counts_while_open() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let app = build_app(Arc::clone(&state));
+        let r = app.clone().oneshot(get("/api/presence").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(presence::open_count(&state), 0);
+        let r = app.clone().oneshot(authed(Method::GET, "/api/presence").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert!(state.had_client.load(Ordering::Relaxed));
+        assert_eq!(presence::open_count(&state), 1);
+        let mut body = r.into_body().into_data_stream();
+        let first = tokio_stream::StreamExt::next(&mut body).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("event: hello"), "{first:?}");
+        // Still open: nothing more arrives for a while.
+        let more = tokio::time::timeout(Duration::from_millis(200), tokio_stream::StreamExt::next(&mut body)).await;
+        assert!(more.is_err(), "the stream stays open");
+        drop(body);
+        assert_eq!(presence::open_count(&state), 0);
+        // A cap on connections.
+        let mut open = Vec::new();
+        for _ in 0..presence::MAX_PRESENCE {
+            open.push(app.clone().oneshot(authed(Method::GET, "/api/presence").body(Body::empty()).unwrap()).await.unwrap());
+        }
+        let r = app.clone().oneshot(authed(Method::GET, "/api/presence").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(presence::open_count(&state), presence::MAX_PRESENCE);
+        drop(open);
+        assert_eq!(presence::open_count(&state), 0);
+    }
+
+    // S-M4: chat history and UI preferences kept on the server, behind the token.
+    #[tokio::test]
+    async fn ui_state_round_trip() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let app = build_app(Arc::clone(&state));
+        let r = app.clone().oneshot(get("/api/ui-state").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let body = serde_json::json!({ "entries": { "studymd_theme": { "value": "dark", "at": 5 } } }).to_string();
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/ui-state", &body)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["newer"], serde_json::json!({}));
+        let older = serde_json::json!({ "entries": { "studymd_theme": { "value": "light", "at": 1 } } }).to_string();
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/ui-state", &older)).await.unwrap();
+        assert_eq!(body_json(r).await["newer"]["studymd_theme"]["value"], "dark");
+        let v = body_json(app.clone().oneshot(authed(Method::GET, "/api/ui-state").body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(v["entries"]["studymd_theme"], serde_json::json!({ "value": "dark", "at": 5 }));
+        assert!(state.config.data_dir.join("ui-state.json").is_file());
+    }
+
     // PR 2: earlier versions and the trash are reachable through the API (and need the token).
     #[tokio::test]
     async fn history_and_trash_routes() {
@@ -1827,7 +2006,7 @@ mod tests {
         std::fs::write(notes.join("n.md"), "v0").unwrap();
         let app = build_app(test_state(&t));
         let call = |m: Method, uri: &str, body: serde_json::Value| json_req(m, uri, &body.to_string());
-        let r = app.clone().oneshot(call(Method::PUT, "/api/notes/n.md", serde_json::json!({ "content": "v1" }))).await.unwrap();
+        let r = app.clone().oneshot(call(Method::PUT, "/api/note?path=n.md", serde_json::json!({ "content": "v1" }))).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let list = body_json(app.clone().oneshot(authed(Method::GET, "/api/history?path=n.md").body(Body::empty()).unwrap()).await.unwrap()).await;
         let id = list["versions"][0]["id"].as_str().unwrap().to_string();
@@ -1837,7 +2016,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(std::fs::read_to_string(notes.join("n.md")).unwrap(), "v0");
 
-        let r = app.clone().oneshot(authed(Method::DELETE, "/api/notes/n.md").body(Body::empty()).unwrap()).await.unwrap();
+        let r = app.clone().oneshot(authed(Method::DELETE, "/api/note?path=n.md").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let items = body_json(app.clone().oneshot(authed(Method::GET, "/api/trash").body(Body::empty()).unwrap()).await.unwrap()).await;
         assert_eq!(items["items"][0]["original_path"], "n.md");

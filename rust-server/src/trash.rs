@@ -20,8 +20,8 @@ use std::sync::Arc;
 use crate::config::{atomic_write_bytes, file_error_text};
 use crate::llm::err_resp;
 use crate::notes::{
-    blocking, get_notes_root, notes_root_for_write, rename_no_replace, resolve_safe_folder_path,
-    resolve_safe_note_path, TRASH_DIR,
+    blocking, notes_root, notes_root_writable, rename_no_replace, resolve_existing_folder_path,
+    resolve_existing_note_path, TRASH_DIR,
 };
 use crate::AppState;
 
@@ -108,7 +108,9 @@ fn read_meta(trash: &Path, id: &str) -> Option<Meta> {
 pub(crate) fn valid_id(id: &str) -> bool {
     if id.is_empty()
         || id.starts_with('.')
-        || id.contains(['/', '\\', ':'])
+        || id.contains(['/', '\\'])
+        // On Windows `C:` would point outside `.trash`; elsewhere `:` is an ordinary letter (S-M2).
+        || (cfg!(windows) && id.contains(':'))
         || id.chars().any(|c| c.is_control())
     {
         return false;
@@ -249,9 +251,9 @@ fn restored_name(path: &str, folder: bool, n: u32) -> String {
 
 fn resolve(root: &Path, path: &str, folder: bool) -> Option<PathBuf> {
     if folder {
-        resolve_safe_folder_path(path, root).ok()
+        resolve_existing_folder_path(path, root).ok()
     } else {
-        resolve_safe_note_path(path, root).ok()
+        resolve_existing_note_path(path, root).ok()
     }
 }
 
@@ -452,12 +454,12 @@ pub(crate) fn empty_at(root: &Path, ids: &[String]) -> Response {
 }
 
 pub async fn list_trash(State(state): State<Arc<AppState>>) -> Response {
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     blocking(move || Json(serde_json::json!({ "items": list_items(&root) })).into_response()).await
 }
 
 pub async fn restore_item(State(state): State<Arc<AppState>>, Json(req): Json<TrashIdRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -465,7 +467,7 @@ pub async fn restore_item(State(state): State<Arc<AppState>>, Json(req): Json<Tr
 }
 
 pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<TrashIdRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -473,7 +475,7 @@ pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<Tra
 }
 
 pub async fn empty_trash(State(state): State<Arc<AppState>>, Json(req): Json<EmptyRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -648,11 +650,15 @@ mod tests {
         assert!(n.starts_with("dir (") && n.ends_with(" 2)"), "{n}");
     }
 
-    // Fix round 1 (I1): an id is exactly one plain name, on every platform.
+    // Fix round 1 (I1): an id is exactly one plain name, on every platform. `:` is refused on
+    // Windows only (`C:` leaves `.trash` there); on macOS a deleted `Q&A: x.md` must come back (S-M2).
     #[test]
     fn ids_must_be_one_plain_name() {
-        for bad in ["", ".", "..", "a/b", "a\\b", "C:", "C:foo", "a:b", "\\\\server\\x", "/etc/passwd", "/", "a\0b", "a\nb", ".hidden", "x.md:stream"] {
+        for bad in ["", ".", "..", "a/b", "a\\b", "\\\\server\\x", "/etc/passwd", "/", "a\0b", "a\nb", ".hidden"] {
             assert!(!valid_id(bad), "{bad:?}");
+        }
+        for colon in ["C:", "C:foo", "a:b", "x.md:stream"] {
+            assert_eq!(valid_id(colon), !cfg!(windows), "{colon:?}");
         }
         assert!(valid_id("20261224-101500-note.md"));
         assert!(valid_id("20261224-101500-2-한글 노트.md"));
@@ -783,18 +789,18 @@ mod tests {
     async fn items_made_outside_the_app_stay_listed_without_actions() {
         let r = Root::new();
         fs::create_dir_all(r.p().join(".trash")).unwrap();
-        fs::write(r.p().join(".trash/a:b.md"), "x").unwrap();
+        fs::write(r.p().join(".trash/a\nb.md"), "x").unwrap();
         let elsewhere = r.p().join("elsewhere.md");
         fs::write(&elsewhere, "keep").unwrap();
         std::os::unix::fs::symlink(&elsewhere, r.p().join(".trash/link.md")).unwrap();
         let items = list_items(r.p());
         assert_eq!(items.len(), 2, "{items:?}");
         assert!(items.iter().all(|i| i.kind == "outside"), "{items:?}");
-        assert_eq!(parts(restore_at(r.p(), "a:b.md")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(parts(restore_at(r.p(), "a\nb.md")).await.0, StatusCode::NOT_FOUND);
         assert_eq!(parts(delete_at(r.p(), "link.md")).await.0, StatusCode::NOT_FOUND);
         let ids: Vec<String> = items.into_iter().map(|i| i.id).collect();
         assert_eq!(parts(empty_at(r.p(), &ids)).await.1["removed"], 0);
-        assert!(r.p().join(".trash/a:b.md").exists());
+        assert!(r.p().join(".trash/a\nb.md").exists());
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep");
     }
 

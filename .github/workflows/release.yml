@@ -80,6 +80,35 @@ jobs:
           echo "Release version: ${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      # This app refuses an unsigned plugin list (SEC-M1). Shipping it before the `plugins-index`
+      # release has a valid plugins-index.json.sig would break plugin install/update for everyone,
+      # so stop here. Fix: run the "Plugin release" workflow by hand ("Re-sign the plugin index"),
+      # see docs/plugin-index-signing.md. Needs no secret: it only checks with the public key.
+      # Only tag runs (the ones that publish) are checked.
+      - name: Check the plugin index is signed with the app's key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Only a run that publishes a release (tag push) is gated; manual test builds just say so.
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "::notice::Not a release run (no v* tag): plugin index signature check skipped."
+            exit 0
+          fi
+          mkdir -p plugin-index-check
+          if ! gh release download plugins-index --repo "$GITHUB_REPOSITORY" --dir plugin-index-check \
+              --pattern plugins-index.json --pattern plugins-index.json.sig; then
+            echo "::error::Could not download plugins-index.json and plugins-index.json.sig from the plugins-index release. Sign the index first (docs/plugin-index-signing.md)." >&2
+            exit 1
+          fi
+          for f in plugins-index.json plugins-index.json.sig; do
+            if [ ! -f "plugin-index-check/$f" ]; then
+              echo "::error::The plugins-index release has no $f. Sign the index first (docs/plugin-index-signing.md)." >&2
+              exit 1
+            fi
+          done
+          node scripts/plugins/verify-index.mjs plugin-index-check/plugins-index.json plugin-index-check/plugins-index.json.sig
+
       - name: Test & build frontend
         working-directory: frontend
         run: |

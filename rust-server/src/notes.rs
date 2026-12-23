@@ -28,14 +28,9 @@ pub(crate) fn non_utf8_msg() -> &'static str {
         "This file isn't UTF-8, so it can't be opened. Re-save it as UTF-8 in Notepad or another editor.",
     )
 }
-const RESERVED_TOP: &[&str] = &[
-    "node_modules",
-    "__pycache__",
-    "assets",
-    "folders",
-    "stats",
-    "search",
-];
+/// Top-level names the app keeps for itself (images live in `assets`; the others are hidden
+/// tool folders). Notes reach the server as `?path=` (S-M2), so no folder name can shadow a route.
+const RESERVED_TOP: &[&str] = &["node_modules", "__pycache__", "assets"];
 const WIN_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -119,6 +114,8 @@ pub struct UpdateNoteRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct ReadNoteQuery {
+    /// The note's path inside the notes folder (`/api/note?path=…`).
+    pub path: String,
     /// `meta=1`: only the time, hash and read-only flag (re-checking an open note).
     #[serde(default)]
     pub meta: Option<String>,
@@ -163,8 +160,16 @@ pub struct CreateFolderRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteFolderQuery {
+    pub path: String,
     #[serde(default)]
     pub recursive: bool,
+}
+
+/// `?path=…` of `/api/note`: a note path in the query, never in the route, so no note or folder
+/// name (`Stats/`, `folders/`, `x/rename`, `?`, `#`, `%`) can be mistaken for another route (S-M2).
+#[derive(Debug, Deserialize)]
+pub struct NotePathQuery {
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,7 +185,7 @@ pub struct SearchMatch {
     pub snippet: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default, PartialEq)]
 pub struct LibraryStats {
     pub total_notes: usize,
     pub total_folders: usize,
@@ -236,6 +241,34 @@ fn mtime_ns(meta: &fs::Metadata) -> u128 {
 
 pub(crate) fn get_notes_root(state: &AppState) -> PathBuf {
     notes_root_from(&state.config.load().notes_dir)
+}
+
+/// `get_notes_root` off the async threads: reading settings.json and resolving the folder can
+/// hang on a dropped network drive or a sleeping USB disk (S-L9).
+pub(crate) async fn notes_root(state: &Arc<AppState>) -> PathBuf {
+    let st = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || get_notes_root(&st)).await {
+        Ok(root) => root,
+        Err(_) => get_notes_root(state),
+    }
+}
+
+/// `notes_root_for_write` off the async threads (S-L9).
+pub(crate) async fn notes_root_writable(state: &Arc<AppState>) -> Result<PathBuf, Response> {
+    let st = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || notes_root_for_write(&st)).await {
+        Ok(r) => r,
+        Err(_) => Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("서버 오류가 발생했습니다.", "A server error occurred."))),
+    }
+}
+
+/// `folder_status` off the async threads (S-L9).
+pub(crate) async fn folder_status_async(state: &Arc<AppState>) -> NotesFolderStatus {
+    let st = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || folder_status(&st)).await {
+        Ok(v) => v,
+        Err(_) => folder_status(state),
+    }
 }
 
 /// Notes folder for endpoints that create, change, move or delete files. While settings.json
@@ -301,7 +334,7 @@ pub async fn recreate_notes_folder(State(state): State<Arc<AppState>>) -> Respon
     let dir = PathBuf::from(&settings.notes_dir);
     let made = tokio::task::spawn_blocking(move || recreate_dir_at(&dir)).await;
     match made {
-        Ok(Ok(())) => Json(serde_json::json!({ "notes_folder": folder_status(&state) })).into_response(),
+        Ok(Ok(())) => Json(serde_json::json!({ "notes_folder": folder_status_async(&state).await })).into_response(),
         Ok(Err(r)) => r,
         Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("서버 오류가 발생했습니다.", "A server error occurred.")),
     }
@@ -439,8 +472,28 @@ fn is_read_only(meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Which rules a path must meet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Names {
+    /// A name the app creates (new note or folder, rename target): the strict rules that work on
+    /// every system, so notes still open after syncing to Windows.
+    New,
+    /// A note or folder that is already on the disk (open, save, rename source, delete, restore).
+    /// On macOS and Linux any name the disk allows is fine (`?`, `:`, `CON`, a trailing dot or
+    /// space, S-M2); it must still stay inside the notes folder and out of hidden folders.
+    /// Windows keeps the strict rules: such names can't exist there, and `a:b` would name an
+    /// alternate data stream.
+    Existing,
+}
+
 fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
-    let normalized = raw_path.trim().replace('\\', "/");
+    validate_segments_as(raw_path, Names::New)
+}
+
+fn validate_segments_as(raw_path: &str, names: Names) -> Result<Vec<String>, Response> {
+    let loose = names == Names::Existing && !cfg!(windows);
+    // An existing name is taken as it is (a name may start or end with a space on the disk).
+    let normalized = if loose { raw_path.to_string() } else { raw_path.trim().replace('\\', "/") };
     let parts: Vec<String> = normalized
         .split('/')
         .filter(|s| !s.is_empty())
@@ -468,6 +521,12 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
                 crate::tr!("파일 또는 폴더 이름은 마침표(.)로 시작할 수 없습니다.", "File and folder names can't start with a period (.)."),
             ));
         }
+        if loose {
+            if seg.chars().any(|c| c == '\0') {
+                return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("잘못된 파일 경로입니다.", "Invalid file path.")));
+            }
+            continue;
+        }
         if seg
             .chars()
             .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32)
@@ -494,8 +553,18 @@ fn validate_segments(raw_path: &str) -> Result<Vec<String>, Response> {
     Ok(parts)
 }
 
+/// A note the app creates (strict names, see `Names::New`).
 pub(crate) fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
-    let mut parts = validate_segments(note_path)?;
+    resolve_note_path_as(note_path, root, Names::New)
+}
+
+/// A note that is already on the disk (see `Names::Existing`).
+pub(crate) fn resolve_existing_note_path(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
+    resolve_note_path_as(note_path, root, Names::Existing)
+}
+
+fn resolve_note_path_as(note_path: &str, root: &Path, names: Names) -> Result<PathBuf, Response> {
+    let mut parts = validate_segments_as(note_path, names)?;
     if let Some(last) = parts.last_mut() {
         if !last.to_lowercase().ends_with(".md") {
             last.push_str(".md");
@@ -516,8 +585,32 @@ pub(crate) fn resolve_safe_note_path(note_path: &str, root: &Path) -> Result<Pat
     Ok(probe)
 }
 
+/// A rename target: the new file name follows the strict rules (`Names::New`), but it may sit in
+/// a folder that already exists under an awkward name (`dir /`, `Q&A:`).
+pub(crate) fn resolve_rename_target(new_name: &str, root: &Path) -> Result<PathBuf, Response> {
+    let strict = resolve_safe_note_path(new_name, root);
+    if strict.is_ok() {
+        return strict;
+    }
+    if let Some((parent, file)) = new_name.rsplit_once('/') {
+        if resolve_existing_folder_path(parent, root).is_ok_and(|d| d.is_dir()) {
+            validate_segments(file)?;
+            return resolve_existing_note_path(new_name, root);
+        }
+    }
+    strict
+}
+
 pub(crate) fn resolve_safe_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
-    let parts = validate_segments(folder_path)?;
+    resolve_folder_path_as(folder_path, root, Names::New)
+}
+
+pub(crate) fn resolve_existing_folder_path(folder_path: &str, root: &Path) -> Result<PathBuf, Response> {
+    resolve_folder_path_as(folder_path, root, Names::Existing)
+}
+
+fn resolve_folder_path_as(folder_path: &str, root: &Path, names: Names) -> Result<PathBuf, Response> {
+    let parts = validate_segments_as(folder_path, names)?;
     if parts.len() > MAX_SCAN_DEPTH {
         return Err(err_resp(StatusCode::BAD_REQUEST, crate::tr!("폴더 깊이가 최대 허용치를 초과했습니다.", "The folder nesting exceeds the maximum allowed depth.")));
     }
@@ -642,109 +735,109 @@ fn count_footnotes(text: &str) -> usize {
 }
 
 pub async fn list_notes(State(state): State<Arc<AppState>>) -> Response {
-    let root = get_notes_root(&state);
-    // Never answer an empty list for a folder that isn't there or can't be read: that looks
-    // like "all my notes are gone".
-    match probe_root(&root) {
-        "ok" => {}
-        status => return folder_problem_resp(&root, status),
-    }
-    let (notes, truncated) = tokio::task::spawn_blocking(move || scan_markdown_files(&root))
-        .await
-        .unwrap_or_default();
-    let mut resp = Json(notes).into_response();
-    if truncated {
-        resp.headers_mut()
-            .insert("x-notes-truncated", header::HeaderValue::from_static("true"));
-    }
-    resp
+    blocking(move || {
+        let root = get_notes_root(&state);
+        // Never answer an empty list for a folder that isn't there or can't be read: that looks
+        // like "all my notes are gone".
+        match probe_root(&root) {
+            "ok" => {}
+            status => return folder_problem_resp(&root, status),
+        }
+        let (notes, truncated) = scan_markdown_files(&root);
+        let mut resp = Json(notes).into_response();
+        if truncated {
+            resp.headers_mut().insert("x-notes-truncated", header::HeaderValue::from_static("true"));
+        }
+        resp
+    })
+    .await
 }
 
 pub async fn get_library_stats(State(state): State<Arc<AppState>>) -> Response {
-    let root = get_notes_root(&state);
     let cache = Arc::clone(&state.stats_cache);
-    let stats = tokio::task::spawn_blocking(move || {
-        let (notes, _) = scan_markdown_files(&root);
-        let folders = scan_folders(&root);
-        let mut total_chars = 0usize;
-        let mut total_chars_no_spaces = 0usize;
-        let mut total_words = 0usize;
-        let mut total_footnotes = 0usize;
-        let mut seen = HashSet::new();
-
-        for note in &notes {
-            if note.size as usize > MAX_NOTE_BYTES {
-                continue;
-            }
-            let target = root.join(&note.path);
-            let key = target.to_string_lossy().to_string();
-            seen.insert(key.clone());
-            // Size and mtime come from the scan; no extra metadata call per note.
-            let mt = note.mtime_ns;
-            let sz = note.size;
-
-            let cached = cache.read().ok().and_then(|g| g.get(&key).copied());
-            let stat = if let Some(c) = cached {
-                if c.mtime_ns == mt && c.size == sz {
-                    c
-                } else {
-                    compute_file_stat(&target, mt, sz)
-                }
-            } else {
-                compute_file_stat(&target, mt, sz)
-            };
-
-            if let Ok(mut g) = cache.write() {
-                g.insert(key, stat);
-            }
-            total_chars += stat.chars;
-            total_chars_no_spaces += stat.chars_no_spaces;
-            total_words += stat.words;
-            total_footnotes += stat.footnotes;
-        }
-
-        if let Ok(mut g) = cache.write() {
-            if g.len() > seen.len() + 64 {
-                g.retain(|k, _| seen.contains(k));
-            }
-        }
-
-        LibraryStats {
-            total_notes: notes.len(),
-            total_folders: folders.len(),
-            total_chars,
-            total_chars_no_spaces,
-            total_words,
-            total_footnotes,
-        }
-    })
-    .await
-    .unwrap_or(LibraryStats {
-        total_notes: 0,
-        total_folders: 0,
-        total_chars: 0,
-        total_chars_no_spaces: 0,
-        total_words: 0,
-        total_footnotes: 0,
-    });
-    Json(stats).into_response()
+    blocking(move || Json(library_stats(&get_notes_root(&state), &cache)).into_response()).await
 }
 
-fn compute_file_stat(target: &Path, mtime_ns: u128, size: u64) -> CachedFileStat {
-    let raw = fs::read_to_string(target).unwrap_or_default();
+/// Counts for the library badge. Each note is read only when its time or size changed since the
+/// last count; a note that could not be read (offline cloud file, no permission) counts as 0 and
+/// is not remembered, so it is read again next time (S-L3).
+pub(crate) fn library_stats(root: &Path, cache: &StatsCache) -> LibraryStats {
+    let (notes, _) = scan_markdown_files(root);
+    let folders = scan_folders(root);
+    let mut out = LibraryStats { total_notes: notes.len(), total_folders: folders.len(), ..Default::default() };
+    let mut seen = HashSet::new();
+
+    for note in &notes {
+        if note.size as usize > MAX_NOTE_BYTES {
+            continue;
+        }
+        let target = root.join(&note.path);
+        let key = target.to_string_lossy().to_string();
+        seen.insert(key.clone());
+        // Size and mtime come from the scan; no extra metadata call per note.
+        let (mt, sz) = (note.mtime_ns, note.size);
+        let cached = cache.read().ok().and_then(|g| g.get(&key).copied()).filter(|c| c.mtime_ns == mt && c.size == sz);
+        let stat = match cached {
+            Some(c) => c,
+            None => match compute_file_stat(&target, mt, sz) {
+                Some(c) => {
+                    if let Ok(mut g) = cache.write() {
+                        g.insert(key, c);
+                    }
+                    c
+                }
+                None => continue,
+            },
+        };
+        out.total_chars += stat.chars;
+        out.total_chars_no_spaces += stat.chars_no_spaces;
+        out.total_words += stat.words;
+        out.total_footnotes += stat.footnotes;
+    }
+
+    if let Ok(mut g) = cache.write() {
+        if g.len() > seen.len() + 64 {
+            g.retain(|k, _| seen.contains(k));
+        }
+    }
+    out
+}
+
+/// True for an iCloud "Optimise Mac Storage" file whose text is not on this Mac: reading it would
+/// download it (or fail offline). Always false elsewhere.
+pub(crate) fn is_dataless(target: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        fs::symlink_metadata(target).is_ok_and(|m| m.st_flags() & SF_DATALESS != 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target;
+        false
+    }
+}
+
+/// `None` when the note can't be read now (or is an iCloud placeholder): never cache a 0 for it.
+fn compute_file_stat(target: &Path, mtime_ns: u128, size: u64) -> Option<CachedFileStat> {
+    if is_dataless(target) {
+        return None;
+    }
+    let raw = fs::read_to_string(target).ok()?;
     let text = raw.trim_start_matches('\u{feff}');
     let chars = text.chars().count();
     let chars_no_spaces = text.chars().filter(|c| !c.is_whitespace()).count();
     let words = text.split_whitespace().count();
     let footnotes = count_footnotes(text);
-    CachedFileStat {
+    Some(CachedFileStat {
         mtime_ns,
         size,
         chars,
         chars_no_spaces,
         words,
         footnotes,
-    }
+    })
 }
 
 pub async fn search_notes(
@@ -755,7 +848,7 @@ pub async fn search_notes(
     if q.is_empty() {
         return Json(Vec::<SearchMatch>::new()).into_response();
     }
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     let matches = tokio::task::spawn_blocking(move || {
         let q_lower = q.to_lowercase();
         let (notes, _) = scan_markdown_files(&root);
@@ -794,7 +887,7 @@ pub async fn search_notes(
 }
 
 pub async fn list_folders(State(state): State<Arc<AppState>>) -> Response {
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     let folders = tokio::task::spawn_blocking(move || scan_folders(&root))
         .await
         .unwrap_or_default();
@@ -805,7 +898,7 @@ pub async fn create_folder(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateFolderRequest>,
 ) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -868,20 +961,16 @@ pub(crate) fn move_to_trash(root: &Path, target: &Path) -> std::io::Result<PathB
     Ok(dest)
 }
 
-pub async fn delete_folder(
-    State(state): State<Arc<AppState>>,
-    AxumPath(folder_path): AxumPath<String>,
-    Query(q): Query<DeleteFolderQuery>,
-) -> Response {
-    let root = match notes_root_for_write(&state) {
+pub async fn delete_folder(State(state): State<Arc<AppState>>, Query(q): Query<DeleteFolderQuery>) -> Response {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || delete_folder_at(&root, folder_path, q.recursive)).await
+    blocking(move || delete_folder_at(&root, q.path, q.recursive)).await
 }
 
 fn delete_folder_at(root: &Path, folder_path: String, recursive: bool) -> Response {
-    let target = match resolve_safe_folder_path(&folder_path, root) {
+    let target = match resolve_existing_folder_path(&folder_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -960,35 +1049,39 @@ pub async fn upload_asset(
         );
     };
 
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
-    let raw_assets = root.join("assets");
-    if let Ok(m) = fs::symlink_metadata(&raw_assets) {
-        if m.file_type().is_symlink() {
-            return err_resp(StatusCode::BAD_REQUEST, crate::tr!("심볼릭 링크 assets 폴더는 지원하지 않습니다.", "A symbolic link assets folder isn't supported."));
+    // Creating the folder and writing (with fsync) wait for the disk (S-L9).
+    blocking(move || {
+        let raw_assets = root.join("assets");
+        if let Ok(m) = fs::symlink_metadata(&raw_assets) {
+            if m.file_type().is_symlink() {
+                return err_resp(StatusCode::BAD_REQUEST, crate::tr!("심볼릭 링크 assets 폴더는 지원하지 않습니다.", "A symbolic link assets folder isn't supported."));
+            }
         }
-    }
-    let _ = fs::create_dir_all(&raw_assets);
+        let _ = fs::create_dir_all(&raw_assets);
 
-    let mut rand_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut rand_bytes);
-    let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
-    let filename = format!("img_{stamp}_{hex}{ext}");
-    let target = raw_assets.join(&filename);
+        let mut rand_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let stamp = Local::now().format("%Y%m%d_%H%M%S");
+        let filename = format!("img_{stamp}_{hex}{ext}");
+        let target = raw_assets.join(&filename);
 
-    if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("이미지 저장 실패: {}", "Couldn't save the image: {}", file_error_text(&e)));
-    }
-    let url = format!("/api/notes/assets/{filename}");
-    Json(serde_json::json!({
-        "filename": filename,
-        "url": url,
-        "markdown": format!("![image]({url})")
-    }))
-    .into_response()
+        if let Err(e) = atomic_write_bytes(&target, &bytes, false) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, crate::tr!("이미지 저장 실패: {}", "Couldn't save the image: {}", file_error_text(&e)));
+        }
+        let url = format!("/api/notes/assets/{filename}");
+        Json(serde_json::json!({
+            "filename": filename,
+            "url": url,
+            "markdown": format!("![image]({url})")
+        }))
+        .into_response()
+    })
+    .await
 }
 
 pub async fn get_asset(
@@ -1016,25 +1109,29 @@ pub async fn get_asset(
         _ => return err_resp(StatusCode::BAD_REQUEST, crate::tr!("허용되지 않은 파일 형식입니다.", "This file type isn't allowed.")),
     };
 
-    let root = get_notes_root(&state);
-    let raw_assets = root.join("assets");
-    if let Ok(m) = fs::symlink_metadata(&raw_assets) {
-        if m.file_type().is_symlink() {
-            return err_resp(StatusCode::BAD_REQUEST, crate::tr!("심볼릭 링크 assets 폴더는 지원하지 않습니다.", "A symbolic link assets folder isn't supported."));
+    // Up to 10 MB read from a disk that may be slow or gone (S-L9).
+    blocking(move || {
+        let root = get_notes_root(&state);
+        let raw_assets = root.join("assets");
+        if let Ok(m) = fs::symlink_metadata(&raw_assets) {
+            if m.file_type().is_symlink() {
+                return err_resp(StatusCode::BAD_REQUEST, crate::tr!("심볼릭 링크 assets 폴더는 지원하지 않습니다.", "A symbolic link assets folder isn't supported."));
+            }
         }
-    }
-    let target = raw_assets.join(&filename);
-    if let Ok(m) = fs::symlink_metadata(&target) {
-        if m.file_type().is_symlink() || !m.is_file() {
+        let target = raw_assets.join(&filename);
+        if let Ok(m) = fs::symlink_metadata(&target) {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found."));
+            }
+        } else {
             return err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found."));
         }
-    } else {
-        return err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found."));
-    }
-    match fs::read(&target) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, media_type)], bytes).into_response(),
-        Err(_) => err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found.")),
-    }
+        match fs::read(&target) {
+            Ok(bytes) => ([(header::CONTENT_TYPE, media_type)], bytes).into_response(),
+            Err(_) => err_resp(StatusCode::NOT_FOUND, crate::tr!("이미지를 찾을 수 없습니다.", "Image not found.")),
+        }
+    })
+    .await
 }
 
 fn rel_path(target: &Path, root: &Path, fallback: String) -> String {
@@ -1146,12 +1243,9 @@ pub(crate) async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> R
     })
 }
 
-pub async fn read_note(
-    State(state): State<Arc<AppState>>,
-    AxumPath(note_path): AxumPath<String>,
-    Query(q): Query<ReadNoteQuery>,
-) -> Response {
-    let root = get_notes_root(&state);
+pub async fn read_note(State(state): State<Arc<AppState>>, Query(q): Query<ReadNoteQuery>) -> Response {
+    let root = notes_root(&state).await;
+    let note_path = q.path;
     let meta_only = matches!(q.meta.as_deref(), Some("1") | Some("true"));
     blocking(move || {
         if meta_only {
@@ -1165,7 +1259,7 @@ pub async fn read_note(
 
 /// Time, hash and read-only flag of a note, without its text (re-checking an open note).
 fn read_note_meta_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1194,7 +1288,7 @@ fn read_note_meta_at(root: &Path, note_path: String) -> Response {
 }
 
 fn read_note_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1221,7 +1315,7 @@ pub async fn create_note(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateNoteRequest>,
 ) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1238,7 +1332,8 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
                 .into_response();
         }
     }
-    let target = match resolve_safe_note_path(&req.name, root) {
+    // Strict name; an existing folder with an awkward name may hold it (like rename).
+    let target = match resolve_rename_target(&req.name, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1278,10 +1373,10 @@ fn create_note_at(root: &Path, req: CreateNoteRequest) -> Response {
 
 pub async fn update_note(
     State(state): State<Arc<AppState>>,
-    AxumPath(note_path): AxumPath<String>,
+    Query(NotePathQuery { path: note_path }): Query<NotePathQuery>,
     Json(req): Json<UpdateNoteRequest>,
 ) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1289,7 +1384,7 @@ pub async fn update_note(
 }
 
 fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1409,12 +1504,12 @@ fn version_missing() -> Response {
 
 /// `GET /api/history?path=<note>`: the note's earlier versions, newest first.
 pub async fn list_history(State(state): State<Arc<AppState>>, Query(q): Query<HistoryQuery>) -> Response {
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     blocking(move || list_history_at(&root, q.path)).await
 }
 
 fn list_history_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1430,12 +1525,12 @@ fn list_history_at(root: &Path, note_path: String) -> Response {
 
 /// `GET /api/history/version?path=<note>&id=<copy>`: one earlier version's text.
 pub async fn read_version(State(state): State<Arc<AppState>>, Query(q): Query<HistoryQuery>) -> Response {
-    let root = get_notes_root(&state);
+    let root = notes_root(&state).await;
     blocking(move || read_version_at(&root, q.path, q.id.unwrap_or_default())).await
 }
 
 fn read_version_at(root: &Path, note_path: String, id: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1454,7 +1549,7 @@ fn read_version_at(root: &Path, note_path: String, id: String) -> Response {
 /// (same line breaks and BOM as the file has now). The current text is kept as an earlier
 /// version first; a note that changed since the window last saw it is refused (409).
 pub async fn restore_version(State(state): State<Arc<AppState>>, Json(req): Json<RestoreRequest>) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1467,7 +1562,7 @@ fn restore_version_at(root: &Path, req: RestoreRequest) -> Response {
             return root_changed_resp();
         }
     }
-    let target = match resolve_safe_note_path(&req.path, root) {
+    let target = match resolve_existing_note_path(&req.path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1548,7 +1643,7 @@ pub async fn snapshot_note(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SnapshotRequest>,
 ) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1565,7 +1660,7 @@ fn snapshot_note_at(root: &Path, req: SnapshotRequest) -> Response {
                 .into_response();
         }
     }
-    let target = match resolve_safe_note_path(&req.path, root) {
+    let target = match resolve_existing_note_path(&req.path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1589,18 +1684,14 @@ pub(crate) static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub async fn rename_note(
     State(state): State<Arc<AppState>>,
-    AxumPath(raw_path): AxumPath<String>,
+    Query(NotePathQuery { path: note_path }): Query<NotePathQuery>,
     Json(req): Json<RenameNoteRequest>,
 ) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || {
-        let note_path = raw_path.strip_suffix("/rename").unwrap_or(&raw_path);
-        rename_note_at(&root, note_path, req.new_name)
-    })
-    .await
+    blocking(move || rename_note_at(&root, &note_path, req.new_name)).await
 }
 
 /// Where the note ended up when a two-step rename could not finish or be undone.
@@ -1682,14 +1773,14 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
     // A rename moves the note's history: never at the same time as a save or the trash's
     // history removal.
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let src = match resolve_safe_note_path(note_path, root) {
+    let src = match resolve_existing_note_path(note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
     if !src.is_file() {
         return err_resp(StatusCode::NOT_FOUND, crate::tr!("원본 노트를 찾을 수 없습니다.", "The original note wasn't found."));
     }
-    let dst = match resolve_safe_note_path(&new_name, root) {
+    let dst = match resolve_rename_target(&new_name, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1812,9 +1903,9 @@ fn finish_link_rename(
 
 pub async fn delete_note(
     State(state): State<Arc<AppState>>,
-    AxumPath(note_path): AxumPath<String>,
+    Query(NotePathQuery { path: note_path }): Query<NotePathQuery>,
 ) -> Response {
-    let root = match notes_root_for_write(&state) {
+    let root = match notes_root_writable(&state).await {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1822,7 +1913,7 @@ pub async fn delete_note(
 }
 
 fn delete_note_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_safe_note_path(&note_path, root) {
+    let target = match resolve_existing_note_path(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1879,6 +1970,85 @@ mod tests {
         assert!(validate_segments("CON").is_err());
         let deep = vec!["d"; MAX_SCAN_DEPTH + 2].join("/");
         assert!(validate_segments(&deep).is_err());
+    }
+
+    // S-M2: existing names follow the disk's rules (except on Windows); new names stay strict.
+    // A leading space is a legal Windows name, so " lead" is accepted there too.
+    #[test]
+    fn existing_names_are_looser_than_new_ones() {
+        for awkward in ["a:b", "why?", "CON", "dir /x", "end.", " lead", "Stats/x", "search", "folders/y"] {
+            assert_eq!(validate_segments_as(awkward, Names::Existing).is_ok(), !cfg!(windows) || awkward == " lead" || awkward.starts_with("Stats") || awkward == "search" || awkward.starts_with("folders"), "{awkward:?}");
+        }
+        for awkward in ["a:b", "why?", "CON", "dir /x", "end."] {
+            assert!(validate_segments_as(awkward, Names::New).is_err(), "{awkward:?}");
+        }
+        for route_like in ["Stats/x", "stats", "search", "folders/y"] {
+            assert!(validate_segments_as(route_like, Names::New).is_ok(), "{route_like:?}");
+        }
+        for never in ["../x", "a/../b", ".trash/x", ".history/x", "assets/x", "node_modules/x", "a\0b", ""] {
+            assert!(validate_segments_as(never, Names::Existing).is_err(), "{never:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_target_may_sit_in_an_awkward_folder() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join("Q&A: x")).unwrap();
+        assert!(resolve_rename_target("Q&A: x/new.md", r.p()).is_ok());
+        assert!(resolve_rename_target("Q&A: x/new?.md", r.p()).is_err());
+        assert!(resolve_rename_target("missing: y/new.md", r.p()).is_err());
+        assert!(resolve_rename_target("plain/new.md", r.p()).is_ok());
+    }
+
+    // Review M-5: a new note may go into a folder that is already there with an awkward name.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn new_note_in_an_awkward_folder() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join("Q&A: x")).unwrap();
+        let req = |name: &str| CreateNoteRequest { name: name.into(), content: String::new(), root_id: None };
+        let (st, _) = parts(create_note_at(r.p(), req("Q&A: x/new"))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(r.p().join("Q&A: x/new.md").is_file());
+        // The new name itself stays strict, and a missing awkward folder isn't made.
+        assert_ne!(parts(create_note_at(r.p(), req("Q&A: x/new?"))).await.0, StatusCode::OK);
+        assert_ne!(parts(create_note_at(r.p(), req("missing: y/new"))).await.0, StatusCode::OK);
+        assert!(!r.p().join("missing: y").exists());
+    }
+
+    // S-L3: a note that can't be read is counted as 0 but not remembered, so it counts once readable.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_notes_are_not_cached_as_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Root::new();
+        fs::write(r.p().join("a.md"), "one two three").unwrap();
+        fs::write(r.p().join("b.md"), "four").unwrap();
+        fs::set_permissions(r.p().join("b.md"), fs::Permissions::from_mode(0o000)).unwrap();
+        let cache = StatsCache::default();
+        let first = library_stats(r.p(), &cache);
+        if fs::read(r.p().join("b.md")).is_ok() {
+            return; // running as root: permissions don't apply
+        }
+        assert_eq!((first.total_notes, first.total_words), (2, 3));
+        assert_eq!(cache.read().unwrap().len(), 1, "only the readable note is cached");
+        fs::set_permissions(r.p().join("b.md"), fs::Permissions::from_mode(0o644)).unwrap();
+        // Same time and size: the old code kept the cached 0 here.
+        assert_eq!(library_stats(r.p(), &cache).total_words, 4);
+        assert_eq!(cache.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stats_count_notes_and_reuse_the_cache() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join("f")).unwrap();
+        fs::write(r.p().join("f/a.md"), "\u{feff}one two[^1]\n\n[^1]: x").unwrap();
+        let cache = StatsCache::default();
+        let s = library_stats(r.p(), &cache);
+        assert_eq!((s.total_notes, s.total_folders, s.total_footnotes), (1, 1, 1));
+        assert_eq!(library_stats(r.p(), &cache), s);
+        assert!(!is_dataless(&r.p().join("f/a.md")));
     }
 
     #[test]

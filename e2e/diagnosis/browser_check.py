@@ -62,7 +62,7 @@ def main() -> int:
         PAGE = page
         page.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
         page.goto(LAUNCH)
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         page.get_by_text("diag", exact=True).first.wait_for(timeout=15000)
 
         # Startup line: version, OS, portable, port; never the launch secret.

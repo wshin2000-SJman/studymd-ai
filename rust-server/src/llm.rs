@@ -355,15 +355,19 @@ pub(crate) fn pinned_client(base: &ValidatedBase) -> Result<reqwest::Client, Str
 // ---------------------------------------------------------------------------
 
 pub async fn read_settings(State(state): State<Arc<AppState>>) -> Response {
-    let settings = state.config.load();
-    let mut public = state.config.to_public(&settings);
-    // Tell the UI once that a broken settings file (or some of its fields) was backed up and reset.
-    if let Some(notice) = state.config.take_reset_notice() {
-        public.settings_reset_backup = Some(notice.backup);
-        public.settings_reset_fields = Some(notice.fields);
-    }
-    public.notes_folder = Some(crate::notes::folder_status(&state));
-    Json(public).into_response()
+    // Reading settings.json and checking the folder wait for the disk (S-L9).
+    crate::notes::blocking(move || {
+        let settings = state.config.load();
+        let mut public = state.config.to_public(&settings);
+        // Tell the UI once that a broken settings file (or some of its fields) was backed up and reset.
+        if let Some(notice) = state.config.take_reset_notice() {
+            public.settings_reset_backup = Some(notice.backup);
+            public.settings_reset_fields = Some(notice.fields);
+        }
+        public.notes_folder = Some(crate::notes::folder_status(&state));
+        Json(public).into_response()
+    })
+    .await
 }
 
 pub async fn update_settings(
@@ -506,7 +510,7 @@ pub async fn update_settings(
     match tokio::task::spawn_blocking(save).await {
         Ok(Ok(saved)) => {
             let mut public = state.config.to_public(&saved);
-            public.notes_folder = Some(crate::notes::folder_status(&state));
+            public.notes_folder = Some(crate::notes::folder_status_async(&state).await);
             Json(public).into_response()
         }
         Ok(Err(crate::config::SaveError::Busy)) => {

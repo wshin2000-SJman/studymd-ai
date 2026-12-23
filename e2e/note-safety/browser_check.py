@@ -114,7 +114,7 @@ def main() -> int:
         page = ctx.new_page()
         page.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
         page.goto(LAUNCH)
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         page.get_by_text("eol-crlf", exact=True).first.wait_for(timeout=15000)
 
         # S-H1: opening a CRLF / BOM note changes nothing, not even the file time.
@@ -221,7 +221,7 @@ def main() -> int:
             f.write("x")
         os.rename(other, other + "-unplugged")
         page.reload()
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         banner = page.get_by_test_id("notes-folder-banner")
         banner.wait_for(timeout=10000)
         assert other in banner.inner_text() and "지워지지 않았습니다" in banner.inner_text(), banner.inner_text()
@@ -249,7 +249,7 @@ def main() -> int:
         # The stick comes back: put the real folder in place and check again.
         os.rmdir(other)
         page.reload()
-        page.wait_for_load_state("networkidle")
+        page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
         banner.wait_for(timeout=10000)
         os.rename(other + "-unplugged", other)
         banner.get_by_role("button", name="다시 확인").click()

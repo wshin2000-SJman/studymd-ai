@@ -8,6 +8,7 @@ import {
   setPluginEnabled,
 } from '../api/client';
 import { useLang, useT } from '../i18n/useT';
+import { resetPluginStartCount } from '../utils/pluginStart';
 import type { CatalogPlugin, InstalledPlugin } from '../types';
 
 function errorText(err: unknown): string {
@@ -69,6 +70,7 @@ export const PluginsSection: React.FC = () => {
   const install = (c: CatalogPlugin) =>
     run(`install:${c.id}`, async () => {
       await installPlugin(c.id);
+      resetPluginStartCount();
       setCatalog((list) =>
         list?.map((x) => (x.id === c.id ? { ...x, installed_version: x.version, update_available: false } : x)) ?? list
       );
@@ -78,6 +80,7 @@ export const PluginsSection: React.FC = () => {
     if (!window.confirm(tr.pluginsRemoveConfirm(p.name[lang] || p.id))) return;
     void run(`remove:${p.id}`, async () => {
       await removePlugin(p.id);
+      resetPluginStartCount();
       setCatalog((list) =>
         list?.map((x) => (x.id === p.id ? { ...x, installed_version: null, update_available: false } : x)) ?? list
       );
@@ -109,7 +112,10 @@ export const PluginsSection: React.FC = () => {
               disabled={busy !== null}
               onChange={(e) => {
                 const enabled = e.target.checked;
-                void run(`enabled:${p.id}`, () => setPluginEnabled(p.id, enabled));
+                void run(`enabled:${p.id}`, async () => {
+                  await setPluginEnabled(p.id, enabled);
+                  resetPluginStartCount();
+                });
               }}
               aria-label={p.name[lang] || p.id}
               className="h-3.5 w-3.5 accent-indigo-500"

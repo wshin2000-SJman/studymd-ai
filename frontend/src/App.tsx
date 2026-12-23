@@ -34,6 +34,7 @@ import {
   saveNote,
   setHistoryWarningHandler,
   setRelaunchGuard,
+  openPresence,
   snapshotNote,
   type SaveReason,
   listDrafts,
@@ -85,6 +86,10 @@ import {
   stableToc,
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
+import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
+import { Presence, browserPresenceLock } from './utils/presence';
+import { PluginStartWatch, pluginsChanged, safeModeReason, withoutSafe, type SafeModeReason } from './utils/safeMode';
+import { pluginStartStorage, sharePluginStartCount } from './utils/pluginStart';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import {
@@ -147,6 +152,7 @@ function noteNameOf(path: string): string {
 /** `reason`: a plugin or AI write replacing the note (the server always keeps the old text). */
 type SaveOptions = { force?: boolean; manual?: boolean; reason?: SaveReason };
 
+/** localStorage for the plugin start count, or null when the browser blocks it. */
 export default function App() {
   const lang = useLang();
   const tr = useT();
@@ -342,8 +348,26 @@ export default function App() {
     if (pluginsStartedRef.current) return;
     pluginsStartedRef.current = true;
     listPlugins()
-      .then((res) =>
-        loadPlugins(
+      .then(async (res) => {
+        const store = pluginStartStorage();
+        const any = res.plugins.some((p) => p.enabled && p.kind === 'web');
+        if (!any) return;
+        // S-L5: two starts in a row that never got past the plugins, or ?safe=1: plugins stay off.
+        const reason = safeModeReason(window.location.search, store);
+        if (reason) {
+          setPluginSafeMode(reason);
+          return;
+        }
+        const watch = new PluginStartWatch(store, (keepalive) => void sharePluginStartCount(store, keepalive));
+        const onError = () => watch.error();
+        const onLeave = () => watch.leave();
+        window.addEventListener('error', onError);
+        window.addEventListener('unhandledrejection', onError);
+        window.addEventListener('pagehide', onLeave);
+        watch.begin();
+        // Also on the server, before any plugin code runs (a hang stops this page for good).
+        await sharePluginStartCount(store);
+        await loadPlugins(
           res.plugins,
           (url) => import(/* @vite-ignore */ url) as Promise<PluginModule>,
           (p) =>
@@ -386,10 +410,23 @@ export default function App() {
             reportClientError(err, `plugin ${p.id} ${p.version} failed to start`);
             showToast(t().pluginLoadFailed(p.name[getLang()] || p.id));
           }
-        )
-      )
+        );
+        // Still running a while after the plugins loaded: this start counts as good.
+        window.removeEventListener('error', onError);
+        window.removeEventListener('unhandledrejection', onError);
+        watch.finish();
+      })
       .catch(() => {});
   }, [pluginSlots, showToast]);
+
+  const [pluginSafeMode, setPluginSafeMode] = useState<SafeModeReason | null>(null);
+  /** "Turn back on" on the safe-mode banner: clear the count and start again with plugins. */
+  const handleReenablePlugins = useCallback(async () => {
+    const store = pluginStartStorage();
+    pluginsChanged(store);
+    await sharePluginStartCount(store);
+    window.location.replace(withoutSafe(window.location.href));
+  }, []);
 
   /** Stores settings fetched from the server; tells the user once if the server had to reset a corrupt file. */
   const applyLoadedSettings = useCallback(
@@ -449,7 +486,7 @@ export default function App() {
   );
 
   /** `text` is now on disk: the note is clean if the editor still shows it. */
-  // Bumped 1.5 s after a save finishes, so backlink counts pick up new [[links]] (one fetch per pause).
+  // Bumped 5 s after the last save, so backlink counts pick up new [[links]] (one fetch per pause, S-L3).
   const [savedTick, setSavedTick] = useState(0);
   const savedTickTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -465,7 +502,7 @@ export default function App() {
       savedTickTimerRef.current = window.setTimeout(() => {
         savedTickTimerRef.current = null;
         setSavedTick((n) => n + 1);
-      }, 1500);
+      }, LINKS_REFRESH_DEBOUNCE_MS);
     },
     [clearDirtyCheck]
   );
@@ -618,6 +655,9 @@ export default function App() {
       // ignore non-critical stats refresh errors
     }
   }, []);
+  // After saves the stats wait for a 30 s pause: each refresh walks every note (S-L3).
+  const statsAfterSave = useRef(new Debouncer(STATS_REFRESH_DEBOUNCE_MS));
+  useEffect(() => () => statsAfterSave.current.cancel(), []);
 
   const fetchNoteList = useCallback(async () => {
     const info = await listNotesInfo();
@@ -899,7 +939,7 @@ export default function App() {
             const cur = currentDraft();
             if (cur) void journal.afterSave(cur, body);
           }
-          void refreshStats();
+          statsAfterSave.current.schedule(() => void refreshStats());
           return 'saved';
         } catch (err) {
           failure = err;
@@ -1070,6 +1110,8 @@ export default function App() {
 
   // Check in with the server so it knows the window is open; it stops by itself a few
   // minutes after the window is closed (there is no console window to close on Windows).
+  // The heartbeat stays as a fallback beside the presence connection.
+  const presenceRef = useRef<Presence | null>(null);
   useEffect(() => {
     let failures = 0;
     const ping = () => {
@@ -1086,13 +1128,28 @@ export default function App() {
     };
     ping();
     const timer = setInterval(ping, 30_000);
+    // The presence connection (S-M7): open while this window is open, also while the page's
+    // timers are paused (frozen tab, sleep), so the server doesn't stop under an open window.
+    const presence = new Presence({ open: openPresence, onGone: setServerGone, lock: browserPresenceLock() });
+    presenceRef.current = presence;
+    presence.start();
     const onVisible = () => {
-      if (document.visibilityState === 'visible') ping();
+      if (document.visibilityState === 'visible') {
+        ping();
+        presence.wake();
+      }
     };
+    const onBack = () => presence.wake();
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onBack);
+    window.addEventListener('pageshow', onBack);
     return () => {
       clearInterval(timer);
+      presence.stop();
+      presenceRef.current = null;
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onBack);
+      window.removeEventListener('pageshow', onBack);
     };
   }, []);
 
@@ -1782,6 +1839,8 @@ export default function App() {
       relaunchKeptRef.current = true;
       const d = currentDraft();
       if (d) void journal.write(d, { force: true });
+      // No working token any more: leave the presence lock to a window that has one.
+      presenceRef.current?.stop();
       setRelaunchKept(true);
       return true;
     });
@@ -1996,6 +2055,25 @@ export default function App() {
 
       {/* Main 3-Pane Body (Responsive) */}
       {/* The notes folder can't be used: say so (never an empty library that looks normal) */}
+      {pluginSafeMode && (
+        <div
+          role="alert"
+          data-testid="plugin-safe-mode-banner"
+          className="flex shrink-0 items-center gap-2 border-b border-amber-500/50 bg-amber-950/80 px-4 py-2 text-xs text-amber-100"
+        >
+          <span className="min-w-0 flex-1">
+            {pluginSafeMode === 'url' ? t().pluginSafeModeUrlBanner : t().pluginSafeModeBanner}
+          </span>
+          <button
+            type="button"
+            data-testid="plugin-safe-mode-reenable"
+            onClick={() => void handleReenablePlugins()}
+            className="shrink-0 rounded-md border border-amber-400/60 px-2 py-1 font-medium text-amber-50 hover:bg-amber-900"
+          >
+            {t().pluginSafeModeReenable}
+          </button>
+        </div>
+      )}
       {relaunchKept && (
         <div
           role="alert"

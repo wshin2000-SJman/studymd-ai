@@ -46,7 +46,7 @@ STARTED = time.time()  # the links were made just before this container started
 
 
 def app_loaded(page):
-    page.wait_for_load_state("networkidle")
+    page.wait_for_load_state("load")  # never "networkidle": /api/presence stays open
     page.get_by_text("launch", exact=True).first.wait_for(timeout=15000)
 
 
