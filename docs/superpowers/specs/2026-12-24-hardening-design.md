@@ -40,7 +40,7 @@ The user approved this order and split on 2026-12-24. Code signing of release bi
 - **S-H2:** automatic history in `<notes>/.history/<relative path>/<YYYYMMDD-HHMMSS>.md`. Inside the notes folder it moves and syncs with the notes.
   - Before an overwrite, a copy is taken at most once per note per 10 minutes.
   - A copy is always taken before a force overwrite, a conflict "Overwrite"/"Reload", a restore, a rename, a delete, or a plugin or AI write that replaces the whole note.
-  - Pruning: keep 50 per note, delete copies older than 90 days, cap `.history` at 1 GB (oldest first). Never prune the newest copy of a note.
+  - Pruning: keep 50 per note, delete copies older than 90 days, cap `.history` at 1 GB (oldest first). Never prune the newest copy of any history folder, even one with no note at its path (on a machine still syncing, notes can arrive after their history). A note's whole history is removed only when the user deletes it for good from the Trash (one item or "Empty trash"), and only where no note lives at that path and no other trash item refers to it.
   - A rename moves its history with it.
   - UI: a "Previous versions" panel for the open note lists times and sizes. It shows a version as a read-only preview with a difference view (simple line diff, no new package), and offers "Restore", which first copies the current text into history.
 - **S-L10:** a Trash view lists deleted notes with their original paths. It offers "Restore" (to the original path, or with ` (복원됨|restored) n` if that path is taken) and "Empty trash" (asks first). Leftover temp files are cleaned in every folder, not only the top one.

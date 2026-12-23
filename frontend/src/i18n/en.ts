@@ -438,4 +438,5 @@ export const en: typeof ko = {
   trashDeleted: 'Deleted for good.',
   historyKeepFailedToast: "The previous version couldn't be kept. Your note was saved. Please check the .history folder inside your notes folder.",
   trashForeignFile: "Not a note the app deleted (take it out of the .trash folder yourself)",
+  trashOutside: 'Made outside the app — clean it up yourself',
 };

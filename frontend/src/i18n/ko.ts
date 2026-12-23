@@ -436,4 +436,5 @@ export const ko = {
   trashDeleted: '영구 삭제했어요.',
   historyKeepFailedToast: '이전 판을 보관하지 못했습니다. 저장은 되었습니다. 노트 폴더 안 .history 폴더를 확인해 주세요.',
   trashForeignFile: '앱이 지운 노트가 아니에요(.trash 폴더에서 직접 꺼내 주세요)',
+  trashOutside: '앱 밖에서 생긴 항목 — 직접 정리해 주세요',
 };

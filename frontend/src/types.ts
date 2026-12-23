@@ -47,8 +47,11 @@ export interface TrashItem {
   /** False for items deleted before the app recorded where they came from. */
   known_path: boolean;
   deleted_at: string;
-  /** 'file': something the app didn't put there (listed, never restored as a note). */
-  kind: 'note' | 'folder' | 'file';
+  /**
+   * 'file': something the app didn't put there (listed, never restored as a note).
+   * 'outside': a name the app wouldn't make, or a link (listed, no actions at all).
+   */
+  kind: 'note' | 'folder' | 'file' | 'outside';
   /** Bytes for a note or file, number of notes inside for a folder. */
   size: number;
 }

@@ -5,6 +5,7 @@ import type { TrashItem } from '../types';
 import { useT } from '../i18n/useT.ts';
 import { t } from '../i18n/index.ts';
 import { formatSize, formatVersionTime } from './HistoryModal';
+import { canDelete, canRestore, emptyableIds } from '../utils/trashItems';
 
 interface TrashModalProps {
   /** After a restore: refresh the library and (for a note) open it. */
@@ -72,9 +73,10 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
   };
 
   const handleEmpty = () => {
-    if (!items?.length) return;
-    // Exactly what the user sees: anything trashed after the list loaded stays.
-    const ids = items.map((i) => i.id);
+    // Exactly what the user sees: anything trashed after the list loaded stays. Items made
+    // outside the app can't be deleted here.
+    const ids = emptyableIds(items ?? []);
+    if (!ids.length) return;
     if (!window.confirm(t().trashEmptyConfirm(ids.length))) return;
     void run(async () => {
       await emptyTrash(ids);
@@ -102,7 +104,7 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
             type="button"
             data-testid="trash-empty"
             onClick={handleEmpty}
-            disabled={busy || !items?.length}
+            disabled={busy || emptyableIds(items ?? []).length === 0}
             className="rounded-md border border-rose-500/50 px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10 disabled:opacity-40"
           >
             {tr.trashEmpty}
@@ -140,13 +142,17 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
                 <div className="truncate text-[10px] text-slate-500">
                   {tr.trashDeletedAt(formatVersionTime(item.deleted_at))}
                   {' · '}
-                  {item.kind === 'folder' ? tr.trashFolderBadge(item.size) : formatSize(item.size)}
+                  {item.kind === 'outside'
+                    ? tr.trashOutside
+                    : item.kind === 'folder'
+                      ? tr.trashFolderBadge(item.size)
+                      : formatSize(item.size)}
                   {item.kind === 'file'
                     ? ` · ${tr.trashForeignFile}`
-                    : !item.known_path && ` · ${tr.trashUnknownPath}`}
+                    : item.kind !== 'outside' && !item.known_path && ` · ${tr.trashUnknownPath}`}
                 </div>
               </div>
-              {item.kind !== 'file' && (
+              {canRestore(item) && (
                 <button
                   type="button"
                   data-testid="trash-restore"
@@ -158,14 +164,16 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
                   {tr.trashRestore}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => handleDelete(item)}
-                disabled={busy}
-                className="shrink-0 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40"
-              >
-                {tr.trashDeleteForever}
-              </button>
+              {canDelete(item) && (
+                <button
+                  type="button"
+                  onClick={() => handleDelete(item)}
+                  disabled={busy}
+                  className="shrink-0 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40"
+                >
+                  {tr.trashDeleteForever}
+                </button>
+              )}
             </li>
           ))}
         </ul>
