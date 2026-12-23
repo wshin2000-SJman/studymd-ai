@@ -20,7 +20,7 @@ env:
 
 jobs:
   linux:
-    name: Linux - frontend tests & build, Rust tests
+    name: Linux - frontend tests & build, voice plugin tests, Rust tests
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -41,6 +41,14 @@ jobs:
           npm ci
           npm test
           npm run build
+
+      # Voice chat plugin: unit tests and type check (src and tests). No install scripts run.
+      - name: Test & type-check voice chat plugin
+        working-directory: plugins/mtl-voice-chat
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run typecheck
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10

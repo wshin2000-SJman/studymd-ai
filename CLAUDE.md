@@ -19,6 +19,6 @@
 - 위키링크(`[[...]]`) 해석 규칙(대소문자·NFC·`.md`·`#`·같은 폴더 우선·`/이름`=맨 위 폴더)은 `frontend/src/utils/wikiLink.ts` 한 곳에만 있다. 서버 `links.rs`는 원본 대상 글자만 모아 준다. 링크·백링크·그래프는 설정의 "추가 기능" 스위치(localStorage `studymd_links_feature`)가 켜졌을 때만 불러온다.
 - 플러그인은 `<data_dir>/plugins/<id>/`에 산다(`pkg/`=패키지, 업데이트 때 이것만 바꿈. `config.json`·`data/`는 남김). 파일은 `/api/plugins/files/`로 켜진 것만 내주고, 화면은 `frontend/src/plugins/loader.ts`가 불러온다. 서명은 없다: GitHub 릴리스 `plugins-index`의 목록(HTTPS)에 적힌 크기·SHA-256과 맞아야 설치한다. `MTL_PLUGIN_INDEX_URL`(시험용 목록 주소)은 디버그 빌드에서만 읽는다.
 - `/api/audio/*`(음성 글자로/소리로 중계)는 플러그인 `mtl-voice-chat`이 설치돼 있고 켜진 때만 열린다(아니면 404, `audio::PLUGIN_ID`). 새 음성 API도 같은 검사를 거치게 한다.
-- 음성 엔진 설정(OpenAI/Gemini/로컬, 키·주소·목소리)은 `settings.json`의 `voice`에만 두고 플러그인 `config.json`에는 넣지 않는다(키가 플러그인 폴더에 남지 않게).
+- 음성 엔진 설정(엔진 OpenAI/Gemini/직접 지정 서버, 목소리, 주소)은 `settings.json`의 `voice`에, 키는 `settings.json`의 `api_keys`(`openai`, `gemini`, `voice_local`)에 둔다. 플러그인 `config.json`에는 절대 넣지 않는다(키가 플러그인 폴더에 남지 않게).
 - 플러그인은 서버를 `host.api`로만 부른다(세션 토큰 헤더가 자동으로 붙음). 플러그인 안에서 `fetch`로 직접 부르면 401이 난다.
 - 음성 대화 플러그인(`plugins/mtl-voice-chat`): `@ricky0123/vad-web`는 패키지 첫 파일 말고 `dist/real-time-vad.js`에서 불러온다(첫 파일은 WebGPU까지 든 onnxruntime-web 전체를 끌어와 묶음이 4배가 된다). Vite는 글자 그대로 쓴 `new URL('…', import.meta.url)`을 자산으로 바꿔 버리므로 `import.meta.url`을 변수에 담아 쓴다. 브라우저 확인은 `plugins/mtl-voice-chat/e2e/run.sh`(시험 폴더를 `/tmp` 아래 두면 앱이 시스템 폴더라며 거부한다).
