@@ -290,7 +290,8 @@ export async function updateSettings(payload: {
   });
 }
 
-const AUDIO_TIMEOUT_MS = 60_000;
+/** Longer than the server's 60 s upstream timeout (audio.rs UPSTREAM_TIMEOUT), so its own message reaches the user. */
+export const AUDIO_TIMEOUT_MS = 70_000;
 
 /** Speech to text: a WAV recording in, the recognised text out. */
 export async function transcribeAudio(wav: Blob, signal?: AbortSignal): Promise<string> {

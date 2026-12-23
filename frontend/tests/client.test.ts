@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -369,4 +369,8 @@ test('non-stream: live model list waits longer than 30 s (45 s budget)', async (
   assert.equal(settled, false);
   mock.timers.tick(15_000);
   await assert.rejects(pending, { message: TIMEOUT_MSG });
+});
+
+test('audio client timeout outlasts the server upstream timeout (60 s)', () => {
+  assert.equal(AUDIO_TIMEOUT_MS, 70_000);
 });

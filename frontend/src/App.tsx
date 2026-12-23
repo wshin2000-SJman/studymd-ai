@@ -63,6 +63,7 @@ import { useLinksFeature } from './utils/linksFeature';
 import { backlinksFor, newNotePathFor, parseWikiTarget, resolveWikiTarget, type Backlink } from './utils/wikiLink';
 import { useNoteLinks } from './utils/useNoteLinks';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { voiceSettingsOrDefault } from './utils/voiceSettings';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
 import { useT, useLang } from './i18n/useT';
 import { getLang, setLang, t } from './i18n/index';
@@ -76,7 +77,6 @@ import type {
   NoteSummary,
   SearchMatch,
   TocItem,
-  VoiceSettings,
 } from './types';
 
 const FollowUpModal = lazyWithRetry(() =>
@@ -258,7 +258,7 @@ export default function App() {
                 getVoiceSettings: async () => {
                   const s = await getSettings();
                   return {
-                    voice: s.voice as VoiceSettings,
+                    voice: voiceSettingsOrDefault(s.voice),
                     hasLocalKey: s.has_api_keys?.voice_local === true,
                     hasKey: s.has_api_keys ?? {},
                   };
