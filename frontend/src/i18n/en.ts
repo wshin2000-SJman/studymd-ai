@@ -107,6 +107,8 @@ export const en: typeof ko = {
   http413Msg: 'The file or note is too large.',
   http5xxMsg: 'A server error occurred.',
   relaunchMsg: 'The connection was lost. Please reopen the app from its icon.',
+  relaunchKeptBanner: 'The app was restarted. Please reopen it from its icon. The text you were writing is kept, and you can bring it back when you reopen the app.',
+  noteLinkNotFound: (target: string) => `The linked note was not found: ${target}`,
   aiResponseError: 'An error occurred during the AI response.',
   serverUnreachable: 'Could not connect to the server.',
   streamUnreadable: 'Could not read the streaming response.',

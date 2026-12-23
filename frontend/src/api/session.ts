@@ -21,6 +21,17 @@ export interface SessionEnv {
   replaceUrl: (url: string) => void;
   /** Loads `url` (`location.replace`): a used or expired link then shows the server's page. */
   loadUrl: (url: string) => void;
+  /**
+   * Asked before leaving for the "reopen the app" page. True means the page must stay: the open
+   * note has unsaved text, which the app has just kept and now shows a banner for.
+   */
+  keepOpen?: () => boolean;
+}
+
+/** Leaves for the server's "reopen the app" page, unless the app must keep this page open. */
+function relaunch(env: SessionEnv): void {
+  if (env.keepOpen?.()) return;
+  env.loadUrl(RELAUNCH_PATH);
 }
 
 export function launchCodeFrom(search: string): string | null {
@@ -89,9 +100,15 @@ export async function obtainToken(env: SessionEnv): Promise<string> {
       env.replaceUrl(withoutLaunch(env.href));
       return kept;
     }
-    // Used or expired, and nothing kept: load the link again so the server shows its
-    // "already used or expired" page.
-    env.loadUrl(env.href);
+    if (r.status === 401) {
+      // Used or expired, and nothing kept: load the link again so the server shows its
+      // "already used or expired" page (the code is gone, so this cannot loop).
+      env.loadUrl(env.href);
+    } else {
+      // Refused for another reason (403: origin) or no answer: the code may still be waiting,
+      // so loading the link again could repeat this for two minutes. Ask to reopen instead.
+      relaunch(env);
+    }
     return '';
   }
   const kept = stored(env);
@@ -100,9 +117,10 @@ export async function obtainToken(env: SessionEnv): Promise<string> {
   if (r.ok) {
     store(env, r.token);
   } else if (r.status === 401) {
-    // A tab opened by hand at / (no link, nothing kept): show the server's "reopen the app"
-    // page rather than an app that looks empty.
-    env.loadUrl(RELAUNCH_PATH);
+    // A tab opened by hand at / (no link, nothing kept), or the app was restarted: show the
+    // server's "reopen the app" page rather than an app that looks empty, unless unsaved
+    // text keeps this page open (`keepOpen`).
+    relaunch(env);
   }
   return r.token;
 }
@@ -117,7 +135,7 @@ export function forgetToken(env: Pick<SessionEnv, 'storage'>): void {
 }
 
 /** The real page's environment (null pieces under node tests). */
-export function browserEnv(): SessionEnv {
+export function browserEnv(keepOpen?: () => boolean): SessionEnv {
   const w = typeof window !== 'undefined' ? window : undefined;
   let storage: SessionEnv['storage'] = null;
   try {
@@ -138,5 +156,6 @@ export function browserEnv(): SessionEnv {
       }
     },
     loadUrl: (url) => w?.location?.replace(url),
+    keepOpen,
   };
 }

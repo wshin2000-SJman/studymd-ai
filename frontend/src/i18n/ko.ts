@@ -105,6 +105,8 @@ export const ko = {
   http413Msg: '파일이나 노트가 너무 큽니다.',
   http5xxMsg: '서버 오류가 발생했습니다.',
   relaunchMsg: '연결이 끊겼습니다. 앱 아이콘으로 다시 열어 주세요.',
+  relaunchKeptBanner: '앱이 다시 시작되었습니다. 앱 아이콘으로 다시 열어 주세요. 쓰던 글은 보관되어 있고 다시 열면 되살릴 수 있습니다.',
+  noteLinkNotFound: (target: string) => `링크한 노트를 찾을 수 없습니다: ${target}`,
   aiResponseError: 'AI 응답 중 오류가 발생했습니다.',
   serverUnreachable: '서버에 연결할 수 없습니다.',
   streamUnreadable: '스트리밍 응답을 읽을 수 없습니다.',

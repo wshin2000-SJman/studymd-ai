@@ -22,6 +22,7 @@ function env(opts: {
   href: string;
   storage?: ReturnType<typeof memoryStorage> | null;
   answer: (code: string) => Response;
+  keepOpen?: () => boolean;
 }): { env: SessionEnv; seen: Seen } {
   const seen: Seen = { bodies: [], replaced: [], loaded: [] };
   const u = new URL(opts.href);
@@ -40,6 +41,7 @@ function env(opts: {
       }) as typeof fetch,
       replaceUrl: (url) => seen.replaced.push(url),
       loadUrl: (url) => seen.loaded.push(url),
+      keepOpen: opts.keepOpen,
     },
   };
 }
@@ -116,4 +118,27 @@ test('a token that stopped working is forgotten', () => {
   const storage = memoryStorage({ [TOKEN_KEY]: 'old' });
   forgetToken({ storage });
   assert.equal(storage.map.has(TOKEN_KEY), false);
+});
+
+test('a launch code refused for another reason (403) or not answered: no reload of the link (it may still wait)', async () => {
+  for (const answer of [() => new Response('{}', { status: 403 }), () => { throw new Error('down'); }]) {
+    const { env: e, seen } = env({ href: 'http://127.0.0.1:8000/?launch=waiting', answer });
+    assert.equal(await obtainToken(e), '');
+    assert.deepEqual(seen.loaded, [RELAUNCH_PATH], 'the "reopen the app" page, once');
+    assert.equal(seen.loaded.includes('http://127.0.0.1:8000/?launch=waiting'), false);
+  }
+});
+
+test('a restarted app with unsaved text: the page stays (the app keeps the text and shows a banner)', async () => {
+  let asked = 0;
+  const { env: e, seen } = env({ href: 'http://127.0.0.1:8000/', answer: refused, keepOpen: () => { asked += 1; return true; } });
+  assert.equal(await obtainToken(e), '');
+  assert.equal(asked, 1);
+  assert.deepEqual(seen.loaded, [], 'no navigation away from unsaved text');
+});
+
+test('a restarted app with nothing unsaved: goes to the "reopen the app" page', async () => {
+  const { env: e, seen } = env({ href: 'http://127.0.0.1:8000/', answer: refused, keepOpen: () => false });
+  assert.equal(await obtainToken(e), '');
+  assert.deepEqual(seen.loaded, [RELAUNCH_PATH]);
 });

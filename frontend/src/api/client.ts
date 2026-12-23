@@ -78,11 +78,24 @@ function noteHistoryWarning<T>(answer: T): T {
 }
 
 let cachedSessionToken: string | null = null;
+let relaunchGuard: (() => boolean) | null = null;
+
+/**
+ * Asked before the page leaves for the "reopen the app" page (no working token). Return true to
+ * stay (the app kept unsaved text and shows a banner).
+ */
+export function setRelaunchGuard(guard: (() => boolean) | null): void {
+  relaunchGuard = guard;
+}
+
+function sessionEnv() {
+  return browserEnv(() => relaunchGuard?.() ?? false);
+}
 let sessionTokenPromise: Promise<string> | null = null;
 
 async function fetchFreshSessionToken(): Promise<string> {
   if (!sessionTokenPromise) {
-    sessionTokenPromise = obtainToken(browserEnv())
+    sessionTokenPromise = obtainToken(sessionEnv())
       .then((token) => {
         if (token) cachedSessionToken = token;
         return token;
@@ -113,7 +126,7 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
   // Auto-recover once on 401 (e.g., local backend restarted with a fresh session token)
   if (res.status === 401 && !init.signal?.aborted) {
     cachedSessionToken = null;
-    forgetToken(browserEnv());
+    forgetToken(sessionEnv());
     const freshToken = await fetchFreshSessionToken();
     if (freshToken) {
       const retryHeaders = new Headers(init.headers);
