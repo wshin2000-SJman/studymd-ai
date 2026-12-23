@@ -9,6 +9,7 @@ mod links;
 mod plugins;
 mod llm;
 mod history;
+mod drafts;
 mod trash;
 mod notes;
 
@@ -700,6 +701,10 @@ fn housekeeping(state: &AppState) {
     let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
     cleanup_stale_temp_files_tree(&notes_root, hour, 24);
     cleanup_stale_temp_files(&state.config.data_dir, hour);
+    let old_drafts = drafts::cleanup(&state.config.data_dir);
+    if old_drafts > 0 {
+        eprintln!("[drafts] removed {old_drafts} unsaved-text copies older than {} days", drafts::MAX_AGE_DAYS);
+    }
     let pruned = history::prune_all(&notes_root);
     if pruned > 0 {
         eprintln!("[history] removed {pruned} old earlier versions");
@@ -735,6 +740,8 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/history/version", get(notes::read_version))
         .route("/api/history/snapshot", post(notes::snapshot_note))
         .route("/api/history/restore", post(notes::restore_version))
+        .route("/api/drafts", get(drafts::list_drafts).put(drafts::put_draft).delete(drafts::delete_draft))
+        .route("/api/drafts/item", get(drafts::get_draft))
         .route("/api/trash", get(trash::list_trash))
         .route("/api/trash/restore", post(trash::restore_item))
         .route("/api/trash/delete", post(trash::delete_item))
@@ -1415,6 +1422,43 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         // No token, no access.
         let r = app.oneshot(get("/api/trash").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // PR 3 (S-M6): unsaved text is kept in <data_dir>/drafts/ through the API (token needed),
+    // listed only for the notes folder in use, and works while the notes folder is missing.
+    #[tokio::test]
+    async fn drafts_routes() {
+        let t = TmpDir::new();
+        let notes = t.0.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let app = build_app(test_state(&t));
+        let list = body_json(app.clone().oneshot(authed(Method::GET, "/api/drafts").body(Body::empty()).unwrap()).await.unwrap()).await;
+        let root = list["root_id"].as_str().unwrap().to_string();
+        assert_eq!(list["drafts"].as_array().unwrap().len(), 0);
+        let body = serde_json::json!({ "root_id": root, "path": "a b/n.md", "text": "typed", "base_hash": "h", "saved_at": 5 });
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/drafts", &body.to_string())).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let other = serde_json::json!({ "root_id": "0123456789abcdef", "path": "x.md", "text": "elsewhere" });
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/drafts", &other.to_string())).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let list = body_json(app.clone().oneshot(authed(Method::GET, "/api/drafts").body(Body::empty()).unwrap()).await.unwrap()).await;
+        let drafts = list["drafts"].as_array().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0]["path"], "a b/n.md");
+        let uri = format!("/api/drafts/item?root_id={root}&path=a%20b%2Fn.md");
+        let item = body_json(app.clone().oneshot(authed(Method::GET, &uri).body(Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(item["text"], "typed");
+        // The notes folder going missing does not stop the text from being kept.
+        std::fs::remove_dir_all(&notes).unwrap();
+        let r = app.clone().oneshot(json_req(Method::PUT, "/api/drafts", &body.to_string())).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app.clone().oneshot(authed(Method::DELETE, &format!("/api/drafts?root_id={root}&path=a%20b%2Fn.md")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app.clone().oneshot(authed(Method::GET, &uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // No token, no access.
+        let r = app.oneshot(get("/api/drafts").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
