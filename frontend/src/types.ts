@@ -93,3 +93,36 @@ export interface FollowUpSelection {
 }
 
 export type InsertMode = 'below_details' | 'below_callout' | 'footnote' | 'drop_spot';
+
+export interface LocalText {
+  ko: string;
+  en: string;
+}
+
+/** An installed plugin, from GET /api/plugins. */
+export interface InstalledPlugin {
+  id: string;
+  name: LocalText;
+  version: string;
+  enabled: boolean;
+  kind: string;
+  /** Entry module path inside the package (web plugins). */
+  entry: string;
+}
+
+export interface PluginList {
+  app_version: string;
+  plugins: InstalledPlugin[];
+}
+
+/** An entry of the official plugin list, from POST /api/plugins/catalog. */
+export interface CatalogPlugin {
+  id: string;
+  name: LocalText;
+  description: LocalText;
+  version: string;
+  min_app_version: string;
+  installed_version: string | null;
+  update_available: boolean;
+  compatible: boolean;
+}

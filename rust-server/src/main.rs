@@ -5,6 +5,7 @@
 mod config;
 mod i18n;
 mod links;
+mod plugins;
 mod llm;
 mod notes;
 
@@ -89,6 +90,10 @@ pub struct AppState {
     pub had_client: AtomicBool,
     /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
     pub settings_lock: tokio::sync::Mutex<()>,
+    /// Catalog and package downloads (https only; fails when no data arrives for 30 s).
+    pub plugin_client: reqwest::Client,
+    /// Serializes plugin install / enable / remove.
+    pub plugin_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -268,7 +273,9 @@ async fn security_middleware(
         }
 
         let is_public = path == "/api/health" || path == "/api/session";
-        let is_asset_get = method == Method::GET && path.starts_with("/api/notes/assets/");
+        // Also plugin files: a module import() cannot send the token header.
+        let is_asset_get = method == Method::GET
+            && (path.starts_with("/api/notes/assets/") || path.starts_with("/api/plugins/files/"));
         if !is_public {
             let headers = req.headers();
             let header_ok = headers
@@ -379,6 +386,8 @@ fn content_type_for(path: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "ttf" => "font/ttf",
         "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "onnx" | "bin" => "application/octet-stream",
         _ => "application/octet-stream",
     }
 }
@@ -689,6 +698,13 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/models/fetch", post(llm::fetch_live_models))
         .route("/api/chat/stream", post(llm::chat_stream))
         .route("/api/chat/followup/stream", post(llm::followup_stream))
+        .route("/api/plugins", get(plugins::list_plugins))
+        .route("/api/plugins/catalog", post(plugins::get_catalog))
+        .route("/api/plugins/install", post(plugins::install))
+        .route("/api/plugins/files/:id/*path", get(plugins::serve_file))
+        .route("/api/plugins/:id", delete(plugins::remove_route))
+        .route("/api/plugins/:id/enabled", post(plugins::set_enabled_route))
+        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config))
         .route("/api/notes", get(notes::list_notes).post(notes::create_note))
         .route("/api/notes/stats", get(notes::get_library_stats))
         .route("/api/notes/links", get(links::get_note_links))
@@ -819,6 +835,16 @@ async fn main() {
             )
         });
 
+    let plugin_client = plugins::build_client().unwrap_or_else(|e| {
+        startup_fail(
+            Some(&data_dir),
+            &both!(
+                "인터넷 연결 준비(HTTP 클라이언트)에 실패했습니다: {e}",
+                "Could not set up the internet connection (HTTP client): {e}"
+            ),
+        )
+    });
+
     let state = Arc::new(AppState {
         config,
         stats_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -833,6 +859,8 @@ async fn main() {
         last_seen_secs: AtomicU64::new(0),
         had_client: AtomicBool::new(false),
         settings_lock: tokio::sync::Mutex::new(()),
+        plugin_client,
+        plugin_lock: tokio::sync::Mutex::new(()),
     });
     // Without a console window there is nothing to close, so stop when the app window is gone.
     // Not with --no-browser or the dev server, where the user stops it by hand.
@@ -1019,6 +1047,8 @@ mod tests {
             last_seen_secs: AtomicU64::new(0),
             had_client: AtomicBool::new(false),
             settings_lock: tokio::sync::Mutex::new(()),
+            plugin_client: plugins::build_client().unwrap(),
+            plugin_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1242,5 +1272,130 @@ mod tests {
             startup_fail_dialog_text("포트 오류", None),
             "My Tiny Library를 시작하지 못했습니다.\nMy Tiny Library could not start.\n\n포트 오류"
         );
+    }
+
+    // --- plugins ---
+
+    fn plugins_dir(t: &TmpDir) -> std::path::PathBuf {
+        t.0.join("data").join("plugins")
+    }
+
+    fn install_fixture(t: &TmpDir, id: &str) {
+        let bytes = plugins::tests::good_package(id, "0.1.0");
+        plugins::install_package(&plugins_dir(t), &plugins::tests::entry_for(id, "0.1.0", &bytes), &bytes).unwrap();
+    }
+
+    fn authed(method: Method, uri: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8000")
+            .header("x-studymd-token", TOKEN)
+    }
+
+    fn json_req(method: Method, uri: &str, body: &str) -> axum::http::Request<Body> {
+        authed(method, uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_plugins_empty_then_installed() {
+        let t = TmpDir::new();
+        let v = body_json(send(&t, authed(Method::GET, "/api/plugins").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["plugins"].as_array().unwrap().len(), 0);
+        install_fixture(&t, "hello");
+        let v = body_json(send(&t, authed(Method::GET, "/api/plugins").body(Body::empty()).unwrap()).await).await;
+        let p = &v["plugins"][0];
+        assert_eq!(p["id"], "hello");
+        assert_eq!(p["version"], "0.1.0");
+        assert_eq!(p["enabled"], true);
+        assert_eq!(p["kind"], "web");
+        assert_eq!(p["entry"], "web/index.js");
+        assert_eq!(p["name"]["en"], "Hello");
+    }
+
+    #[tokio::test]
+    async fn enabled_toggle_persists() {
+        let t = TmpDir::new();
+        install_fixture(&t, "hello");
+        let r = send(&t, json_req(Method::POST, "/api/plugins/hello/enabled", r#"{"enabled":false}"#)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/plugins").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["plugins"][0]["enabled"], false);
+        let r = send(&t, json_req(Method::POST, "/api/plugins/nope/enabled", r#"{"enabled":true}"#)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn files_only_for_enabled() {
+        let t = TmpDir::new();
+        install_fixture(&t, "hello");
+        let r = send(&t, authed(Method::GET, "/api/plugins/files/hello/web/index.js").body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/javascript");
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&bytes[..], b"export function activate() {}");
+        send(&t, json_req(Method::POST, "/api/plugins/hello/enabled", r#"{"enabled":false}"#)).await;
+        let r = send(&t, authed(Method::GET, "/api/plugins/files/hello/web/index.js").body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn files_reject_traversal() {
+        let t = TmpDir::new();
+        install_fixture(&t, "hello");
+        std::fs::write(plugins_dir(&t).join("hello").join("config.json"), "{}").unwrap();
+        for bad in [
+            "/api/plugins/files/hello/../installed.json",
+            "/api/plugins/files/hello/%2e%2e/installed.json",
+            "/api/plugins/files/hello/..%2Finstalled.json",
+            "/api/plugins/files/hello/..%2Fconfig.json",
+            "/api/plugins/files/hello/web%5C..%5Cmanifest.json",
+            "/api/plugins/files/hello/%2Fetc%2Fpasswd",
+        ] {
+            let r = send(&t, authed(Method::GET, bad).body(Body::empty()).unwrap()).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_config_roundtrip_and_cap() {
+        let t = TmpDir::new();
+        install_fixture(&t, "hello");
+        let v = body_json(send(&t, authed(Method::GET, "/api/plugins/hello/config").body(Body::empty()).unwrap()).await).await;
+        assert!(v.is_null());
+        let r = send(&t, json_req(Method::PUT, "/api/plugins/hello/config", r#"{"a":1}"#)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/plugins/hello/config").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v, serde_json::json!({"a":1}));
+        let big = format!(r#"{{"a":"{}"}}"#, "x".repeat(70 * 1024));
+        let r = send(&t, json_req(Method::PUT, "/api/plugins/hello/config", &big)).await;
+        assert!(matches!(r.status(), StatusCode::PAYLOAD_TOO_LARGE | StatusCode::BAD_REQUEST), "{}", r.status());
+        let r = send(&t, json_req(Method::PUT, "/api/plugins/nope/config", r#"{"a":1}"#)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = send(&t, authed(Method::GET, "/api/plugins/nope/config").body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn remove_plugin_route() {
+        let t = TmpDir::new();
+        install_fixture(&t, "hello");
+        let r = send(&t, authed(Method::DELETE, "/api/plugins/hello").body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!plugins_dir(&t).join("hello").exists());
+        let r = send(&t, authed(Method::DELETE, "/api/plugins/hello").body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn wasm_mime() {
+        assert_eq!(content_type_for("a.wasm"), "application/wasm");
+        assert_eq!(content_type_for("m.onnx"), "application/octet-stream");
+        assert_eq!(content_type_for("a.mjs"), "text/javascript");
     }
 }

@@ -91,6 +91,8 @@ interface NoteWorkspaceProps {
   onOpenGraph?: () => void;
   /** Fetch the links again (the popover was opened). */
   onReloadLinks?: () => void;
+  /** Plugins' top bar slot (a stable element owned by App), shown next to the link buttons. */
+  pluginSlot?: HTMLElement;
 }
 
 type ViewMode = 'preview' | 'split' | 'edit';
@@ -119,8 +121,17 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   onOpenBacklink,
   onOpenGraph,
   onReloadLinks,
+  pluginSlot,
 }) => {
   const tr = useT();
+  // The slot element lives in App; move it in here while this top bar is shown.
+  const attachPluginSlot = useCallback(
+    (el: HTMLSpanElement | null) => {
+      if (el && pluginSlot) el.appendChild(pluginSlot);
+      else pluginSlot?.remove();
+    },
+    [pluginSlot]
+  );
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
     typeof window !== 'undefined' && window.innerWidth < 640 ? 'preview' : 'split'
   );
@@ -604,6 +615,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               </div>
             </ErrorBoundary>
           )}
+          {pluginSlot && <span ref={attachPluginSlot} className="contents" />}
         </div>
 
         <div className="flex items-center gap-1.5">

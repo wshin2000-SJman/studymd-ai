@@ -1,0 +1,12 @@
+{
+  "id": "mtl-hello",
+  "name": { "ko": "인사 시험", "en": "Hello test" },
+  "description": {
+    "ko": "플러그인 설치를 시험하는 작은 플러그인입니다. 노트 위쪽에 인사 버튼을 하나 놓습니다.",
+    "en": "A tiny plugin for testing plugin installs. It puts a hello button above the note."
+  },
+  "version": "0.1.0",
+  "min_app_version": "1.0.4",
+  "kind": "web",
+  "web": { "entry": "web/index.js" }
+}

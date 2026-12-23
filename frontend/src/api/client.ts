@@ -1,10 +1,13 @@
 import { getLang, t } from '../i18n/index.ts';
 import type {
   AppSettings,
+  CatalogPlugin,
+  InstalledPlugin,
   LibraryStats,
   NoteContent,
   NoteLinks,
   NoteSummary,
+  PluginList,
   SearchMatch,
 } from '../types';
 
@@ -16,6 +19,9 @@ const MODEL_LIST_TIMEOUT_MS = 45_000;
 const SSE_IDLE_TIMEOUT_MS = 90_000;
 // Rename/move and folder delete may move many files (and chat assets) on a slow disk.
 const PATH_OP_TIMEOUT_MS = 60_000;
+// The server has no limit on the whole package download (it fails only when no data arrives for 30 s),
+// so wait long enough that a slow line does not show "failed" while the install still finishes.
+const PLUGIN_INSTALL_TIMEOUT_MS = 600_000;
 
 
 /** Error from the local server, with the HTTP status (0 = no response). */
@@ -499,4 +505,40 @@ export async function streamFollowUp(
   signal?: AbortSignal
 ): Promise<void> {
   return streamSse('/api/chat/followup/stream', params, callbacks, signal);
+}
+
+// --- plugins ---
+
+function jsonInit(method: string, body: unknown): RequestInit {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+}
+
+export async function listPlugins(): Promise<PluginList> {
+  return apiJson<PluginList>('/api/plugins');
+}
+
+/** The official plugin list (asks GitHub; only when the user presses the button). */
+export async function getPluginCatalog(): Promise<CatalogPlugin[]> {
+  const res = await apiJson<{ plugins: CatalogPlugin[] }>('/api/plugins/catalog', { method: 'POST' });
+  return res.plugins;
+}
+
+export async function installPlugin(id: string): Promise<InstalledPlugin> {
+  return apiJson<InstalledPlugin>('/api/plugins/install', jsonInit('POST', { id }), PLUGIN_INSTALL_TIMEOUT_MS);
+}
+
+export async function setPluginEnabled(id: string, enabled: boolean): Promise<void> {
+  await apiJson(`/api/plugins/${encodeURIComponent(id)}/enabled`, jsonInit('POST', { enabled }));
+}
+
+export async function removePlugin(id: string): Promise<void> {
+  await apiJson(`/api/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function getPluginConfig(id: string): Promise<unknown> {
+  return apiJson<unknown>(`/api/plugins/${encodeURIComponent(id)}/config`);
+}
+
+export async function setPluginConfig(id: string, value: unknown): Promise<void> {
+  await apiJson(`/api/plugins/${encodeURIComponent(id)}/config`, jsonInit('PUT', value));
 }
