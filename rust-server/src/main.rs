@@ -94,9 +94,9 @@ p{margin:0;color:#5c4f42}
 </head>
 <body>
 <main>
-<h1>이 링크는 이미 쓰였거나 만료되었습니다</h1>
+<h1>이 링크는 더 이상 쓸 수 없습니다</h1>
 <p>이 링크는 이미 쓰였거나 만료되었습니다. 앱을 다시 실행해 주세요. 보안을 위해 앱을 여는 링크는 한 번만, 1분 안에만 쓸 수 있습니다.</p>
-<h1 style="margin-top:2rem">This link was already used or has expired</h1>
+<h1 style="margin-top:2rem">This link no longer works</h1>
 <p>This link was already used or has expired. Please start the app again. For security, the link that opens the app works only once, within one minute.</p>
 </main>
 </body>
