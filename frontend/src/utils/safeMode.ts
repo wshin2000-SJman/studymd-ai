@@ -6,9 +6,9 @@
  * - Each start that loads plugins first adds one to `studymd_plugin_start_failures` (kept in
  *   localStorage and, through ui-state, on the server, so another port sees it too).
  * - Once the page has run for `STARTED_AFTER_MS` after the plugins loaded, the count goes back to 0.
- * - Closing or reloading the page before that takes the one back off (a quick look is not a failed
- *   start), unless the page had an error while the plugins were loading (`PluginStartWatch`). A
- *   hang never gets to run that, so it stays counted.
+ * - Closing or reloading the page after the plugins loaded but before that takes the one back off
+ *   (a quick look is not a failed start), unless the page had an error while they were loading
+ *   (`PluginStartWatch`). Leaving while they are still loading stays counted, and so does a hang.
  * - After `SAFE_AFTER` starts in a row that never got there, the app opens with plugins off and a
  *   banner with "turn them back on". `?safe=1` in the address does the same at once.
  * - Turning a plugin on or off, removing one, or "turn back on" clears the count (`pluginsChanged`).
@@ -111,8 +111,10 @@ export class PluginStartWatch {
   }
 
   leave(): void {
-    if (!this.counted || this.good || this.errored) return;
-    // A quick close or reload: this start was never a failure.
+    // Gone while the plugins were still loading (a plugin that reloads the page from
+    // `activate`, or an error): that start stays counted. A person rarely leaves that fast.
+    if (!this.counted || this.good || this.errored || !this.finished) return;
+    // A quick close or reload after loading: this start was never a failure.
     this.counted = false;
     write(this.storage, Math.max(0, startFailures(this.storage) - 1));
     this.share(true);

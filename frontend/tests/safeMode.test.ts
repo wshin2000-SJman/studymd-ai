@@ -76,7 +76,7 @@ test('a start is good once the app stayed up a few seconds after the plugins loa
   assert.deepEqual(shared, [false]);
 });
 
-test('closing or reloading quickly is not a failed start, unless the page errored before the plugins loaded', () => {
+test('closing or reloading quickly after the plugins loaded is not a failed start, unless the page errored first', () => {
   const s = mem();
   const timers = manualTimers();
   // Closed right after the plugins loaded, twice: no safe mode.
@@ -86,10 +86,6 @@ test('closing or reloading quickly is not a failed start, unless the page errore
     w.finish();
     w.leave();
   }
-  // Reloaded before they even finished, without an error: also fine.
-  const r = new PluginStartWatch(s, () => {}, timers.set);
-  r.begin();
-  r.leave();
   assert.equal(safeModeReason('', s), null);
   assert.equal(startFailures(s), 0);
   // An error while loading, then the page went away: that counts, twice -> safe mode.
@@ -97,6 +93,7 @@ test('closing or reloading quickly is not a failed start, unless the page errore
     const w = new PluginStartWatch(s, () => {}, timers.set);
     w.begin();
     w.error();
+    w.finish();
     w.leave();
   }
   assert.equal(safeModeReason('', s), 'failures');
@@ -120,4 +117,15 @@ test('turning a plugin on or off, or removing one, clears the count', () => {
   assert.equal(safeModeReason('', s), 'failures');
   pluginsChanged(s);
   assert.equal(safeModeReason('', s), null);
+});
+
+test('a page that goes away while the plugins are still loading stays counted', () => {
+  const s = mem();
+  const timers = manualTimers();
+  for (let i = 0; i < 2; i += 1) {
+    const w = new PluginStartWatch(s, () => {}, timers.set);
+    w.begin();
+    w.leave(); // e.g. a plugin that reloads the page from activate()
+  }
+  assert.equal(safeModeReason('', s), 'failures');
 });

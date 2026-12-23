@@ -246,3 +246,21 @@ test('a full store on the server: settings still go up, big values wait instead 
   await s.push();
   assert.equal(server.puts.length, tries, 'no new try for a while');
 });
+
+test('first exchange with a full store here: neither copy overwrites the other', async () => {
+  const server = new FakeServer();
+  server.entries[CHAT] = { value: chat(9, msg('n1', 30)), at: 50 };
+  class FullStorage extends MemStorage {
+    setItem(k: string, v: string) {
+      if (k === CHAT) throw Object.assign(new Error('full'), { name: 'QuotaExceededError' });
+      super.setItem(k, v);
+    }
+  }
+  const st = new FullStorage();
+  st.map.set(CHAT, chat(5, msg('m1', 1), msg('m2', 2)));
+  const s = new UiStateSync(st, server, () => 100);
+  await s.pull();
+  await s.push();
+  assert.deepEqual(ids(server.entries[CHAT].value), ['n1'], 'the server copy stays');
+  assert.deepEqual(ids(st.getItem(CHAT)), ['m1', 'm2'], 'and so does this one');
+});

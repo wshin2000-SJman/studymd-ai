@@ -268,7 +268,12 @@ export class UiStateSync {
         // Neither side simply wins (S-M4 upgrade: the other port may hold the newer chat).
         const kept = firstTimeValue(key, local, entry.value);
         if (kept !== local) {
-          if (!this.apply(key, { value: kept, at: entry.at }, meta)) continue;
+          if (!this.apply(key, { value: kept, at: entry.at }, meta)) {
+            // Storage full here: each side keeps its own copy; nothing is sent over the server's.
+            meta.fp[key] = fingerprint(local);
+            meta.at[key] = entry.at;
+            continue;
+          }
           changed.push(key);
         }
         if (kept !== entry.value) {
