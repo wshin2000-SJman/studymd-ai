@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder, listHistory, getHistoryVersion, restoreHistoryVersion, listTrash, restoreTrashItem, deleteTrashItem, emptyTrash } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody, recreateNotesFolder, listHistory, getHistoryVersion, restoreHistoryVersion, listTrash, restoreTrashItem, deleteTrashItem, emptyTrash, renameNote, deleteNote, setHistoryWarningHandler, resetHistoryWarningForTest } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -485,14 +485,44 @@ test('trash: list, restore, delete one and empty', async () => {
   assert.equal((await listTrash())[0].original_path, 'n.md');
   assert.equal((await restoreTrashItem('x')).path, 'n.md');
   await deleteTrashItem('x');
-  await emptyTrash();
+  await emptyTrash(['x']);
   assert.deepEqual(
     calls.map((c) => [c.url, c.method ?? 'GET', c.body ?? '']),
     [
       ['/api/trash', 'GET', ''],
       ['/api/trash/restore', 'POST', '{"id":"x"}'],
       ['/api/trash/delete', 'POST', '{"id":"x"}'],
-      ['/api/trash/empty', 'POST', ''],
+      ['/api/trash/empty', 'POST', '{"ids":["x"]}'],
     ]
   );
+});
+
+test('a history_warning in a save, rename or delete answer is reported once per session', async () => {
+  resetHistoryWarningForTest();
+  const seen: string[] = [];
+  setHistoryWarningHandler(() => seen.push('warned'));
+  mockFetch(async (url, init) => {
+    if (init.method === 'DELETE') return Response.json({ deleted: true, history_warning: true });
+    return Response.json({ path: 'a.md', name: 'a', content: 'x', updated_at: '', mtime: 2, hash: 'h', history_warning: true });
+  });
+  await saveNote('a.md', 'x');
+  await renameNote('a.md', 'b');
+  await deleteNote('b.md');
+  assert.deepEqual(seen, ['warned']);
+  // No flag, no warning.
+  resetHistoryWarningForTest();
+  mockFetch(async () => Response.json({ path: 'a.md', name: 'a', content: 'x', updated_at: '', mtime: 2, hash: 'h' }));
+  await saveNote('a.md', 'x');
+  assert.deepEqual(seen, ['warned']);
+  setHistoryWarningHandler(null);
+});
+
+test('emptyTrash sends exactly the listed ids', async () => {
+  let body = '';
+  mockFetch(async (_url, init) => {
+    body = String(init.body);
+    return Response.json({ removed: 2 });
+  });
+  await emptyTrash(['a', 'b']);
+  assert.deepEqual(JSON.parse(body), { ids: ['a', 'b'] });
 });

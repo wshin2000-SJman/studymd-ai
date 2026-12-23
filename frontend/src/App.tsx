@@ -32,6 +32,7 @@ import {
   recreateNotesFolder,
   restoreHistoryVersion,
   saveNote,
+  setHistoryWarningHandler,
   snapshotNote,
   type SaveReason,
   listPlugins,
@@ -57,6 +58,7 @@ import { LibraryRankBadge } from './components/LibraryRankBadge';
 import { AboutModal } from './components/AboutModal';
 import { HistoryModal } from './components/HistoryModal';
 import { TrashModal } from './components/TrashModal';
+import { restoreVersionFlow } from './utils/historyRestore';
 import { ErrorBoundary, panelFallback } from './components/ErrorBoundary';
 import {
   applyFollowUpToMarkdown,
@@ -1396,6 +1398,12 @@ export default function App() {
     [followUpSelection, handleSaveNote, showToast, updateContent]
   );
 
+  // Saves, renames and deletes that couldn't keep an earlier version say so once per session.
+  useEffect(() => {
+    setHistoryWarningHandler(() => showToast(t().historyKeepFailedToast));
+    return () => setHistoryWarningHandler(null);
+  }, [showToast]);
+
   // "Previous versions" of the open note, and the Trash view.
   const [historyOpen, setHistoryOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
@@ -1412,38 +1420,39 @@ export default function App() {
     async (id: string, label: string): Promise<boolean> => {
       const path = activeNotePathRef.current;
       if (!path) return false;
-      if (!window.confirm(t().historyRestoreConfirm(label))) return false;
-      if (hasUnsavedEdits()) {
-        const r = await handleSaveNote(undefined, { manual: true });
-        if (r === 'failed' || hasUnsavedEdits()) {
-          showToast(t().historySaveFirstFailed);
-          return false;
-        }
-      }
       const session = sessionRef.current;
       // Set inside the queued job (an object, so TypeScript doesn't narrow it away).
       const out: { note: NoteContent | null; error: unknown } = { note: null, error: null };
-      await saveQueue.enqueue(async (): Promise<SaveResult> => {
-        if (sessionRef.current !== session || activeNotePathRef.current !== path) return 'skipped';
-        try {
-          // base_hash: never replaces a change this window hasn't seen.
-          out.note = await restoreHistoryVersion(path, id, {
-            baseHash: baseHashRef.current,
-            rootId: rootIdRef.current,
+      const result = await restoreVersionFlow({
+        confirm: () => window.confirm(t().historyRestoreConfirm(label)),
+        hasUnsavedEdits,
+        saveFirst: () => handleSaveNote(undefined, { manual: true }),
+        restore: async () => {
+          await saveQueue.enqueue(async (): Promise<SaveResult> => {
+            if (sessionRef.current !== session || activeNotePathRef.current !== path) return 'skipped';
+            try {
+              // base_hash: never replaces a change this window hasn't seen.
+              out.note = await restoreHistoryVersion(path, id, {
+                baseHash: baseHashRef.current,
+                rootId: rootIdRef.current,
+              });
+              return 'saved';
+            } catch (err) {
+              out.error = err;
+              return 'failed';
+            }
           });
-          return 'saved';
-        } catch (err) {
-          out.error = err;
-          return 'failed';
-        }
+          return out.note && sessionRef.current === session ? 'restored' : 'failed';
+        },
       });
-      if (out.note && sessionRef.current === session) {
+      if (result === 'save_failed') {
+        showToast(t().historySaveFirstFailed);
+      } else if (result === 'restored' && out.note) {
         applyDiskVersion(out.note);
         showToast(t().historyRestored(label));
         void refreshStats();
         return true;
-      }
-      if (out.error) {
+      } else if (out.error) {
         showToast(t().historyRestoreFailed((out.error as Error).message || t().unknownError));
       }
       return false;

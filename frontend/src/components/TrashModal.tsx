@@ -73,9 +73,11 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
 
   const handleEmpty = () => {
     if (!items?.length) return;
-    if (!window.confirm(t().trashEmptyConfirm(items.length))) return;
+    // Exactly what the user sees: anything trashed after the list loaded stays.
+    const ids = items.map((i) => i.id);
+    if (!window.confirm(t().trashEmptyConfirm(ids.length))) return;
     void run(async () => {
-      await emptyTrash();
+      await emptyTrash(ids);
       onNotify(t().trashEmptied);
     });
   };
@@ -139,19 +141,23 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
                   {tr.trashDeletedAt(formatVersionTime(item.deleted_at))}
                   {' · '}
                   {item.kind === 'folder' ? tr.trashFolderBadge(item.size) : formatSize(item.size)}
-                  {!item.known_path && ` · ${tr.trashUnknownPath}`}
+                  {item.kind === 'file'
+                    ? ` · ${tr.trashForeignFile}`
+                    : !item.known_path && ` · ${tr.trashUnknownPath}`}
                 </div>
               </div>
-              <button
-                type="button"
-                data-testid="trash-restore"
-                onClick={() => void handleRestore(item)}
-                disabled={busy}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] text-white hover:bg-indigo-500 disabled:opacity-40"
-              >
-                <RotateCcw className="h-3 w-3" />
-                {tr.trashRestore}
-              </button>
+              {item.kind !== 'file' && (
+                <button
+                  type="button"
+                  data-testid="trash-restore"
+                  onClick={() => void handleRestore(item)}
+                  disabled={busy}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  {tr.trashRestore}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleDelete(item)}

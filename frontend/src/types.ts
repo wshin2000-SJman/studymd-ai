@@ -18,6 +18,8 @@ export interface NoteContent {
   root_id?: string;
   /** The file is read-only: shown, never saved over (newer servers). */
   read_only?: boolean;
+  /** Saved, but the replaced text couldn't be kept as an earlier version. */
+  history_warning?: boolean;
 }
 
 /** Time, hash and read-only flag of a note (`GET /api/notes/<path>?meta=1`). */
@@ -45,8 +47,9 @@ export interface TrashItem {
   /** False for items deleted before the app recorded where they came from. */
   known_path: boolean;
   deleted_at: string;
-  kind: 'note' | 'folder';
-  /** Bytes for a note, number of notes inside for a folder. */
+  /** 'file': something the app didn't put there (listed, never restored as a note). */
+  kind: 'note' | 'folder' | 'file';
+  /** Bytes for a note or file, number of notes inside for a folder. */
   size: number;
 }
 

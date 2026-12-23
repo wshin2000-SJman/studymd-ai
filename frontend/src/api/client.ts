@@ -51,6 +51,29 @@ export function getErrorBody(err: unknown): unknown {
   return err instanceof ApiError ? err.body : undefined;
 }
 
+/**
+ * The server made a change but couldn't keep the replaced text as an earlier version
+ * (`history_warning`). Reported once per session: the app shows one notice.
+ */
+let historyWarningHandler: (() => void) | null = null;
+let historyWarningShown = false;
+
+export function setHistoryWarningHandler(handler: (() => void) | null): void {
+  historyWarningHandler = handler;
+}
+
+export function resetHistoryWarningForTest(): void {
+  historyWarningShown = false;
+}
+
+function noteHistoryWarning<T>(answer: T): T {
+  if ((answer as { history_warning?: unknown } | null)?.history_warning === true && !historyWarningShown) {
+    historyWarningShown = true;
+    historyWarningHandler?.();
+  }
+  return answer;
+}
+
 let cachedSessionToken: string | null = null;
 let sessionTokenPromise: Promise<string> | null = null;
 
@@ -313,18 +336,18 @@ export async function saveNote(
   if (options.rootId) payload.root_id = options.rootId;
   if (options.force) payload.force = true;
   if (options.reason) payload.reason = options.reason;
-  return apiJson<NoteContent>(
+  return noteHistoryWarning(await apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }
-  );
+  ));
 }
 
 export async function renameNote(notePath: string, newName: string): Promise<NoteContent> {
-  return apiJson<NoteContent>(
+  return noteHistoryWarning(await apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}/rename`,
     {
       method: 'PATCH',
@@ -332,14 +355,14 @@ export async function renameNote(notePath: string, newName: string): Promise<Not
       body: JSON.stringify({ new_name: newName }),
     },
     PATH_OP_TIMEOUT_MS
-  );
+  ));
 }
 
 export async function deleteNote(notePath: string): Promise<{ moved_to_trash?: boolean }> {
-  return apiJson<{ moved_to_trash?: boolean }>(
+  return noteHistoryWarning(await apiJson<{ moved_to_trash?: boolean }>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,
     { method: 'DELETE' }
-  );
+  ));
 }
 
 /** The note's earlier versions, newest first. */
@@ -399,9 +422,13 @@ export async function deleteTrashItem(id: string): Promise<void> {
   }, PATH_OP_TIMEOUT_MS);
 }
 
-/** Deletes everything in the trash for good (the user confirmed). */
-export async function emptyTrash(): Promise<void> {
-  await apiJson<{ removed: number }>('/api/trash/empty', { method: 'POST' }, PATH_OP_TIMEOUT_MS);
+/** "Empty trash": deletes for good exactly the listed items the user saw and confirmed. */
+export async function emptyTrash(ids: string[]): Promise<void> {
+  await apiJson<{ removed: number }>('/api/trash/empty', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  }, PATH_OP_TIMEOUT_MS);
 }
 
 export async function getSettings(): Promise<AppSettings> {
