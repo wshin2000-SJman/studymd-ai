@@ -2,7 +2,9 @@
 //! 화면은 서버 `/api/...`를 창구(Backend) 하나로만 부른다(설계 5절).
 
 pub mod backend;
+pub mod fonts;
 pub mod jobs;
+pub mod prefs;
 
 use std::sync::Arc;
 
@@ -16,8 +18,13 @@ pub fn run(_rt: tokio::runtime::Handle, _state: Arc<AppState>, _port: u16) -> Re
             .with_inner_size([1100.0, 720.0]),
         ..Default::default()
     };
-    eframe::run_ui_native("My Tiny Library", options, |ui, _frame| {
-        ui.label("My Tiny Library");
+    let mut fonts_ready = false;
+    eframe::run_ui_native("My Tiny Library", options, move |ui, _frame| {
+        if !fonts_ready {
+            fonts::install_fonts(ui.ctx());
+            fonts_ready = true;
+        }
+        ui.label("My Tiny Library — 한글 글꼴 확인");
     })
     .map_err(|e| e.to_string())
 }

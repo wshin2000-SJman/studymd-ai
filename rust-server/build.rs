@@ -89,5 +89,11 @@ fn main() {
     }
 
     code.push_str("\t\t_ => None,\n\t}\n}\n");
+    // 전용 화면이 글꼴(D2Coding)처럼 해시 붙은 파일 이름을 찾을 때 쓴다. 웹 동작과는 무관.
+    code.push_str("#[allow(dead_code)]\npub const ASSET_PATHS: &[&str] = &[\n");
+    for (rel, _) in &files {
+        code.push_str(&format!("\t{:?},\n", rel));
+    }
+    code.push_str("];\n");
     fs::write(out_dir.join("embedded_assets.rs"), code).unwrap();
 }
