@@ -2,6 +2,7 @@
 //! 화면은 서버 `/api/...`를 창구(Backend) 하나로만 부른다(설계 5절).
 
 pub mod backend;
+pub mod jobs;
 
 use std::sync::Arc;
 
