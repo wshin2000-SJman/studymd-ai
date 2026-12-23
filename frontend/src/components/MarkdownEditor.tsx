@@ -4,7 +4,7 @@ import {
   useImperativeHandle,
   useRef,
 } from 'react';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Annotation, Compartment, EditorState } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -47,6 +47,7 @@ import { useLang } from '../i18n/useT.ts';
 import { dropSpotExtension } from './dropSpotWidget.ts';
 import { DROP_SPOT_MARK, placeDropSpotChanges } from '../utils/dropSpot.ts';
 import { wikiLinkCompletion } from './wikiLinkCompletion.ts';
+import { minimalChange } from '../utils/noteSafety.ts';
 
 const NO_PATHS: readonly string[] = [];
 
@@ -93,6 +94,8 @@ interface MarkdownEditorProps {
   notePaths?: readonly string[];
   /** The open note, left out of the completion and used for same-folder order. */
   currentPath?: string | null;
+  /** The note's file is read-only: show it, but allow no change. */
+  readOnly?: boolean;
 }
 
 const markdownHighlightStyle = HighlightStyle.define([
@@ -223,18 +226,19 @@ function openReplacePanel(view: EditorView): boolean {
   return true;
 }
 
-/** Smallest single change that turns `from` into `to` (common prefix/suffix kept). */
-function minimalChange(from: string, to: string): { from: number; to: number; insert: string } {
-  let start = 0;
-  const maxStart = Math.min(from.length, to.length);
-  while (start < maxStart && from.charCodeAt(start) === to.charCodeAt(start)) start += 1;
-  let endFrom = from.length;
-  let endTo = to.length;
-  while (endFrom > start && endTo > start && from.charCodeAt(endFrom - 1) === to.charCodeAt(endTo - 1)) {
-    endFrom -= 1;
-    endTo -= 1;
-  }
-  return { from: start, to: endFrom, insert: to.slice(start, endTo) };
+/** Marks the editor's own sync with the note text (allowed even in a read-only note). */
+const externalSync = Annotation.define<boolean>();
+
+/**
+ * A read-only note: no typing, and no change from formatting buttons, pastes or inserts
+ * either (they dispatch directly); only the sync with the note text gets through.
+ */
+function readOnlyExtension(on: boolean) {
+  if (!on) return [];
+  return [
+    EditorState.readOnly.of(true),
+    EditorState.transactionFilter.of((tr) => (tr.docChanged && !tr.annotation(externalSync) ? [] : tr)),
+  ];
 }
 
 function runFormat(
@@ -341,6 +345,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       wikiLinks = false,
       notePaths = NO_PATHS,
       currentPath = null,
+      readOnly = false,
     },
     ref
   ) => {
@@ -349,6 +354,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     const placeholderCompartmentRef = useRef(new Compartment());
     const dropSpotCompartmentRef = useRef(new Compartment());
     const wikiCompartmentRef = useRef(new Compartment());
+    const readOnlyCompartmentRef = useRef(new Compartment());
+    const readOnlyRef = useRef(readOnly);
     const wikiSourceRef = useRef({ notePaths, fromPath: currentPath });
     wikiSourceRef.current = { notePaths, fromPath: currentPath };
     const wikiExtension = (on: boolean) => (on ? wikiLinkCompletion(() => wikiSourceRef.current) : []);
@@ -438,7 +445,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         },
         paste: (event) => {
           const items = event.clipboardData?.items;
-          if (!items || !onPasteImageRef.current) return false;
+          if (!items || !onPasteImageRef.current || readOnlyRef.current) return false;
           for (const item of Array.from(items)) {
             if (item.type.startsWith('image/')) {
               const file = item.getAsFile();
@@ -453,7 +460,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         },
         drop: (event) => {
           const files = event.dataTransfer?.files;
-          if (!files || files.length === 0 || !onPasteImageRef.current) return false;
+          if (!files || files.length === 0 || !onPasteImageRef.current || readOnlyRef.current) return false;
           const img = Array.from(files).find((f) => f.type.startsWith('image/'));
           if (img) {
             event.preventDefault();
@@ -503,6 +510,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           placeholderCompartmentRef.current.of(cmPlaceholder(tr().editorPlaceholder)),
           dropSpotCompartmentRef.current.of(dropSpotExtension()),
           wikiCompartmentRef.current.of(wikiExtension(wikiOnRef.current)),
+          readOnlyCompartmentRef.current.of(readOnlyExtension(readOnlyRef.current)),
           customShortcuts,
           keymap.of([
             ...closeBracketsKeymap,
@@ -552,7 +560,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       if (emittedRef.current.includes(target)) return;
       if (view.composing) return; // retried on compositionend
       emittedRef.current = [];
-      view.dispatch({ changes: minimalChange(currentDoc, target) });
+      view.dispatch({ changes: minimalChange(currentDoc, target), annotations: externalSync.of(true) });
     };
     const syncExternalValueRef = useRef(syncExternalValue);
     syncExternalValueRef.current = syncExternalValue;
@@ -575,6 +583,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       viewRef.current?.dispatch({ effects: wikiCompartmentRef.current.reconfigure(wikiExtension(wikiLinks)) });
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [wikiLinks]);
+
+    useEffect(() => {
+      if (readOnlyRef.current === readOnly) return;
+      readOnlyRef.current = readOnly;
+      viewRef.current?.dispatch({ effects: readOnlyCompartmentRef.current.reconfigure(readOnlyExtension(readOnly)) });
+    }, [readOnly]);
 
     useEffect(() => {
       syncExternalValue();

@@ -6,6 +6,7 @@ import type {
   LibraryStats,
   NoteContent,
   NoteLinks,
+  NoteMeta,
   NoteSummary,
   PluginList,
   SearchMatch,
@@ -219,6 +220,26 @@ export async function getNote(notePath: string, signal?: AbortSignal): Promise<N
   );
 }
 
+/** Time, hash and read-only flag of a note, without its text (re-checking an open note). */
+export async function getNoteMeta(notePath: string, signal?: AbortSignal): Promise<NoteMeta> {
+  return apiJson<NoteMeta>(
+    `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}?meta=1`,
+    { signal }
+  );
+}
+
+/**
+ * Keeps `content` as an earlier version of the note at `notePath` (in `.history` inside the
+ * notes folder), before the app throws that text away.
+ */
+export async function snapshotNote(notePath: string, content: string, rootId?: string): Promise<void> {
+  await apiJson<{ saved: boolean }>('/api/history/snapshot', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: notePath, content, ...(rootId ? { root_id: rootId } : {}) }),
+  });
+}
+
 export async function createNote(name: string, content = ''): Promise<NoteContent> {
   return apiJson<NoteContent>('/api/notes', {
     method: 'POST',
@@ -228,17 +249,28 @@ export async function createNote(name: string, content = ''): Promise<NoteConten
 }
 
 /**
- * Saves a note. `baseMtime` is the file time we loaded/saved last: the server
- * answers 409 if another program changed the file since then (unless `force`).
- * A missing file answers 404 (saving never creates files).
+ * Saves a note. `baseHash` (or, from older callers, `baseMtime`) is the version we
+ * loaded/saved last: the server answers 409 if another program changed the file
+ * since then (unless `force`; a forced save keeps the replaced text in `.history`).
+ * `rootId` is the notes folder the note came from: 412 if that folder is no longer
+ * the notes folder. A read-only file answers 403. A missing file answers 404
+ * (saving never creates files).
  */
 export async function saveNote(
   notePath: string,
   content: string,
-  options: { baseMtime?: number; force?: boolean } = {}
+  options: { baseMtime?: number; baseHash?: string; rootId?: string; force?: boolean } = {}
 ): Promise<NoteContent> {
-  const payload: { content: string; base_mtime?: number; force?: boolean } = { content };
+  const payload: {
+    content: string;
+    base_mtime?: number;
+    base_hash?: string;
+    root_id?: string;
+    force?: boolean;
+  } = { content };
   if (typeof options.baseMtime === 'number') payload.base_mtime = options.baseMtime;
+  if (options.baseHash) payload.base_hash = options.baseHash;
+  if (options.rootId) payload.root_id = options.rootId;
   if (options.force) payload.force = true;
   return apiJson<NoteContent>(
     `/api/notes/${encodeURIComponent(notePath).replace(/%2F/g, '/')}`,

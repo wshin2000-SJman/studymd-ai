@@ -65,6 +65,8 @@ interface NoteWorkspaceProps {
   editorKey: number;
   /** Short notice when the note isn't saved (failed / paused), else null. */
   saveProblem?: string | null;
+  /** The note's file is read-only: the editor allows no change and says so. */
+  readOnly?: boolean;
   noteName: string;
   content: string;
   isDirty: boolean;
@@ -101,6 +103,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   notePath,
   editorKey,
   saveProblem = null,
+  readOnly = false,
   noteName,
   content,
   isDirty,
@@ -594,6 +597,15 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           {saveProblem && !isSaving && isDirty && (
             <span className="text-[11px] text-rose-400">{saveProblem}</span>
           )}
+          {readOnly && notePath && (
+            <span
+              data-testid="read-only-notice"
+              title={tr.readOnlyNotice}
+              className="min-w-0 truncate rounded bg-sky-900/40 px-1.5 py-0.5 text-[11px] text-sky-300"
+            >
+              {tr.readOnlyNotice}
+            </span>
+          )}
           {backlinks && notePath && (
             <ErrorBoundary fallback={() => null} resetKey={notePath}>
               <div className="flex shrink-0 items-center gap-1">
@@ -1056,6 +1068,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   wikiLinks={wikiLinks}
                   notePaths={notePaths}
                   currentPath={notePath}
+                  readOnly={readOnly}
                 />
               </Suspense>
             </div>

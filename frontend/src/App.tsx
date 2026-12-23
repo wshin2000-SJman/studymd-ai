@@ -23,11 +23,13 @@ import {
   getErrorStatus,
   getLibraryStats,
   getNote,
+  getNoteMeta,
   getSettings,
   listFolders,
   listNotesInfo,
   renameNote,
   saveNote,
+  snapshotNote,
   listPlugins,
   getPluginConfig,
   setPluginConfig,
@@ -59,6 +61,7 @@ import {
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
+import { copyNoteName, diskCheckAction, notesFolderProblem, toEditorText } from './utils/noteSafety';
 import { useLinksFeature } from './utils/linksFeature';
 import { backlinksFor, newNotePathFor, parseWikiTarget, resolveWikiTarget, type Backlink } from './utils/wikiLink';
 import { useNoteLinks } from './utils/useNoteLinks';
@@ -74,6 +77,7 @@ import type {
   InsertMode,
   LibraryStats,
   NoteContent,
+  NotesFolderStatus,
   NoteSummary,
   SearchMatch,
   TocItem,
@@ -99,7 +103,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   provider_bases: {},
 };
 
-type ConflictChoice = 'overwrite' | 'reload' | 'cancel';
+type ConflictChoice = 'overwrite' | 'reload' | 'keep' | 'cancel';
 type SaveOptions = { force?: boolean; manual?: boolean };
 
 export default function App() {
@@ -127,6 +131,10 @@ export default function App() {
   // An important notice that stays until the user closes it (own slot: toasts never replace it).
   const [stickyNotice, setStickyNotice] = useState<string | null>(null);
   const [serverGone, setServerGone] = useState(false);
+  // The open note's file is read-only: shown, never changed or saved.
+  const [noteReadOnly, setNoteReadOnlyState] = useState(false);
+  // Set while the notes folder is missing, unreadable or replaced by the default folder.
+  const [notesFolder, setNotesFolder] = useState<NotesFolderStatus | null>(null);
 
   const [showLeftPane, setShowLeftPane] = useState(true);
   const [showRightPane, setShowRightPane] = useState(true);
@@ -172,6 +180,14 @@ export default function App() {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // File time (ms) of the version we loaded/saved last; sent as base_mtime.
   const baseMtimeRef = useRef<number | undefined>(undefined);
+  // Content hash of the version we loaded/saved last; sent as base_hash (catches changes
+  // that keep the same file time, e.g. on FAT32).
+  const baseHashRef = useRef<string | undefined>(undefined);
+  // Notes folder the open note was loaded from; a save into another folder is refused.
+  const rootIdRef = useRef<string | undefined>(undefined);
+  const readOnlyRef = useRef(false);
+  const notesFolderRef = useRef<NotesFolderStatus | null>(null);
+  notesFolderRef.current = notesFolder;
   // Autosave is paused for this path after a conflict or missing file, until a manual save.
   const autosaveBlockedRef = useRef<string | null>(null);
   // A rename/move/delete of this path is running: don't save to it meanwhile.
@@ -291,14 +307,26 @@ export default function App() {
   const applyLoadedSettings = useCallback(
     (loaded: AppSettings) => {
       setSettings(loaded);
-      if (loaded.settings_reset_backup) {
-        setStickyNotice(
-          t().settingsResetNotice(loaded.settings_reset_backup)
-        );
+      setNotesFolder(notesFolderProblem(loaded.notes_folder));
+      const backup = loaded.settings_reset_backup;
+      if (backup) {
+        // Only some fields reset: say which. The whole file reset: the notes folder did too.
+        const fields = loaded.settings_reset_fields ?? [];
+        const base =
+          fields.length > 0
+            ? t().settingsPartialResetNotice(fields.join(', '), backup)
+            : t().settingsResetNotice(backup);
+        const notesDirReset = fields.length === 0 || fields.includes('notes_dir');
+        setStickyNotice(base + (notesDirReset ? t().settingsResetNotesDirNote : ''));
       }
     },
     []
   );
+
+  const setReadOnly = useCallback((on: boolean) => {
+    readOnlyRef.current = on;
+    setNoteReadOnlyState(on);
+  }, []);
 
   const clearDirtyCheck = useCallback(() => {
     if (dirtyCheckTimerRef.current !== null) {
@@ -352,6 +380,11 @@ export default function App() {
       // follow-up insert): nothing changed, so keep the dirty state and autosave as they are.
       const current = contentRef.current;
       if (next.length === current.length && next === current) return;
+      // A read-only note never changes (checkbox clicks, AI inserts ...): say so instead.
+      if (readOnlyRef.current) {
+        showToast(t().readOnlyEditRefused);
+        return;
+      }
       clearDirtyCheck();
       contentRef.current = next;
       // Also at render; this one keeps the crash screen's copy current if that render throws.
@@ -364,7 +397,7 @@ export default function App() {
         if (contentRef.current === savedTextRef.current) setIsDirty(false);
       }, 250);
     },
-    [clearDirtyCheck]
+    [clearDirtyCheck, showToast]
   );
 
   const setBlocked = useCallback((path: string | null) => {
@@ -376,19 +409,37 @@ export default function App() {
   const showLoadedNote = useCallback(
     (data: NoteContent) => {
       sessionRef.current += 1;
-      lastSavedBodyRef.current = data.content;
+      // The editor works with plain \n lines; the server puts the file's own back on save.
+      const text = toEditorText(data.content);
+      lastSavedBodyRef.current = text;
       unansweredSaveRef.current = null;
       deletedPathRef.current = null;
       activeNotePathRef.current = data.path;
       setActiveNotePath(data.path);
       setActiveNoteName(data.name);
-      resetContent(data.content);
+      setReadOnly(data.read_only === true);
+      resetContent(text);
       baseMtimeRef.current = typeof data.mtime === 'number' ? data.mtime : undefined;
+      baseHashRef.current = data.hash;
+      rootIdRef.current = data.root_id;
       setBlocked(null);
       setSaveErrorCount(0);
       setNoteSessionKey((k) => k + 1);
     },
-    [resetContent, setBlocked]
+    [resetContent, setBlocked, setReadOnly]
+  );
+
+  /** The open note changed on disk and has no unsaved edits: show the new text, same session. */
+  const applyDiskVersion = useCallback(
+    (data: NoteContent) => {
+      const text = toEditorText(data.content);
+      lastSavedBodyRef.current = text;
+      baseMtimeRef.current = typeof data.mtime === 'number' ? data.mtime : undefined;
+      baseHashRef.current = data.hash;
+      setReadOnly(data.read_only === true);
+      resetContent(text);
+    },
+    [resetContent, setReadOnly]
   );
 
   const clearActiveNote = useCallback(() => {
@@ -401,10 +452,13 @@ export default function App() {
     setActiveNoteName('');
     resetContent('');
     baseMtimeRef.current = undefined;
+    baseHashRef.current = undefined;
+    rootIdRef.current = undefined;
+    setReadOnly(false);
     setBlocked(null);
     setSaveErrorCount(0);
     setNoteSessionKey((k) => k + 1);
-  }, [resetContent, setBlocked]);
+  }, [resetContent, setBlocked, setReadOnly]);
 
   /** Fetches a note to show; null when it failed (toast shown) or a newer load replaced it. */
   const fetchNoteToShow = useCallback(
@@ -479,6 +533,15 @@ export default function App() {
     [fetchNoteList, loadNoteByPath]
   );
 
+  /** Asks the server again whether the notes folder can be used (updates the banner). */
+  const refreshFolderStatus = useCallback(async () => {
+    try {
+      applyLoadedSettings(await getSettings());
+    } catch {
+      // keep the current banner
+    }
+  }, [applyLoadedSettings]);
+
   // Initial load: settings and notes load separately, so one failing doesn't block the other
   useEffect(() => {
     getSettings()
@@ -489,7 +552,9 @@ export default function App() {
       try {
         await refreshNotes(true);
       } catch (err) {
-        showToast(t().loadNoteListFailed((err as Error).message));
+        // 503: the notes folder can't be used; the banner (from the settings) says why.
+        if (getErrorStatus(err) === 503) await refreshFolderStatus();
+        else showToast(t().loadNoteListFailed((err as Error).message));
       }
     })();
 
@@ -522,6 +587,70 @@ export default function App() {
     conflictResolveRef.current = null;
     resolve?.(choice);
   }, []);
+
+  const handleSaveNoteRef = useRef<(overrideContent?: string, options?: SaveOptions) => Promise<SaveResult>>(
+    async () => 'skipped'
+  );
+
+  /** "Keep both": the editor text goes to a new note next to `path`, then `path` is reloaded. */
+  const keepBoth = useCallback(
+    async (path: string, session: number): Promise<SaveResult> => {
+      const mine = contentRef.current;
+      const lang = getLang();
+      let created: NoteContent | null = null;
+      for (let n = 1; n <= 100 && !created; n++) {
+        try {
+          created = await createNote(copyNoteName(path, lang, n), mine);
+        } catch (err) {
+          if (getErrorStatus(err) === 409) continue; // that copy name is taken: next number
+          showToast(t().keepBothFailed((err as Error).message || t().unknownError));
+          return 'failed';
+        }
+      }
+      if (!created) {
+        showToast(t().keepBothFailed(t().unknownError));
+        return 'failed';
+      }
+      if (sessionRef.current === session) await loadNoteByPath(path);
+      void refreshNotes(false).catch(() => {});
+      showToast(t().keptBothToast(created.path));
+      return 'saved';
+    },
+    [loadNoteByPath, refreshNotes, showToast]
+  );
+
+  /**
+   * The open note changed on disk while it has unsaved edits: asks what to keep. Whatever a
+   * choice throws away is kept first ("Overwrite": the server keeps the disk version;
+   * "Reload": the editor text goes to the note's history; "Keep both": a new note).
+   */
+  const handleConflict = useCallback(
+    async (failedPath: string, session: number): Promise<SaveResult> => {
+      setBlocked(failedPath);
+      const choice = await askConflict();
+      if (sessionRef.current !== session) return 'skipped';
+      if (choice === 'overwrite') {
+        return handleSaveNoteRef.current(undefined, { force: true, manual: true });
+      }
+      if (choice === 'reload') {
+        const mine = contentRef.current;
+        if (mine !== lastSavedBodyRef.current) {
+          try {
+            await snapshotNote(failedPath, mine, rootIdRef.current);
+          } catch (err) {
+            // Refuse rather than lose the text.
+            showToast(t().snapshotBeforeReloadFailed((err as Error).message || t().unknownError));
+            return 'failed';
+          }
+        }
+        return (await loadNoteByPath(failedPath)) ? 'saved' : 'failed';
+      }
+      if (choice === 'keep') return keepBoth(failedPath, session);
+      showToast(t().notSavedRetryToast);
+      return 'failed';
+    },
+    [askConflict, keepBoth, loadNoteByPath, setBlocked, showToast]
+  );
 
   /**
    * Saves the open note through the save queue (one save at a time, in order).
@@ -556,9 +685,13 @@ export default function App() {
           try {
             const onDisk = await getNote(targetPath);
             if (sessionRef.current !== session) return false;
-            const landed = adoptLandedSave(unanswered, targetPath, onDisk);
+            const landed = adoptLandedSave(unanswered, targetPath, {
+              ...onDisk,
+              content: toEditorText(onDisk.content),
+            });
             if (!landed) return false;
             baseMtimeRef.current = landed.baseMtime;
+            if (landed.baseHash) baseHashRef.current = landed.baseHash;
             lastSavedBodyRef.current = landed.lastSavedBody;
             unansweredSaveRef.current = null;
             return true;
@@ -579,7 +712,12 @@ export default function App() {
         setIsSaving(true);
         try {
           const put = () =>
-            saveNote(targetPath, body, { baseMtime: baseMtimeRef.current, force: options.force });
+            saveNote(targetPath, body, {
+              baseMtime: baseMtimeRef.current,
+              baseHash: baseHashRef.current,
+              rootId: rootIdRef.current,
+              force: options.force,
+            });
           let saved;
           try {
             saved = await put();
@@ -590,6 +728,7 @@ export default function App() {
           }
           if (sessionRef.current === session) {
             if (typeof saved?.mtime === 'number') baseMtimeRef.current = saved.mtime;
+            if (typeof saved?.hash === 'string') baseHashRef.current = saved.hash;
             lastSavedBodyRef.current = body;
             if (unansweredSaveRef.current?.path === targetPath) unansweredSaveRef.current = null;
             markSaved(body);
@@ -615,16 +754,14 @@ export default function App() {
       const message = (failure as Error).message || t().unknownError;
 
       if (status === 409) {
+        return handleConflict(failedPath, session);
+      }
+      if (status === 412 || status === 403) {
+        // 412: the notes folder changed since this note was opened. 403: the file is
+        // read-only. Never forced: keep the text on screen and say why.
         setBlocked(failedPath);
-        const choice = await askConflict();
-        if (sessionRef.current !== session) return 'skipped';
-        if (choice === 'overwrite') {
-          return handleSaveNote(undefined, { force: true, manual: true });
-        }
-        if (choice === 'reload') {
-          return (await loadNoteByPath(failedPath)) ? 'saved' : 'failed';
-        }
-        showToast(t().notSavedRetryToast);
+        if (status === 412) setStickyNotice(message);
+        else showToast(message);
         return 'failed';
       }
       if (status === 404) {
@@ -645,8 +782,63 @@ export default function App() {
       setSaveErrorCount((c) => c + 1);
       return 'failed';
     },
-    [askConflict, clearAutoSaveTimer, loadNoteByPath, markSaved, refreshStats, saveQueue, setBlocked, showToast]
+    [clearAutoSaveTimer, handleConflict, markSaved, refreshStats, saveQueue, setBlocked, showToast]
   );
+  handleSaveNoteRef.current = handleSaveNote;
+
+  /**
+   * Re-checks the open note when the window gets focus again: a note changed on disk with no
+   * unsaved edits reloads quietly; with unsaved edits the conflict dialog opens now, not at
+   * the next save.
+   */
+  const lastRecheckRef = useRef(0);
+  const recheckOpenNote = useCallback(async () => {
+    const path = activeNotePathRef.current;
+    if (!path || conflictResolveRef.current) return;
+    if (pathOpRef.current === path || deletedPathRef.current === path) return;
+    if (unansweredSaveRef.current?.path === path) return; // the next save sorts that out
+    const now = Date.now();
+    if (now - lastRecheckRef.current < 1000) return; // focus + visibilitychange together
+    lastRecheckRef.current = now;
+    const session = sessionRef.current;
+    // Set inside the queued job (an object, so TypeScript doesn't narrow it to 'none').
+    const outcome: { action: 'none' | 'reload' | 'conflict' } = { action: 'none' };
+    await saveQueue.enqueue(async (): Promise<SaveResult> => {
+      const same = () => sessionRef.current === session && activeNotePathRef.current === path;
+      if (!same() || conflictResolveRef.current) return 'skipped';
+      let meta;
+      try {
+        meta = await getNoteMeta(path);
+      } catch {
+        return 'skipped'; // gone or unreadable: the next save reports it
+      }
+      if (!same()) return 'skipped';
+      if (rootIdRef.current && meta.root_id !== rootIdRef.current) return 'skipped';
+      if (meta.read_only !== readOnlyRef.current) setReadOnly(meta.read_only);
+      outcome.action = diskCheckAction({ baseHash: baseHashRef.current, diskHash: meta.hash, dirty: hasUnsavedEdits() });
+      if (outcome.action !== 'reload') return 'skipped';
+      let data: NoteContent;
+      try {
+        data = await getNote(path);
+      } catch {
+        outcome.action = 'none';
+        return 'skipped';
+      }
+      if (!same()) {
+        outcome.action = 'none';
+        return 'skipped';
+      }
+      if (hasUnsavedEdits()) {
+        outcome.action = 'conflict'; // typed while the new version was loading
+        return 'skipped';
+      }
+      applyDiskVersion(data);
+      return 'saved';
+    });
+    if (sessionRef.current !== session) return;
+    if (outcome.action === 'reload') showToast(t().noteReloadedFromDisk);
+    if (outcome.action === 'conflict') await handleConflict(path, session);
+  }, [applyDiskVersion, handleConflict, hasUnsavedEdits, saveQueue, setReadOnly, showToast]);
 
   // Debounced auto-save, with growing waits after failures (2s, 4s, 8s ... 30s)
   useEffect(() => {
@@ -690,6 +882,34 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, []);
+
+  /** "Check again" on the notes folder banner (also runs when the window gets focus). */
+  const handleRetryNotesFolder = useCallback(async () => {
+    await refreshFolderStatus();
+    try {
+      await refreshNotes(!activeNotePathRef.current);
+    } catch (err) {
+      if (getErrorStatus(err) !== 503) showToast(t().loadNoteListFailed((err as Error).message));
+    }
+  }, [refreshFolderStatus, refreshNotes, showToast]);
+
+  // Back in the window: the open note may have changed on disk (sync tools, another
+  // editor), and a missing notes folder may be back (drive plugged in).
+  useEffect(() => {
+    const onBack = () => {
+      if (document.visibilityState !== 'visible') return;
+      void recheckOpenNote();
+      if (notesFolderRef.current && notesFolderRef.current.status !== 'fallback') {
+        void handleRetryNotesFolder();
+      }
+    };
+    window.addEventListener('focus', onBack);
+    document.addEventListener('visibilitychange', onBack);
+    return () => {
+      window.removeEventListener('focus', onBack);
+      document.removeEventListener('visibilitychange', onBack);
+    };
+  }, [recheckOpenNote, handleRetryNotesFolder]);
 
   // Warn before closing tab with unsaved changes
   useEffect(() => {
@@ -1237,6 +1457,39 @@ export default function App() {
       </header>
 
       {/* Main 3-Pane Body (Responsive) */}
+      {/* The notes folder can't be used: say so (never an empty library that looks normal) */}
+      {notesFolder && (
+        <div
+          role="alert"
+          data-testid="notes-folder-banner"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-amber-500/50 bg-amber-950/80 px-4 py-2 text-xs text-amber-100"
+        >
+          <span className="min-w-0 flex-1 break-all">
+            {notesFolder.status === 'missing'
+              ? tr.notesFolderMissing(notesFolder.path)
+              : notesFolder.status === 'unreadable'
+                ? tr.notesFolderUnreadable(notesFolder.path)
+                : tr.notesFolderFallback(notesFolder.configured ?? '', notesFolder.path)}
+          </span>
+          {notesFolder.status !== 'fallback' && (
+            <button
+              type="button"
+              onClick={() => void handleRetryNotesFolder()}
+              className="shrink-0 rounded-md border border-amber-400/60 px-2 py-0.5 text-[11px] hover:bg-amber-900"
+            >
+              {tr.notesFolderRetry}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleOpenSettings}
+            className="shrink-0 rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-amber-500"
+          >
+            {tr.notesFolderChoose}
+          </button>
+        </div>
+      )}
+
       <main className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar (Notes + Real-time TOC) */}
         <div
@@ -1288,6 +1541,7 @@ export default function App() {
                     ? tr.saveProblemRetrying
                     : null
               }
+              readOnly={noteReadOnly}
               noteName={activeNoteName}
               content={content}
               isDirty={isDirty}
@@ -1431,6 +1685,7 @@ export default function App() {
             onSaved={async (updated) => {
               const dirChanged = (settings?.notes_dir ?? '') !== updated.notes_dir;
               setSettings(updated);
+              setNotesFolder(notesFolderProblem(updated.notes_folder));
               try {
                 if (dirChanged) {
                   clearAutoSaveTimer();
@@ -1478,6 +1733,13 @@ export default function App() {
                 className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
               >
                 {tr.conflictReload}
+              </button>
+              <button
+                type="button"
+                onClick={() => resolveConflict('keep')}
+                className="rounded-lg border border-emerald-600 bg-emerald-900/40 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900"
+              >
+                {tr.conflictKeepBoth}
               </button>
               <button
                 type="button"

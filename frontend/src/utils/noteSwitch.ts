@@ -11,12 +11,17 @@ export type UnansweredSave = { path: string; body: string };
 export function adoptLandedSave(
   unanswered: UnansweredSave | null,
   targetPath: string,
-  onDisk: { content: string; mtime?: number }
-): { baseMtime: number; lastSavedBody: string } | null {
+  onDisk: { content: string; mtime?: number; hash?: string }
+): { baseMtime: number; lastSavedBody: string; baseHash?: string } | null {
   if (!unanswered || unanswered.path !== targetPath) return null;
   if (onDisk.content !== unanswered.body) return null;
   if (typeof onDisk.mtime !== 'number') return null;
-  return { baseMtime: onDisk.mtime, lastSavedBody: unanswered.body };
+  const landed: { baseMtime: number; lastSavedBody: string; baseHash?: string } = {
+    baseMtime: onDisk.mtime,
+    lastSavedBody: unanswered.body,
+  };
+  if (typeof onDisk.hash === 'string') landed.baseHash = onDisk.hash;
+  return landed;
 }
 
 /** 'ok': saved or nothing to save. 'discard': leave without saving. 'stay': don't leave. */
