@@ -9,6 +9,8 @@ mod plugins;
 mod llm;
 mod notes;
 mod ui_mode;
+#[cfg(feature = "native-ui")]
+mod native;
 
 use ui_mode::UiMode;
 
@@ -791,12 +793,49 @@ fn build_app(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(i18n::lang_middleware))
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     let no_browser = args.iter().any(|a| a == "--no-browser");
     let mode = ui_mode::ui_mode(&args, std::env::var("MTL_UI").ok().as_deref());
     let dev_mode = std::env::var("MTL_DEV").map(|v| v.trim() == "1").unwrap_or(false);
+    if mode == UiMode::Native && !ui_mode::NATIVE_BUILT {
+        startup_fail(
+            None,
+            &both!(
+                "이 실행 파일에는 전용 화면이 들어 있지 않습니다. --native 없이 실행하세요.",
+                "This build does not include the native window. Start it without --native."
+            ),
+        );
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            startup_fail(None, &both!("실행 환경을 준비하지 못했습니다: {e}", "Could not prepare the runtime: {e}"))
+        });
+    match mode {
+        UiMode::Web => rt.block_on(async {
+            if let Some(p) = prepare_server(mode, no_browser, dev_mode).await {
+                run_web(p, no_browser, dev_mode).await;
+            }
+        }),
+        UiMode::Native => {
+            #[cfg(feature = "native-ui")]
+            run_native(rt, dev_mode);
+        }
+    }
+}
+
+/// 서버가 손님을 받을 준비를 마친 상태(포트를 열었고 상태를 만들었음). 아직 요청은 받지 않는다.
+struct Prepared {
+    state: Arc<AppState>,
+    listener: TcpListener,
+    port: u16,
+    launch_secret: String,
+}
+
+/// 설정 읽기·한 번에 하나만 실행·포트 열기·상태 만들기. 이미 떠 있는 앱에 맡겼으면 `None`.
+async fn prepare_server(mode: UiMode, no_browser: bool, dev_mode: bool) -> Option<Prepared> {
     // Blocking file work (and on Windows icacls) stays off the async runtime.
     let config = tokio::task::spawn_blocking(|| {
         let config = ConfigManager::new();
@@ -836,7 +875,7 @@ async fn main() {
                 println!("{notice}");
                 #[cfg(windows)]
                 show_info_dialog(&notice);
-                return;
+                return None;
             }
             println!(
                 "{}",
@@ -852,7 +891,7 @@ async fn main() {
                     prev.port, prev.launch_secret
                 ));
             }
-            return;
+            return None;
         }
     }
 
@@ -932,11 +971,6 @@ async fn main() {
         plugin_client,
         plugin_lock: tokio::sync::Mutex::new(()),
     });
-    // Without a console window there is nothing to close, so stop when the app window is gone.
-    // Not with --no-browser or the dev server, where the user stops it by hand.
-    if !no_browser && !dev_mode {
-        spawn_idle_watchdog(Arc::clone(&state));
-    }
 
     // Leftover temp files from a crash or kill during a save (only the app's own
     // `.<name>.<u32>.tmp`). In the background, so a large or slow folder never delays startup.
@@ -951,6 +985,27 @@ async fn main() {
             })
             .await;
         });
+    }
+
+    Some(Prepared {
+        state,
+        listener,
+        port,
+        launch_secret,
+    })
+}
+
+async fn run_web(p: Prepared, no_browser: bool, dev_mode: bool) {
+    let Prepared {
+        state,
+        listener,
+        port,
+        launch_secret,
+    } = p;
+    // Without a console window there is nothing to close, so stop when the app window is gone.
+    // Not with --no-browser or the dev server, where the user stops it by hand.
+    if !no_browser && !dev_mode {
+        spawn_idle_watchdog(Arc::clone(&state));
     }
 
     let app = build_app(state);
@@ -982,6 +1037,42 @@ async fn main() {
 
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("{}", both!("서버 오류: {e}", "Server error: {e}"));
+    }
+}
+
+/// 전용 화면: 서버는 런타임에서 돌리고, 창은 메인 스레드가 맡는다(맥은 창을 메인 스레드에서만 연다).
+/// 창이 닫히면 돌아와 프로세스가 끝난다. 창이 곧 앱이므로 꺼짐 감시(watchdog)는 쓰지 않는다.
+#[cfg(feature = "native-ui")]
+fn run_native(rt: tokio::runtime::Runtime, dev_mode: bool) {
+    let Some(p) = rt.block_on(prepare_server(UiMode::Native, false, dev_mode)) else {
+        return;
+    };
+    let Prepared {
+        state,
+        listener,
+        port,
+        ..
+    } = p;
+    println!("============================================");
+    println!("  My Tiny Library (전용 화면 / native window)");
+    println!("  주소 / Address: http://127.0.0.1:{port}");
+    println!("  창을 닫으면 종료됩니다. / Closing the window quits the app.");
+    println!("============================================");
+    let app = build_app(Arc::clone(&state));
+    rt.spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("{}", both!("서버 오류: {e}", "Server error: {e}"));
+        }
+    });
+    let data_dir = state.config.data_dir.clone();
+    let result = native::run(rt.handle().clone(), state, port);
+    // 저장 중인 파일 작업이 있으면 잠깐 기다려 준다. 멈춘 작업 때문에 창 닫기가 늦어지지는 않게.
+    rt.shutdown_timeout(Duration::from_secs(3));
+    if let Err(e) = result {
+        startup_fail(
+            Some(&data_dir),
+            &both!("전용 화면을 열지 못했습니다: {e}", "Could not open the native window: {e}"),
+        );
     }
 }
 
