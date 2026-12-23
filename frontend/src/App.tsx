@@ -20,6 +20,7 @@ import {
   createNote,
   deleteFolder,
   deleteNote,
+  getErrorBody,
   getErrorStatus,
   getLibraryStats,
   getNote,
@@ -61,7 +62,14 @@ import {
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
-import { copyNoteName, diskCheckAction, notesFolderProblem, toEditorText } from './utils/noteSafety';
+import {
+  copyNoteName,
+  diskCheckAction,
+  keepBothKeepingText,
+  notesFolderProblem,
+  reloadKeepingText,
+  toEditorText,
+} from './utils/noteSafety';
 import { useLinksFeature } from './utils/linksFeature';
 import { backlinksFor, newNotePathFor, parseWikiTarget, resolveWikiTarget, type Backlink } from './utils/wikiLink';
 import { useNoteLinks } from './utils/useNoteLinks';
@@ -133,6 +141,8 @@ export default function App() {
   const [serverGone, setServerGone] = useState(false);
   // The open note's file is read-only: shown, never changed or saved.
   const [noteReadOnly, setNoteReadOnlyState] = useState(false);
+  // While "Reload" / "Keep both" talks to the server, the editor takes no typing.
+  const [editLocked, setEditLockedState] = useState(false);
   // Set while the notes folder is missing, unreadable or replaced by the default folder.
   const [notesFolder, setNotesFolder] = useState<NotesFolderStatus | null>(null);
 
@@ -186,6 +196,7 @@ export default function App() {
   // Notes folder the open note was loaded from; a save into another folder is refused.
   const rootIdRef = useRef<string | undefined>(undefined);
   const readOnlyRef = useRef(false);
+  const editLockedRef = useRef(false);
   const notesFolderRef = useRef<NotesFolderStatus | null>(null);
   notesFolderRef.current = notesFolder;
   // Autosave is paused for this path after a conflict or missing file, until a manual save.
@@ -328,6 +339,19 @@ export default function App() {
     setNoteReadOnlyState(on);
   }, []);
 
+  const setEditLocked = useCallback((on: boolean) => {
+    editLockedRef.current = on;
+    setEditLockedState(on);
+  }, []);
+
+  /** A 503 that says the notes folder can't be used: show the banner. True if it did. */
+  const showFolderProblemFrom = useCallback((err: unknown): boolean => {
+    const folder = (getErrorBody(err) as { notes_folder?: NotesFolderStatus } | undefined)?.notes_folder;
+    const problem = notesFolderProblem(folder);
+    if (problem) setNotesFolder(problem);
+    return problem !== null;
+  }, []);
+
   const clearDirtyCheck = useCallback(() => {
     if (dirtyCheckTimerRef.current !== null) {
       clearTimeout(dirtyCheckTimerRef.current);
@@ -383,6 +407,10 @@ export default function App() {
       // A read-only note never changes (checkbox clicks, AI inserts ...): say so instead.
       if (readOnlyRef.current) {
         showToast(t().readOnlyEditRefused);
+        return;
+      }
+      if (editLockedRef.current) {
+        showToast(t().editLockedBusy);
         return;
       }
       clearDirtyCheck();
@@ -553,8 +581,9 @@ export default function App() {
         await refreshNotes(true);
       } catch (err) {
         // 503: the notes folder can't be used; the banner (from the settings) says why.
-        if (getErrorStatus(err) === 503) await refreshFolderStatus();
-        else showToast(t().loadNoteListFailed((err as Error).message));
+        if (getErrorStatus(err) === 503) {
+          if (!showFolderProblemFrom(err)) await refreshFolderStatus();
+        } else showToast(t().loadNoteListFailed((err as Error).message));
       }
     })();
 
@@ -592,29 +621,30 @@ export default function App() {
     async () => 'skipped'
   );
 
-  /** "Keep both": the editor text goes to a new note next to `path`, then `path` is reloaded. */
+  /**
+   * "Keep both": the editor text goes to a new note next to `path` (in the same notes
+   * folder), anything typed meanwhile follows it, then `path` is reloaded.
+   */
   const keepBoth = useCallback(
     async (path: string, session: number): Promise<SaveResult> => {
-      const mine = contentRef.current;
       const lang = getLang();
-      let created: NoteContent | null = null;
-      for (let n = 1; n <= 100 && !created; n++) {
-        try {
-          created = await createNote(copyNoteName(path, lang, n), mine);
-        } catch (err) {
-          if (getErrorStatus(err) === 409) continue; // that copy name is taken: next number
-          showToast(t().keepBothFailed((err as Error).message || t().unknownError));
-          return 'failed';
-        }
-      }
-      if (!created) {
-        showToast(t().keepBothFailed(t().unknownError));
+      const rootId = rootIdRef.current;
+      try {
+        const { path: copyPath } = await keepBothKeepingText({
+          current: () => contentRef.current,
+          create: (n, text) => createNote(copyNoteName(path, lang, n), text, rootId),
+          update: (copy, text, baseHash) => saveNote(copy, text, { baseHash, rootId }),
+          isTaken: (err) => getErrorStatus(err) === 409,
+          reload: async () => sessionRef.current === session && loadNoteByPath(path),
+        });
+        void refreshNotes(false).catch(() => {});
+        showToast(t().keptBothToast(copyPath));
+        return 'saved';
+      } catch (err) {
+        void refreshNotes(false).catch(() => {});
+        showToast(t().keepBothFailed((err as Error).message || t().unknownError));
         return 'failed';
       }
-      if (sessionRef.current === session) await loadNoteByPath(path);
-      void refreshNotes(false).catch(() => {});
-      showToast(t().keptBothToast(created.path));
-      return 'saved';
     },
     [loadNoteByPath, refreshNotes, showToast]
   );
@@ -632,24 +662,31 @@ export default function App() {
       if (choice === 'overwrite') {
         return handleSaveNoteRef.current(undefined, { force: true, manual: true });
       }
-      if (choice === 'reload') {
-        const mine = contentRef.current;
-        if (mine !== lastSavedBodyRef.current) {
-          try {
-            await snapshotNote(failedPath, mine, rootIdRef.current);
-          } catch (err) {
-            // Refuse rather than lose the text.
-            showToast(t().snapshotBeforeReloadFailed((err as Error).message || t().unknownError));
-            return 'failed';
-          }
+      if (choice === 'reload' || choice === 'keep') {
+        // No typing until it is done: what is on screen is what gets kept.
+        setEditLocked(true);
+        try {
+          if (choice === 'keep') return await keepBoth(failedPath, session);
+          const result = await reloadKeepingText({
+            current: () => contentRef.current,
+            saved: () => lastSavedBodyRef.current,
+            snapshot: (text) => snapshotNote(failedPath, text, rootIdRef.current),
+            reload: () => loadNoteByPath(failedPath),
+          });
+          if (result === 'failed') showToast(t().notSavedRetryToast);
+          return result;
+        } catch (err) {
+          // The copy couldn't be kept: refuse rather than lose the text.
+          showToast(t().snapshotBeforeReloadFailed((err as Error).message || t().unknownError));
+          return 'failed';
+        } finally {
+          setEditLocked(false);
         }
-        return (await loadNoteByPath(failedPath)) ? 'saved' : 'failed';
       }
-      if (choice === 'keep') return keepBoth(failedPath, session);
       showToast(t().notSavedRetryToast);
       return 'failed';
     },
-    [askConflict, keepBoth, loadNoteByPath, setBlocked, showToast]
+    [askConflict, keepBoth, loadNoteByPath, setBlocked, setEditLocked, showToast]
   );
 
   /**
@@ -760,8 +797,13 @@ export default function App() {
         // 412: the notes folder changed since this note was opened. 403: the file is
         // read-only. Never forced: keep the text on screen and say why.
         setBlocked(failedPath);
-        if (status === 412) setStickyNotice(message);
-        else showToast(message);
+        if (status === 403) setReadOnly(true); // became read-only after it was opened
+        setStickyNotice(message);
+        return 'failed';
+      }
+      if (status === 503 && showFolderProblemFrom(failure)) {
+        // The notes folder went missing: the banner says so; the text stays on screen.
+        setSaveErrorCount((c) => c + 1);
         return 'failed';
       }
       if (status === 404) {
@@ -782,7 +824,7 @@ export default function App() {
       setSaveErrorCount((c) => c + 1);
       return 'failed';
     },
-    [clearAutoSaveTimer, handleConflict, markSaved, refreshStats, saveQueue, setBlocked, showToast]
+    [clearAutoSaveTimer, handleConflict, markSaved, refreshStats, saveQueue, setBlocked, setReadOnly, showFolderProblemFrom, showToast]
   );
   handleSaveNoteRef.current = handleSaveNote;
 
@@ -889,9 +931,9 @@ export default function App() {
     try {
       await refreshNotes(!activeNotePathRef.current);
     } catch (err) {
-      if (getErrorStatus(err) !== 503) showToast(t().loadNoteListFailed((err as Error).message));
+      if (!showFolderProblemFrom(err)) showToast(t().loadNoteListFailed((err as Error).message));
     }
-  }, [refreshFolderStatus, refreshNotes, showToast]);
+  }, [refreshFolderStatus, refreshNotes, showFolderProblemFrom, showToast]);
 
   // Back in the window: the open note may have changed on disk (sync tools, another
   // editor), and a missing notes folder may be back (drive plugged in).
@@ -1324,10 +1366,10 @@ export default function App() {
   );
 
   const handleRefreshNotes = useCallback(() => {
-    refreshNotes(false).catch((err) =>
-      showToast(t().loadNoteListFailed((err as Error).message))
-    );
-  }, [refreshNotes, showToast]);
+    refreshNotes(false).catch((err) => {
+      if (!showFolderProblemFrom(err)) showToast(t().loadNoteListFailed((err as Error).message));
+    });
+  }, [refreshNotes, showFolderProblemFrom, showToast]);
 
   const handleJumpToHeading = useCallback((item: TocItem) => {
     setJumpTarget({ ...item });
@@ -1542,6 +1584,7 @@ export default function App() {
                     : null
               }
               readOnly={noteReadOnly}
+              editLocked={editLocked}
               noteName={activeNoteName}
               content={content}
               isDirty={isDirty}
@@ -1695,7 +1738,7 @@ export default function App() {
                   await refreshNotes(!activeNotePathRef.current);
                 }
               } catch (err) {
-                showToast(t().loadNoteListFailed((err as Error).message));
+                if (!showFolderProblemFrom(err)) showToast(t().loadNoteListFailed((err as Error).message));
                 return;
               }
               showToast(t().settingsSaved(updated.model));

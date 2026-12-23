@@ -73,6 +73,7 @@ export const en: typeof ko = {
   readOnlyBadge: 'Read-only',
   readOnlyNotice: "Read-only note · it can't be changed here. To change it, turn off read-only in the file's properties.",
   readOnlyEditRefused: 'This note is read-only, so nothing was changed.',
+  editLockedBusy: "The note's text is being kept safe, so it can't be changed for a moment.",
   notesFolderMissing: (path: string) => `The notes folder can't be found: ${path} — your notes have not been deleted. Check that the drive is plugged in and that the folder wasn't renamed or moved, then press 'Check again'.`,
   notesFolderUnreadable: (path: string) => `The notes folder can't be read: ${path} — your notes have not been deleted. Allow this app to open the folder (Mac: System Settings → Privacy & Security → Files and Folders), then press 'Check again'.`,
   notesFolderFallback: (configured: string, path: string) =>

@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setLang } from '../src/i18n/index.ts';
-import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta } from '../src/api/client.ts';
+import { parseSseFrames, streamChat, getSettings, getNote, fetchLiveModels, getErrorStatus, AUDIO_TIMEOUT_MS, saveNote, snapshotNote, getNoteMeta, createNote, listNotesInfo, getErrorBody } from '../src/api/client.ts';
 
 const TIMEOUT_MSG = '서버가 응답하지 않습니다. 잠시 뒤 다시 시도해 주세요.';
 const HTTP_413_MSG = '파일이나 노트가 너무 큽니다.';
@@ -409,4 +409,27 @@ test('snapshotNote posts the text to keep; getNoteMeta asks for meta only', asyn
 test('a failed snapshot is an error (the app then keeps the text instead of reloading)', async () => {
   mockFetch(async () => Response.json({ detail: 'disk full' }, { status: 500 }));
   await assert.rejects(snapshotNote('a.md', 'x'), (err: Error) => err.message === 'disk full' && getErrorStatus(err) === 500);
+});
+
+test('a 503 keeps the JSON body, so the notes-folder banner can be shown', async () => {
+  mockFetch(async () =>
+    Response.json({ detail: 'gone', notes_folder: { status: 'missing', path: '/n' } }, { status: 503 })
+  );
+  await assert.rejects(listNotesInfo(), (err: Error) => {
+    assert.equal(getErrorStatus(err), 503);
+    assert.deepEqual((getErrorBody(err) as { notes_folder: unknown }).notes_folder, { status: 'missing', path: '/n' });
+    return err.message === 'gone';
+  });
+  assert.equal(getErrorBody(new Error('x')), undefined);
+});
+
+test('createNote sends the notes folder id when given', async () => {
+  const bodies: unknown[] = [];
+  mockFetch(async (_url, init) => {
+    bodies.push(JSON.parse(String(init.body)));
+    return Response.json({ path: 'a.md', name: 'a', content: '', updated_at: '' });
+  });
+  await createNote('a', 'x', 'r1');
+  await createNote('b');
+  assert.deepEqual(bodies, [{ name: 'a', content: 'x', root_id: 'r1' }, { name: 'b', content: '' }]);
 });

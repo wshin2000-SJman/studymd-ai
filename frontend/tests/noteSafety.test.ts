@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   copyNoteName,
   diskCheckAction,
+  keepBothKeepingText,
   minimalChange,
   notesFolderProblem,
+  reloadKeepingText,
   toEditorText,
 } from '../src/utils/noteSafety.ts';
 import { adoptLandedSave } from '../src/utils/noteSwitch.ts';
@@ -92,4 +94,109 @@ test('adoptLandedSave also adopts the file hash when the server sends one', () =
     adoptLandedSave({ path: 'a.md', body: 'hi' }, 'a.md', { content: 'hi', mtime: 4, hash: 'abc' }),
     { baseMtime: 4, lastSavedBody: 'hi', baseHash: 'abc' }
   );
+});
+
+// Fix round 1 (I-2): typing while "Reload" / "Keep both" waits for the server is never lost.
+
+/** A fake editor whose text changes while each server call is in flight. */
+function typingEditor(start: string, typedDuringCalls: string[]) {
+  const ed = { text: start };
+  const typeNext = () => {
+    const t = typedDuringCalls.shift();
+    if (t !== undefined) ed.text += t;
+  };
+  return { ed, typeNext };
+}
+
+test('reloadKeepingText: the history copy holds every keystroke, then reloads', async () => {
+  const { ed, typeNext } = typingEditor('saved + typed', [' + more', ' + even more']);
+  const kept: string[] = [];
+  let reloaded = false;
+  const result = await reloadKeepingText({
+    current: () => ed.text,
+    saved: () => 'saved',
+    snapshot: async (text) => {
+      kept.push(text);
+      typeNext(); // the user keeps typing while the copy is written
+    },
+    reload: async () => {
+      reloaded = true;
+      return true;
+    },
+  });
+  assert.equal(result, 'saved');
+  assert.equal(kept[kept.length - 1], 'saved + typed + more + even more');
+  assert.ok(reloaded);
+});
+
+test('reloadKeepingText: no unsaved text -> no copy; a failed copy -> no reload', async () => {
+  const calls: string[] = [];
+  assert.equal(
+    await reloadKeepingText({
+      current: () => 'same',
+      saved: () => 'same',
+      snapshot: async () => void calls.push('snap'),
+      reload: async () => (calls.push('reload'), true),
+    }),
+    'saved'
+  );
+  assert.deepEqual(calls, ['reload']);
+  await assert.rejects(
+    reloadKeepingText({
+      current: () => 'mine',
+      saved: () => 'disk',
+      snapshot: async () => {
+        throw new Error('disk full');
+      },
+      reload: async () => {
+        throw new Error('must not reload');
+      },
+    }),
+    /disk full/
+  );
+});
+
+test('reloadKeepingText: text that never stops changing is not reloaded', async () => {
+  let n = 0;
+  const result = await reloadKeepingText({
+    current: () => `typing ${n}`,
+    saved: () => 'disk',
+    snapshot: async () => {
+      n += 1;
+    },
+    reload: async () => {
+      throw new Error('must not reload');
+    },
+  });
+  assert.equal(result, 'failed');
+});
+
+test('keepBothKeepingText: the copy ends with every keystroke, then reloads', async () => {
+  const { ed, typeNext } = typingEditor('mine', [' + typed while creating', ' + typed while updating']);
+  const files = new Map<string, string>();
+  const names: string[] = [];
+  const result = await keepBothKeepingText({
+    current: () => ed.text,
+    create: async (n, text) => {
+      const name = `note (copy ${n}).md`;
+      names.push(name);
+      if (n === 1) {
+        const err = new Error('exists') as Error & { status: number };
+        err.status = 409;
+        throw err;
+      }
+      files.set(name, text);
+      typeNext();
+      return { path: name, hash: `h-${text.length}` };
+    },
+    update: async (path, text) => {
+      files.set(path, text);
+      typeNext();
+      return { hash: `h-${text.length}` };
+    },
+    isTaken: (err) => (err as { status?: number }).status === 409,
+    reload: async () => true,
+  });
+  assert.deepEqual(result, { path: 'note (copy 2).md' });
+  assert.equal(files.get('note (copy 2).md'), 'mine + typed while creating + typed while updating');
 });

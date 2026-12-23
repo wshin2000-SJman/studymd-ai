@@ -71,6 +71,7 @@ export const ko = {
   readOnlyBadge: '읽기 전용',
   readOnlyNotice: '읽기 전용 노트 · 이 앱에서는 바꿀 수 없습니다. 바꾸려면 파일 속성에서 읽기 전용을 풀어 주세요.',
   readOnlyEditRefused: '읽기 전용 노트라 바꾸지 않았습니다.',
+  editLockedBusy: '노트 내용을 보관하는 중이라 잠시 바꿀 수 없습니다.',
   notesFolderMissing: (path: string) => `노트 폴더를 찾을 수 없습니다: ${path} — 노트는 지워지지 않았습니다. 외장 드라이브가 꽂혀 있는지, 폴더 이름이나 위치가 바뀌지 않았는지 확인한 뒤 '다시 확인'을 눌러 주세요.`,
   notesFolderUnreadable: (path: string) => `노트 폴더를 읽을 수 없습니다: ${path} — 노트는 지워지지 않았습니다. 이 앱에 폴더를 열 권한을 주세요(맥: 시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더). 그다음 '다시 확인'을 눌러 주세요.`,
   notesFolderFallback: (configured: string, path: string) =>

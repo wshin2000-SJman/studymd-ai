@@ -29,15 +29,23 @@ const PLUGIN_INSTALL_TIMEOUT_MS = 600_000;
 /** Error from the local server, with the HTTP status (0 = no response). */
 class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** The JSON error body, when there was one (e.g. `notes_folder` with a 503). */
+  body?: unknown;
+  constructor(message: string, status: number, body?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.body = body;
   }
 }
 
 export function getErrorStatus(err: unknown): number {
   return err instanceof ApiError ? err.status : 0;
+}
+
+/** The server's JSON error body, if any. */
+export function getErrorBody(err: unknown): unknown {
+  return err instanceof ApiError ? err.body : undefined;
 }
 
 let cachedSessionToken: string | null = null;
@@ -90,21 +98,28 @@ async function apiFetch(path: string, init: RequestInit = {}): Promise<Response>
 }
 
 async function errorDetail(res: Response): Promise<string> {
-  if (res.status === 401) return t().relaunchMsg;
+  return (await errorInfo(res)).message;
+}
+
+async function errorInfo(res: Response): Promise<{ message: string; body?: unknown }> {
+  if (res.status === 401) return { message: t().relaunchMsg };
+  let body: unknown;
   try {
-    const data = await res.json();
-    if (data && typeof data.detail === 'string' && data.detail) return data.detail;
+    body = await res.json();
+    const detail = (body as { detail?: unknown } | null)?.detail;
+    if (typeof detail === 'string' && detail) return { message: detail, body };
   } catch {
     // not JSON (e.g. a plain-text rejection): fall through to a friendly message
   }
-  if (res.status === 413) return t().http413Msg;
-  if (res.status >= 500) return t().http5xxMsg;
-  return `HTTP ${res.status}`;
+  if (res.status === 413) return { message: t().http413Msg, body };
+  if (res.status >= 500) return { message: t().http5xxMsg, body };
+  return { message: `HTTP ${res.status}`, body };
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    throw new ApiError(await errorDetail(res), res.status);
+    const info = await errorInfo(res);
+    throw new ApiError(info.message, res.status, info.body);
   }
   return res.json() as Promise<T>;
 }
@@ -240,11 +255,12 @@ export async function snapshotNote(notePath: string, content: string, rootId?: s
   });
 }
 
-export async function createNote(name: string, content = ''): Promise<NoteContent> {
+/** `rootId`: only create it in that notes folder (412 if the folder changed meanwhile). */
+export async function createNote(name: string, content = '', rootId?: string): Promise<NoteContent> {
   return apiJson<NoteContent>('/api/notes', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, content }),
+    body: JSON.stringify({ name, content, ...(rootId ? { root_id: rootId } : {}) }),
   });
 }
 

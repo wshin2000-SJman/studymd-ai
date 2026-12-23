@@ -150,10 +150,23 @@ def main() -> int:
         open_note(page, "conflict-reload")
         write("conflict-reload.md", "outside reload")
         type_at_end(page, " + typed")
+        # A slow disk: the copy takes 1.5 s. Typing meanwhile must not slip past the copy.
+        page.evaluate("""() => {
+          const real = window.fetch;
+          window.fetch = async (input, init) => {
+            if (String(input).includes('/api/history/snapshot')) await new Promise((r) => setTimeout(r, 1500));
+            return real(input, init);
+          };
+        }""")
         conflict_dialog(page).get_by_role("button", name="다시 불러오기").click()
+        time.sleep(0.3)
+        page.keyboard.type("LATE")
+        # The editor takes no typing while the copy is written (nothing typed can be lost).
+        assert editor_text(page) == "original reload + typed", editor_text(page)
         wait_for(lambda: editor_text(page) == "outside reload", 10, "reloaded")
         copies = history("conflict-reload.md")
         assert copies and open(copies[-1], "rb").read() == b"original reload + typed", copies
+        assert all(b"LATE" not in open(c, "rb").read() for c in copies)
         print("ok: reload keeps the dropped text in .history")
 
         # S-M1 "Overwrite": the replaced disk version is kept in .history.

@@ -68,6 +68,8 @@ interface NoteWorkspaceProps {
   saveProblem?: string | null;
   /** The note's file is read-only: the editor allows no change and says so. */
   readOnly?: boolean;
+  /** Briefly no typing (the app is keeping or reloading the note's text). */
+  editLocked?: boolean;
   noteName: string;
   content: string;
   isDirty: boolean;
@@ -105,6 +107,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   editorKey,
   saveProblem = null,
   readOnly = false,
+  editLocked = false,
   noteName,
   content,
   isDirty,
@@ -1071,7 +1074,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   wikiLinks={wikiLinks}
                   notePaths={notePaths}
                   currentPath={notePath}
-                  readOnly={readOnly}
+                  readOnly={readOnly || editLocked}
                 />
               </Suspense>
             </div>
