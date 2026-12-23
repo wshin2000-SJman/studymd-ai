@@ -10,6 +10,8 @@ mod llm;
 mod notes;
 mod ui_mode;
 
+use ui_mode::UiMode;
+
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -140,6 +142,52 @@ fn spawn_idle_watchdog(state: Arc<AppState>) {
 struct InstanceInfo {
     port: u16,
     launch_secret: String,
+    /// "web" 또는 "native". 옛 파일에는 없으므로 웹으로 읽는다.
+    #[serde(default = "default_instance_mode")]
+    mode: String,
+}
+
+fn default_instance_mode() -> String {
+    "web".into()
+}
+
+fn instance_mode_name(mode: UiMode) -> &'static str {
+    match mode {
+        UiMode::Web => "web",
+        UiMode::Native => "native",
+    }
+}
+
+/// 이미 떠 있는 앱이 있을 때 두 번째 실행이 할 일.
+#[derive(Debug, PartialEq, Eq)]
+enum SecondLaunch {
+    /// 웹 화면끼리: 기존 서버의 창을 하나 더 연다(지금까지와 같음).
+    OpenWebWindow,
+    /// 전용 화면이 끼어 있으면 창을 대신 띄울 수 없으니 안내만 하고 끝낸다.
+    NoticeAndExit,
+}
+
+fn second_launch_action(prev_mode: &str, requested: UiMode) -> SecondLaunch {
+    let prev_native = prev_mode.trim().eq_ignore_ascii_case("native");
+    if !prev_native && requested == UiMode::Web {
+        SecondLaunch::OpenWebWindow
+    } else {
+        SecondLaunch::NoticeAndExit
+    }
+}
+
+fn second_launch_notice(prev_mode: &str) -> String {
+    if prev_mode.trim().eq_ignore_ascii_case("native") {
+        both!(
+            "My Tiny Library가 이미 전용 화면으로 열려 있습니다. 열려 있는 창을 쓰거나, 그 창을 닫은 뒤 다시 실행하세요.",
+            "My Tiny Library is already open in the native window. Use that window, or close it and start again."
+        )
+    } else {
+        both!(
+            "My Tiny Library가 이미 웹 화면으로 실행 중입니다. 전용 화면으로 열려면 그 창을 닫고 몇 분 뒤(서버가 꺼진 뒤) 다시 실행하세요.",
+            "My Tiny Library is already running with the web screen. To use the native window, close that window and start again after a few minutes (once the server has stopped)."
+        )
+    }
 }
 
 fn generate_token() -> String {
@@ -579,6 +627,18 @@ fn startup_fail_dialog_text(detail: &str, log_path: Option<&Path>) -> String {
 
 #[cfg(windows)]
 fn show_startup_error_dialog(text: &str) {
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    show_message_box(text, MB_ICONERROR);
+}
+
+#[cfg(windows)]
+fn show_info_dialog(text: &str) {
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+    show_message_box(text, MB_ICONINFORMATION);
+}
+
+#[cfg(windows)]
+fn show_message_box(text: &str, icon: u32) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -593,7 +653,6 @@ fn show_startup_error_dialog(text: &str) {
     }
 
     const MB_OK: u32 = 0x0000_0000;
-    const MB_ICONERROR: u32 = 0x0000_0010;
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
 
     let wide_text: Vec<u16> = OsStr::new(text)
@@ -610,7 +669,7 @@ fn show_startup_error_dialog(text: &str) {
             std::ptr::null_mut(),
             wide_text.as_ptr(),
             wide_caption.as_ptr(),
-            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            MB_OK | icon | MB_SETFOREGROUND,
         );
     }
 }
@@ -734,7 +793,9 @@ fn build_app(state: Arc<AppState>) -> Router {
 
 #[tokio::main]
 async fn main() {
-    let no_browser = std::env::args().any(|a| a == "--no-browser");
+    let args: Vec<String> = std::env::args().collect();
+    let no_browser = args.iter().any(|a| a == "--no-browser");
+    let mode = ui_mode::ui_mode(&args, std::env::var("MTL_UI").ok().as_deref());
     let dev_mode = std::env::var("MTL_DEV").map(|v| v.trim() == "1").unwrap_or(false);
     // Blocking file work (and on Windows icacls) stays off the async runtime.
     let config = tokio::task::spawn_blocking(|| {
@@ -770,6 +831,13 @@ async fn main() {
     let previous = read_instance(&instance_path);
     if let Some(prev) = &previous {
         if !prev.launch_secret.is_empty() && instance_alive(prev.port).await {
+            if second_launch_action(&prev.mode, mode) == SecondLaunch::NoticeAndExit {
+                let notice = second_launch_notice(&prev.mode);
+                println!("{notice}");
+                #[cfg(windows)]
+                show_info_dialog(&notice);
+                return;
+            }
             println!(
                 "{}",
                 both!(
@@ -807,6 +875,7 @@ async fn main() {
     let info = InstanceInfo {
         port,
         launch_secret: launch_secret.clone(),
+        mode: instance_mode_name(mode).into(),
     };
     match serde_json::to_vec_pretty(&info) {
         Ok(bytes) => {
@@ -919,6 +988,21 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_launch_actions() {
+        assert_eq!(second_launch_action("web", UiMode::Web), SecondLaunch::OpenWebWindow);
+        assert_eq!(second_launch_action("web", UiMode::Native), SecondLaunch::NoticeAndExit);
+        assert_eq!(second_launch_action("native", UiMode::Web), SecondLaunch::NoticeAndExit);
+        assert_eq!(second_launch_action("native", UiMode::Native), SecondLaunch::NoticeAndExit);
+        assert_eq!(second_launch_action("", UiMode::Web), SecondLaunch::OpenWebWindow); // 옛 instance.json(mode 없음) = web
+    }
+
+    #[test]
+    fn old_instance_json_reads_as_web() {
+        let info: InstanceInfo = serde_json::from_str(r#"{"port":8000,"launch_secret":"x"}"#).unwrap();
+        assert_eq!(info.mode, "web");
+    }
 
     #[test]
     fn idle_exit_limits() {

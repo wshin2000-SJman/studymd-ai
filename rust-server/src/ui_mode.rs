@@ -11,7 +11,6 @@ pub enum UiMode {
 pub const NATIVE_BUILT: bool = cfg!(feature = "native-ui");
 
 /// 실행 인자(`--native`/`--web`)가 환경 변수 `MTL_UI`보다 우선한다. 둘 다 없으면 웹.
-#[allow(dead_code)] // Task 3에서 시작 흐름이 쓴다.
 pub fn ui_mode(args: &[String], env_ui: Option<&str>) -> UiMode {
     // 마지막에 적힌 인자가 이긴다.
     for arg in args.iter().skip(1).rev() {
