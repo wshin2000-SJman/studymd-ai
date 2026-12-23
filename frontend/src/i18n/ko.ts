@@ -455,4 +455,6 @@ export const ko = {
   noteGoneTitle: '노트 파일이 없어졌습니다',
   noteGoneBody: (name: string) => `'${name}.md' 파일을 찾을 수 없어 저장하지 못했어요. 다른 곳에서 지워졌거나 옮겨졌을 수 있어요. 지금 글은 화면에 그대로 있고, 새 노트로 저장할 수 있어요.`,
   noteGoneLater: '나중에',
+  draftLater: '나중에',
+  draftLaterTitle: '보관된 글은 그대로 두고, 다음에 앱을 열거나 이 노트를 열 때 다시 물어봐요.',
 };

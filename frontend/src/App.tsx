@@ -215,7 +215,9 @@ export default function App() {
   const recoveryReadyRef = useRef(false);
   const checkDraftsRef = useRef<(onlyPath?: string) => Promise<void>>(async () => {});
   /** A save got 404: offer "Save as a new note" for the text on screen. */
-  const [noteGone, setNoteGone] = useState<{ path: string; name: string } | null>(null);
+  const [noteGone, setNoteGone] = useState<{ path: string; name: string; rootId?: string } | null>(null);
+  /** Drafts put off with "Later": not asked again this session, except when that note is opened. */
+  const postponedRef = useRef<Set<string>>(new Set());
   // Bumped synchronously whenever a different note is shown (rename/move keep it).
   const sessionRef = useRef(0);
   // Text last confirmed on disk for the open note.
@@ -267,25 +269,31 @@ export default function App() {
   );
 
   /** The open note's text as a draft (null without a note or a known notes folder). */
-  const currentDraft = useCallback((): Omit<Draft, 'savedAt'> | null => {
+  const currentDraft = useCallback((): Omit<Draft, 'savedAt' | 'textHash'> | null => {
     const path = activeNotePathRef.current;
     const rootId = rootIdRef.current;
     if (!path || !rootId) return null;
     return { rootId, path, text: contentRef.current, baseHash: baseHashRef.current };
   }, []);
 
-  /** Journals the open note's text now, if it has unsaved edits. */
-  const journalNow = useCallback(() => {
+  /**
+   * Journals the open note's text now, if it has unsaved edits. `force` (after a failed save):
+   * written even if this window wrote the same text before (another window may have deleted it).
+   */
+  const journalNow = useCallback((force = false) => {
     if (!hasUnsavedEdits()) return;
     const d = currentDraft();
-    if (d) void journal.write(d);
+    if (d) void journal.write(d, { force });
   }, [currentDraft, hasUnsavedEdits, journal]);
 
-  /** The open note's draft is no longer needed (`path` reached the disk or was resolved). */
+  /**
+   * The draft of `path` with the text `kept` is no longer needed (`kept` is in history or in a
+   * copy). Deletes only that text or texts this window wrote; another window's stays.
+   */
   const dropDraft = useCallback(
-    (path: string): Promise<void> => {
+    (path: string, kept: string): Promise<void> => {
       const rootId = rootIdRef.current;
-      return rootId ? journal.remove(rootId, path) : Promise.resolve();
+      return rootId ? journal.remove(rootId, path, [kept]) : Promise.resolve();
     },
     [journal]
   );
@@ -707,7 +715,7 @@ export default function App() {
           isTaken: (err) => getErrorStatus(err) === 409,
           reload: async () => {
             if (sessionRef.current !== session) return false;
-            await dropDraft(path); // the text is in the copy now
+            await dropDraft(path, contentRef.current); // the text is in the copy now
             return loadNoteByPath(path);
           },
         });
@@ -756,7 +764,7 @@ export default function App() {
             snapshot: (text) => snapshotNote(failedPath, text, rootIdRef.current),
             // The text is in the note's history now: its draft is not needed.
             reload: async () => {
-              await dropDraft(failedPath);
+              await dropDraft(failedPath, contentRef.current);
               return loadNoteByPath(failedPath);
             },
           });
@@ -860,8 +868,8 @@ export default function App() {
             setSaveErrorCount(0);
             // The draft is done when this text is all there is; newer typing is journaled
             // again on the new base, so a later recovery is not taken for a conflict.
-            if (contentRef.current === body) void dropDraft(targetPath);
-            else journalNow();
+            const cur = currentDraft();
+            if (cur) void journal.afterSave(cur, body);
           }
           void refreshStats();
           return 'saved';
@@ -880,7 +888,7 @@ export default function App() {
 
       if (result !== 'failed') return result;
       // Keep the text that didn't reach the disk (the server may be gone: IndexedDB too).
-      if (sessionRef.current === session) journalNow();
+      if (sessionRef.current === session) journalNow(true);
       const status = getErrorStatus(failure);
       const message = (failure as Error).message || t().unknownError;
 
@@ -903,7 +911,9 @@ export default function App() {
       if (status === 404) {
         // The note is gone: never drop the text; offer to save it as a new note.
         setBlocked(failedPath);
-        if (sessionRef.current === session) setNoteGone({ path: failedPath, name: activeNoteNameRef.current });
+        if (sessionRef.current === session) {
+          setNoteGone({ path: failedPath, name: activeNoteNameRef.current, rootId: rootIdRef.current });
+        }
         else showToast(t().noteFileMissing);
         return 'failed';
       }
@@ -918,7 +928,7 @@ export default function App() {
       setSaveErrorCount((c) => c + 1);
       return 'failed';
     },
-    [clearAutoSaveTimer, dropDraft, handleConflict, journalNow, markSaved, refreshStats, saveQueue, setBlocked, setReadOnly, showFolderProblemFrom, showToast]
+    [clearAutoSaveTimer, currentDraft, handleConflict, journal, journalNow, markSaved, refreshStats, saveQueue, setBlocked, setReadOnly, showFolderProblemFrom, showToast]
   );
   handleSaveNoteRef.current = handleSaveNote;
 
@@ -1137,6 +1147,10 @@ export default function App() {
         setMobileTab('note');
         return true;
       }
+      // The user opens this note: kept text put off with "Later" is asked about again.
+      for (const key of postponedRef.current) {
+        if (key.slice(key.indexOf('\n') + 1) === nextPath) postponedRef.current.delete(key);
+      }
       const session = sessionRef.current;
       // Saves, loads, then keeps saving any typing done meanwhile before switching.
       const ok = await switchNote({
@@ -1172,9 +1186,13 @@ export default function App() {
     async (onlyPath?: string) => {
       await journal.idle();
       let rootId = rootIdRef.current;
+      let serverStore = serverDraftStore;
       if (!onlyPath) {
         try {
-          rootId = (await listDrafts()).rootId;
+          // One listing: it gives the notes folder id and the server's drafts.
+          const listed = await listDrafts();
+          rootId = listed.rootId;
+          serverStore = { ...serverDraftStore, list: async (r) => (r === listed.rootId ? listed.drafts : []) };
         } catch {
           // the server copy can't be listed now; IndexedDB may still have some
         }
@@ -1184,9 +1202,11 @@ export default function App() {
       try {
         found = await findRecoverable({
           rootId,
-          stores: [idbDraftStore, serverDraftStore],
+          stores: [idbDraftStore, serverStore],
           readNote: readNoteForDraft,
+          remove: (r, p, texts) => journal.remove(r, p, texts),
           onlyPath,
+          skip: (key) => postponedRef.current.has(key),
         });
       } catch {
         return;
@@ -1243,7 +1263,7 @@ export default function App() {
         isMissing: (err) => getErrorStatus(err) === 404,
       });
       if (result === 'restored') {
-        await journal.remove(draft.rootId, draft.path);
+        await journal.remove(draft.rootId, draft.path, item.texts);
         finishRecoveryItem(item);
         await showRecoveredNote(draft.path);
         showToast(t().draftRestored(noteNameOf(draft.path)));
@@ -1272,7 +1292,7 @@ export default function App() {
         create: (name, text) => createNote(name, text, draft.rootId),
         isTaken: (err) => getErrorStatus(err) === 409,
       });
-      await journal.remove(draft.rootId, draft.path);
+      await journal.remove(draft.rootId, draft.path, item.texts);
       finishRecoveryItem(item);
       await showRecoveredNote(created.path);
       showToast(t().draftSavedAsNew(created.path));
@@ -1288,12 +1308,20 @@ export default function App() {
     if (!item || !window.confirm(t().draftDiscardConfirm)) return;
     setRecoveryBusy(true);
     try {
-      await journal.remove(item.draft.rootId, item.draft.path);
+      await journal.remove(item.draft.rootId, item.draft.path, item.texts);
       finishRecoveryItem(item);
     } finally {
       setRecoveryBusy(false);
     }
   }, [finishRecoveryItem, journal, recovery]);
+
+  /** "Later": both copies stay; asked again at the next start or when that note is opened. */
+  const handleRecoveryLater = useCallback(() => {
+    const item = recovery[0];
+    if (!item) return;
+    postponedRef.current.add(draftKey(item.draft.rootId, item.draft.path));
+    finishRecoveryItem(item);
+  }, [finishRecoveryItem, recovery]);
 
   /** A save got 404: the text on screen goes to a new note next to where the note was. */
   const handleNoteGoneSaveAsNew = useCallback(async () => {
@@ -1302,17 +1330,34 @@ export default function App() {
     setRecoveryBusy(true);
     setEditLocked(true);
     try {
-      const rootId = rootIdRef.current;
+      const rootId = gone.rootId;
+      const stillOpen = activeNotePathRef.current === gone.path;
+      let text = contentRef.current;
+      if (!stillOpen) {
+        // Another note is open now: use the kept draft of the vanished note, never the
+        // other note's text.
+        await journal.idle();
+        const kept = rootId
+          ? (await idbDraftStore.get(rootId, gone.path).catch(() => null)) ??
+            (await serverDraftStore.get(rootId, gone.path).catch(() => null))
+          : null;
+        if (!kept) {
+          setNoteGone(null);
+          showToast(t().draftActionFailed(t().unknownError));
+          return;
+        }
+        text = kept.text;
+      }
       const created = await saveAsNewNote({
         path: gone.path,
-        text: contentRef.current,
+        text,
         lang: getLang(),
-        create: (name, text) => createNote(name, text, rootId),
+        create: (name, body) => createNote(name, body, rootId),
         isTaken: (err) => getErrorStatus(err) === 409,
       });
-      await dropDraft(gone.path);
+      if (rootId) await journal.remove(rootId, gone.path, [text]);
       setNoteGone(null);
-      if (activeNotePathRef.current === gone.path) showLoadedNote(created);
+      if (stillOpen && activeNotePathRef.current === gone.path) showLoadedNote(created);
       await refreshNotes(false).catch(() => {});
       showToast(t().draftSavedAsNew(created.path));
     } catch (err) {
@@ -1321,7 +1366,7 @@ export default function App() {
       setEditLocked(false);
       setRecoveryBusy(false);
     }
-  }, [dropDraft, noteGone, refreshNotes, setEditLocked, showLoadedNote, showToast]);
+  }, [journal, noteGone, refreshNotes, setEditLocked, showLoadedNote, showToast]);
 
   const handleCreateNote = useCallback(
     async (name: string) => {
@@ -2157,6 +2202,8 @@ export default function App() {
                   clearAutoSaveTimer();
                   clearActiveNote();
                   await refreshNotes(true);
+                  // Kept text of the notes folder now in use.
+                  void checkDraftsRef.current();
                 } else {
                   await refreshNotes(!activeNotePathRef.current);
                 }
@@ -2232,7 +2279,7 @@ export default function App() {
           onRestore={() => void handleRecoveryRestore()}
           onSaveAsNew={() => void handleRecoverySaveAsNew()}
           onDiscard={() => void handleRecoveryDiscard()}
-          onLater={() => {}}
+          onLater={handleRecoveryLater}
         />
       )}
 

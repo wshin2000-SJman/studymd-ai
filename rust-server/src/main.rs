@@ -701,10 +701,7 @@ fn housekeeping(state: &AppState) {
     let notes_root = std::path::PathBuf::from(&state.config.load().notes_dir);
     cleanup_stale_temp_files_tree(&notes_root, hour, 24);
     cleanup_stale_temp_files(&state.config.data_dir, hour);
-    let old_drafts = drafts::cleanup(&state.config.data_dir);
-    if old_drafts > 0 {
-        eprintln!("[drafts] removed {old_drafts} unsaved-text copies older than {} days", drafts::MAX_AGE_DAYS);
-    }
+    drafts::cleanup(&state.config.data_dir);
     let pruned = history::prune_all(&notes_root);
     if pruned > 0 {
         eprintln!("[history] removed {pruned} old earlier versions");
@@ -1453,7 +1450,8 @@ mod tests {
         std::fs::remove_dir_all(&notes).unwrap();
         let r = app.clone().oneshot(json_req(Method::PUT, "/api/drafts", &body.to_string())).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let r = app.clone().oneshot(authed(Method::DELETE, &format!("/api/drafts?root_id={root}&path=a%20b%2Fn.md")).body(Body::empty()).unwrap()).await.unwrap();
+        let hash = drafts::text_hash("typed");
+        let r = app.clone().oneshot(authed(Method::DELETE, &format!("/api/drafts?root_id={root}&path=a%20b%2Fn.md&text_hash={hash}")).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let r = app.clone().oneshot(authed(Method::GET, &uri).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);

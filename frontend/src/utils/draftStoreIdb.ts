@@ -1,9 +1,10 @@
 /**
  * The browser copy of the unsaved-text journal (IndexedDB: no 5 MB localStorage limit, and
  * it survives a reload or a renderer crash). See utils/drafts.ts. Keeps at most MAX_DRAFTS
- * drafts (oldest dropped) and drops drafts older than 30 days when listed.
+ * drafts (oldest dropped, logged); drafts never expire by age. A delete checks the stored
+ * text's hash and deletes in the same transaction, so another tab's newer text stays.
  */
-import { draftKey, MAX_DRAFT_AGE_MS, MAX_DRAFTS, type Draft, type DraftMeta, type DraftStore } from './drafts.ts';
+import { draftKey, MAX_DRAFTS, type Draft, type DraftMeta, type DraftStore } from './drafts.ts';
 
 const DB_NAME = 'mtl-drafts';
 const STORE = 'drafts';
@@ -70,6 +71,7 @@ async function trimToCap(): Promise<void> {
   const rows = (await run<Row[]>('readonly', (s) => s.getAll())) ?? [];
   rows.sort((a, b) => a.savedAt - b.savedAt);
   const extra = rows.slice(0, rows.length - MAX_DRAFTS);
+  console.warn(`[drafts] more than ${MAX_DRAFTS} unsaved-text copies in this browser: dropped the ${extra.length} oldest`);
   await run('readwrite', (s) => {
     for (const r of extra) s.delete(r.key);
   });
@@ -87,18 +89,18 @@ export const idbDraftStore: DraftStore = {
     const { key: _key, ...d } = row;
     return d;
   },
-  async remove(rootId, path) {
-    await run('readwrite', (s) => s.delete(draftKey(rootId, path)));
+  async remove(rootId, path, textHashes) {
+    const key = draftKey(rootId, path);
+    await run('readwrite', (s) => {
+      const req = s.get(key);
+      req.onsuccess = () => {
+        const row = req.result as Row | undefined;
+        if (row?.textHash && textHashes.includes(row.textHash)) s.delete(key);
+      };
+    });
   },
   async list(rootId) {
     const rows = (await run<Row[]>('readonly', (s) => s.getAll())) ?? [];
-    const cutoff = Date.now() - MAX_DRAFT_AGE_MS;
-    const old = rows.filter((r) => r.savedAt < cutoff);
-    if (old.length) {
-      await run('readwrite', (s) => {
-        for (const r of old) s.delete(r.key);
-      }).catch(() => {});
-    }
-    return rows.filter((r) => r.savedAt >= cutoff && r.rootId === rootId).map(meta);
+    return rows.filter((r) => r.rootId === rootId).map(meta);
   },
 };

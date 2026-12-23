@@ -29,6 +29,8 @@ printf 'crash base' > "$N/crash.md"
 printf 'idb base' > "$N/idb.md"
 printf 'gone base' > "$N/gone.md"
 printf 'changed base' > "$N/changed.md"
+printf '\xef\xbb\xbfBOM line\r\nsecond' > "$N/eol.md"
+printf 'twotab base' > "$N/twotab.md"
 
 # 3. The app (started again on request).
 APP_PID=""

@@ -6,10 +6,12 @@
 //!
 //! One file per note: `<data_dir>/drafts/<sha256(root_id + NUL + path), 32 hex>.json`
 //! holding `{root_id, path, text, base_hash, saved_at}`. A draft is deleted after a successful
-//! save of the same text and when the user discards it on the recovery prompt.
+//! save of the same text and when the user deals with it on the recovery prompt. Every delete
+//! names the text it is about (`text_hash`, SHA-256 of the UTF-8 text): another window may have
+//! kept newer text for the same note meanwhile, and that is never deleted.
 //!
-//! Limits: 5 MB per draft (like a note), 200 drafts (the oldest are dropped), drafts older
-//! than 30 days are deleted by the housekeeping run at start (and hourly).
+//! Limits: 5 MB per draft (like a note) and 200 drafts (the oldest are dropped, logged). Drafts
+//! never expire by age: after a crash the user may not open the app for weeks.
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -28,7 +30,6 @@ use crate::AppState;
 
 pub const DRAFTS_DIR: &str = "drafts";
 pub const MAX_DRAFTS: usize = 200;
-pub const MAX_AGE_DAYS: u64 = 30;
 const MAX_PATH_CHARS: usize = 1024;
 
 /// Serialises draft writes, deletes and the count cap.
@@ -51,7 +52,7 @@ pub struct DraftMeta {
     pub path: String,
     pub base_hash: Option<String>,
     pub saved_at: i64,
-    /// Length of the text in bytes.
+    /// Size of the draft file in bytes (about the text's size).
     pub size: usize,
 }
 
@@ -70,6 +71,25 @@ pub struct PutDraftRequest {
 pub struct DraftQuery {
     pub root_id: String,
     pub path: String,
+    /// For a delete (required there): SHA-256 hex of the text that may be deleted (a comma
+    /// separated list: any of them).
+    #[serde(default)]
+    pub text_hash: Option<String>,
+}
+
+/// Only the fields the list needs: the text is skipped while parsing, not kept in memory.
+#[derive(Debug, Deserialize)]
+struct DraftHead {
+    root_id: String,
+    path: String,
+    #[serde(default)]
+    base_hash: Option<String>,
+    saved_at: i64,
+}
+
+pub fn text_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn drafts_dir(data_dir: &Path) -> PathBuf {
@@ -179,6 +199,10 @@ fn enforce_cap(dir: &Path, keep: &Path, max: usize) {
         }
         if fs::remove_file(&p).is_ok() {
             extra -= 1;
+            eprintln!(
+                "[drafts] more than {max} unsaved-text copies: dropped the oldest ({})",
+                p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            );
         }
     }
 }
@@ -193,12 +217,28 @@ pub fn get_at(data_dir: &Path, q: &DraftQuery) -> Response {
     }
 }
 
+/// Deletes the draft only when its text is the one named by `text_hash` (answers
+/// `deleted: false` otherwise: newer text from another window stays).
 pub fn delete_at(data_dir: &Path, q: &DraftQuery) -> Response {
+    let Some(want) = q.text_hash.as_deref() else { return bad_request() };
     if !valid_root_id(&q.root_id) || !valid_path(&q.path) {
         return bad_request();
     }
     let file = file_for(data_dir, &q.root_id, &q.path);
     let _guard = DRAFTS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    match read_draft(&file) {
+        Some(d) if !{
+            let have = text_hash(&d.text);
+            want.split(',').take(64).any(|h| h.trim().eq_ignore_ascii_case(&have))
+        } => {
+            return Json(serde_json::json!({ "deleted": false })).into_response();
+        }
+        None if file.exists() => {
+            // Unreadable (damaged): keep it rather than guess.
+            return Json(serde_json::json!({ "deleted": false })).into_response();
+        }
+        _ => {}
+    }
     match fs::remove_file(&file) {
         Ok(()) => Json(serde_json::json!({ "deleted": true })).into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Json(serde_json::json!({ "deleted": false })).into_response(),
@@ -214,32 +254,23 @@ pub fn delete_at(data_dir: &Path, q: &DraftQuery) -> Response {
 pub fn list_for(data_dir: &Path, root: &str) -> Vec<DraftMeta> {
     let mut out: Vec<DraftMeta> = draft_files(&drafts_dir(data_dir))
         .into_iter()
-        .filter_map(|(p, _)| read_draft(&p))
-        .filter(|d| d.root_id == root)
-        .map(|d| DraftMeta { size: d.text.len(), root_id: d.root_id, path: d.path, base_hash: d.base_hash, saved_at: d.saved_at })
+        .filter_map(|(p, _)| {
+            let bytes = fs::read(&p).ok()?;
+            let h: DraftHead = serde_json::from_slice(&bytes).ok()?;
+            Some((h, bytes.len()))
+        })
+        .filter(|(h, _)| h.root_id == root)
+        .map(|(h, size)| DraftMeta { size, root_id: h.root_id, path: h.path, base_hash: h.base_hash, saved_at: h.saved_at })
         .collect();
     out.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
     out
 }
 
-/// Deletes drafts older than 30 days (by file time) and leftover temp files. Returns how
-/// many drafts were removed.
-pub fn cleanup(data_dir: &Path) -> usize {
-    cleanup_older_than(data_dir, Duration::from_secs(MAX_AGE_DAYS * 24 * 60 * 60))
-}
-
-fn cleanup_older_than(data_dir: &Path, age: Duration) -> usize {
+/// Removes leftover temp files of the drafts folder. Drafts themselves never expire.
+pub fn cleanup(data_dir: &Path) {
     let dir = drafts_dir(data_dir);
-    let now = SystemTime::now();
     let _guard = DRAFTS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut removed = 0;
-    for (p, t) in draft_files(&dir) {
-        if now.duration_since(t).map(|d| d > age).unwrap_or(false) && fs::remove_file(&p).is_ok() {
-            removed += 1;
-        }
-    }
     crate::config::cleanup_stale_temp_files(&dir, Duration::from_secs(60 * 60));
-    removed
 }
 
 pub async fn list_drafts(State(state): State<Arc<AppState>>) -> Response {
@@ -303,7 +334,11 @@ mod tests {
     }
 
     fn q(root: &str, path: &str) -> DraftQuery {
-        DraftQuery { root_id: root.into(), path: path.into() }
+        DraftQuery { root_id: root.into(), path: path.into(), text_hash: None }
+    }
+
+    fn qh(root: &str, path: &str, text: &str) -> DraftQuery {
+        DraftQuery { root_id: root.into(), path: path.into(), text_hash: Some(text_hash(text)) }
     }
 
     #[tokio::test]
@@ -321,13 +356,35 @@ mod tests {
         assert_eq!(draft_files(&drafts_dir(d.p())).len(), 1);
         let (_, body) = parts(get_at(d.p(), &q("abcd", "a/n.md"))).await;
         assert_eq!(body["text"], "more");
-        let (st, body) = parts(delete_at(d.p(), &q("abcd", "a/n.md"))).await;
+        let (st, body) = parts(delete_at(d.p(), &qh("abcd", "a/n.md", "more"))).await;
         assert_eq!((st, body["deleted"].as_bool()), (StatusCode::OK, Some(true)));
         let (st, _) = parts(get_at(d.p(), &q("abcd", "a/n.md"))).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         // Deleting again is fine.
-        let (st, _) = parts(delete_at(d.p(), &q("abcd", "a/n.md"))).await;
+        let (st, _) = parts(delete_at(d.p(), &qh("abcd", "a/n.md", "more"))).await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    // Fix round 1 (I-1): a delete names the text it is about (another window may have kept
+    // newer text for the same note since): only that exact text is deleted.
+    #[tokio::test]
+    async fn a_delete_only_removes_the_text_it_names() {
+        let d = Dir::new();
+        parts(put_at(d.p(), put("abcd", "n.md", "tab A typing", 1))).await;
+        let (st, body) = parts(delete_at(d.p(), &qh("abcd", "n.md", "tab B saved this"))).await;
+        assert_eq!((st, body["deleted"].as_bool()), (StatusCode::OK, Some(false)));
+        let (_, body) = parts(get_at(d.p(), &q("abcd", "n.md"))).await;
+        assert_eq!(body["text"], "tab A typing");
+        // Any of several named texts will do.
+        parts(put_at(d.p(), put("abcd", "m.md", "two", 1))).await;
+        let q2 = DraftQuery { root_id: "abcd".into(), path: "m.md".into(), text_hash: Some(format!("{},{}", text_hash("one"), text_hash("two"))) };
+        let (_, body) = parts(delete_at(d.p(), &q2)).await;
+        assert_eq!(body["deleted"].as_bool(), Some(true));
+        // Without a hash nothing is deleted at all.
+        let (st, _) = parts(delete_at(d.p(), &q("abcd", "n.md"))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (_, body) = parts(delete_at(d.p(), &qh("abcd", "n.md", "tab A typing"))).await;
+        assert_eq!(body["deleted"].as_bool(), Some(true));
     }
 
     #[tokio::test]
@@ -339,7 +396,7 @@ mod tests {
         let list = list_for(d.p(), "aaaa");
         let paths: Vec<&str> = list.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, ["new.md", "old.md"]);
-        assert_eq!(list[0].size, 2);
+        assert!(list[0].size > 2, "about the file size");
         assert_eq!(list_for(d.p(), "bbbb").len(), 1);
     }
 
@@ -377,16 +434,21 @@ mod tests {
         assert_eq!(left, ["0.json", "3.json", "4.json"]);
     }
 
+    // Fix round 1 (I-2): drafts never expire by age (the user may not open the app for a
+    // month after a crash); the cleanup only removes leftover temp files.
     #[tokio::test]
-    async fn old_drafts_are_cleaned_up() {
+    async fn old_drafts_are_never_expired() {
         let d = Dir::new();
         parts(put_at(d.p(), put("abcd", "old.md", "x", 1))).await;
-        parts(put_at(d.p(), put("abcd", "new.md", "y", 2))).await;
         let old = file_for(d.p(), "abcd", "old.md");
-        let t = SystemTime::now() - Duration::from_secs((MAX_AGE_DAYS * 24 + 1) * 60 * 60);
+        let t = SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60);
         fs::File::options().write(true).open(&old).unwrap().set_modified(t).unwrap();
-        assert_eq!(cleanup(d.p()), 1);
+        let tmp = drafts_dir(d.p()).join(".abc.json.123.tmp");
+        fs::write(&tmp, "x").unwrap();
+        fs::File::options().write(true).open(&tmp).unwrap().set_modified(t).unwrap();
+        cleanup(d.p());
         let left: Vec<String> = list_for(d.p(), "abcd").into_iter().map(|m| m.path).collect();
-        assert_eq!(left, ["new.md"]);
+        assert_eq!(left, ["old.md"]);
+        assert!(!tmp.exists(), "leftover temp files still go");
     }
 }

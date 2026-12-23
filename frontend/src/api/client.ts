@@ -416,8 +416,14 @@ export async function putDraft(d: Draft): Promise<void> {
   });
 }
 
-export async function deleteDraft(rootId: string, path: string): Promise<void> {
-  await apiJson<{ deleted: boolean }>(`/api/drafts?${draftQuery(rootId, path)}`, { method: 'DELETE' });
+/**
+ * Deletes the kept text only when it is one of `textHashes` (SHA-256 hex of the text): another
+ * window's newer text for the same note stays.
+ */
+export async function deleteDraft(rootId: string, path: string, textHashes: string[]): Promise<void> {
+  if (textHashes.length === 0) return;
+  const q = `${draftQuery(rootId, path)}&text_hash=${encodeURIComponent(textHashes.join(','))}`;
+  await apiJson<{ deleted: boolean }>(`/api/drafts?${q}`, { method: 'DELETE' });
 }
 
 /** Browsers send at most 64 KB of keepalive bodies per page; stay under it. */

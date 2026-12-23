@@ -457,4 +457,6 @@ export const en: typeof ko = {
   noteGoneTitle: 'The note file is gone',
   noteGoneBody: (name: string) => `'${name}.md' could not be found, so it was not saved. It may have been deleted or moved elsewhere. Your text is still on screen, and you can save it as a new note.`,
   noteGoneLater: 'Not now',
+  draftLater: 'Later',
+  draftLaterTitle: 'Keeps the text and asks again the next time you start the app or open this note.',
 };

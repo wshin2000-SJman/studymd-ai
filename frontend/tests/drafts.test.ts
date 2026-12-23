@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   DraftJournal,
   draftKey,
@@ -11,7 +12,9 @@ import {
   type DraftStore,
 } from '../src/utils/drafts.ts';
 
-/** An in-memory store; `down` makes every call fail (server gone). */
+const H = (t: string) => createHash('sha256').update(t, 'utf8').digest('hex');
+
+/** An in-memory store with conditional deletes; `down` makes every call fail (server gone). */
 function memStore() {
   const map = new Map<string, Draft>();
   const calls: string[] = [];
@@ -28,14 +31,15 @@ function memStore() {
       if (s.down) throw new Error('down');
       return map.get(draftKey(rootId, path)) ?? null;
     },
-    async remove(rootId: string, path: string) {
+    async remove(rootId: string, path: string, hashes: string[]) {
       calls.push(`remove ${path}`);
       if (s.down) throw new Error('down');
-      map.delete(draftKey(rootId, path));
+      const d = map.get(draftKey(rootId, path));
+      if (d && hashes.includes(H(d.text))) map.delete(draftKey(rootId, path));
     },
     async list(rootId: string) {
       if (s.down) throw new Error('down');
-      return [...map.values()].filter((d) => d.rootId === rootId).map(({ text: _t, ...m }) => m);
+      return [...map.values()].filter((d) => d.rootId === rootId).map(({ text: _t, textHash: _h, ...m }) => m);
     },
   };
   return s satisfies DraftStore & { map: Map<string, Draft> };
@@ -48,7 +52,7 @@ test('the journal writes to every store, and a delete never overtakes an earlier
   const srv = memStore();
   const j = new DraftJournal([idb, srv], () => 100);
   void j.write({ rootId: R, path: 'n.md', text: 'typed', baseHash: 'h' });
-  void j.remove(R, 'n.md');
+  void j.remove(R, 'n.md', ['typed']);
   await j.idle();
   assert.deepEqual(idb.calls, ['put n.md typed', 'remove n.md']);
   assert.deepEqual(srv.calls, ['put n.md typed', 'remove n.md']);
@@ -65,10 +69,68 @@ test('one store failing never stops the other, and the failed one is tried again
   srv.down = false;
   await j.write({ rootId: R, path: 'n.md', text: 'a' });
   assert.equal(srv.map.get(draftKey(R, 'n.md'))?.text, 'a', 'same text, but the server never got it');
-  // Same text again: not written a second time anywhere.
+  // Same text again (the 2 s timer): not written a second time anywhere.
   await j.write({ rootId: R, path: 'n.md', text: 'a' });
   assert.equal(idb.calls.filter((c) => c.startsWith('put')).length, 1);
   assert.equal(srv.calls.filter((c) => c.startsWith('put')).length, 2);
+  // The same text on a new base (a save of older text landed): written again (M-1).
+  await j.write({ rootId: R, path: 'n.md', text: 'a', baseHash: 'h2' });
+  assert.equal(idb.map.get(draftKey(R, 'n.md'))?.baseHash, 'h2');
+});
+
+// Fix round 1 (I-1): two windows on the same note share both stores.
+test('two windows: a save in one never deletes the other window\'s different text', async () => {
+  const idb = memStore();
+  const srv = memStore();
+  const a = new DraftJournal([idb, srv]);
+  const b = new DraftJournal([idb, srv]);
+  await a.write({ rootId: R, path: 'x.md', text: 'tab A typing' });
+  // Tab B saved its own (different) text and drops its draft.
+  await b.write({ rootId: R, path: 'x.md', text: 'tab B text' });
+  await a.write({ rootId: R, path: 'x.md', text: 'tab A typing more' });
+  await b.afterSave({ rootId: R, path: 'x.md', text: 'tab B text' }, 'tab B text');
+  assert.equal(idb.map.get(draftKey(R, 'x.md'))?.text, 'tab A typing more');
+  assert.equal(srv.map.get(draftKey(R, 'x.md'))?.text, 'tab A typing more');
+});
+
+test('two windows: after the other window deleted it, a failed save writes the same text again', async () => {
+  const idb = memStore();
+  const srv = memStore();
+  const a = new DraftJournal([idb, srv]);
+  const b = new DraftJournal([idb, srv]);
+  await a.write({ rootId: R, path: 'x.md', text: 'TA' });
+  // Tab B, on its recovery prompt, deals with that very text (e.g. Discard).
+  await b.remove(R, 'x.md', ['TA']);
+  assert.equal(srv.map.size, 0);
+  await a.write({ rootId: R, path: 'x.md', text: 'TA' }, { force: true });
+  assert.equal(idb.map.get(draftKey(R, 'x.md'))?.text, 'TA');
+  assert.equal(srv.map.get(draftKey(R, 'x.md'))?.text, 'TA');
+  // The page closing always writes too.
+  await b.remove(R, 'x.md', ['TA']);
+  a.flushNow({ rootId: R, path: 'x.md', text: 'TA' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(idb.map.get(draftKey(R, 'x.md'))?.text, 'TA');
+});
+
+test('after a save: the same text deletes the window\'s own older copies; newer typing is kept on the new base', async () => {
+  const idb = memStore();
+  const j = new DraftJournal([idb]);
+  await j.write({ rootId: R, path: 'n.md', text: 'T1', baseHash: 'h0' });
+  // The save of T2 lands while the store still holds T1 (written by this window): deleted.
+  await j.afterSave({ rootId: R, path: 'n.md', text: 'T2', baseHash: 'h1' }, 'T2');
+  assert.equal(idb.map.size, 0);
+  // A save of older text while the editor holds newer typing: kept, on the new base.
+  await j.write({ rootId: R, path: 'n.md', text: 'T3', baseHash: 'h1' });
+  await j.afterSave({ rootId: R, path: 'n.md', text: 'T3', baseHash: 'h2' }, 'T2.5');
+  assert.equal(idb.map.get(draftKey(R, 'n.md'))?.text, 'T3');
+  assert.equal(idb.map.get(draftKey(R, 'n.md'))?.baseHash, 'h2');
+});
+
+test('after a save with nothing journaled, no delete is sent (M-7)', async () => {
+  const srv = memStore();
+  const j = new DraftJournal([srv]);
+  await j.afterSave({ rootId: R, path: 'n.md', text: 'x' }, 'x');
+  assert.deepEqual(srv.calls, []);
 });
 
 test('a rename takes the draft to the new path', async () => {
@@ -90,6 +152,10 @@ test('flushNow writes IndexedDB at once and hands the server copy to the beacon'
   assert.equal(idb.map.get(draftKey(R, 'n.md'))?.text, 'last words');
   assert.equal(sent.length, 1);
   assert.equal(sent[0].savedAt, 7);
+  assert.equal(sent[0].textHash, H('last words'));
+  // Sent once already, but a second hide sends again (the beacon may have failed).
+  j.flushNow({ rootId: R, path: 'n.md', text: 'last words' });
+  assert.equal(sent.length, 2);
   assert.equal(srv.calls.length, 0, 'the server copy goes by beacon, not a normal request');
 });
 
@@ -109,6 +175,7 @@ test('recovery lists drafts that differ from the note, newest copy first, and dr
     rootId: R,
     stores: [idb, srv],
     readNote: async (p) => disk[p] ?? null,
+    remove: (r, p, texts) => new DraftJournal([idb, srv]).remove(r, p, texts),
   });
   assert.deepEqual(
     found.map((f) => [f.draft.path, f.draft.text, f.disk?.text ?? null, f.changed]),
@@ -117,6 +184,7 @@ test('recovery lists drafts that differ from the note, newest copy first, and dr
       ['gone.md', 'lost?', null, false],
     ]
   );
+  assert.deepEqual(found[0].texts.sort(), ['newer typing', 'old typing'], 'every copy is dealt with together');
   assert.equal(srv.map.has(draftKey(R, 'same.md')), false, 'equal to the note: deleted');
   assert.equal(srv.map.has(draftKey('other', 'x.md')), true, 'another notes folder: untouched');
 });
@@ -132,6 +200,7 @@ test('recovery marks a note that changed since the draft, and keeps drafts it ca
       if (p === 'b.md') throw new Error('503');
       return { text: 'other', hash: 'h2' };
     },
+    remove: async () => assert.fail('nothing equal to delete'),
   });
   assert.equal(found.length, 1);
   assert.equal(found[0].changed, true);
@@ -146,9 +215,19 @@ test('recovery for one note looks only at that note', async () => {
     rootId: R,
     stores: [srv],
     readNote: async () => ({ text: 'x', hash: 'h' }),
+    remove: async () => {},
     onlyPath: 'b.md',
   });
   assert.deepEqual(found.map((f) => f.draft.path), ['b.md']);
+  // Put off with "Later": left out.
+  const later = await findRecoverable({
+    rootId: R,
+    stores: [srv],
+    readNote: async () => ({ text: 'x', hash: 'h' }),
+    remove: async () => {},
+    skip: (key) => key === draftKey(R, 'a.md'),
+  });
+  assert.deepEqual(later.map((f) => f.draft.path), ['b.md']);
 });
 
 test('recovered note names count up and keep the folder', () => {

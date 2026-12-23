@@ -3,6 +3,7 @@
 Env: MTL_PORT, MTL_LAUNCH_URL, NOTES_DIR (seeded by run.sh), WORK
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -106,6 +107,11 @@ def main() -> int:
         type_at_end(page, " + mine")
         pump_until(page, lambda: "changed.md" in server_drafts(), 10, "second draft kept")
         write("changed.md", "changed outside meanwhile")
+        # A draft equal to a CRLF+BOM note as the editor sees it (LF, no BOM): dropped quietly.
+        root = server_drafts()["crash.md"]["root_id"]
+        name = hashlib.sha256(root.encode() + b"\0" + b"eol.md").hexdigest()[:32] + ".json"
+        with open(os.path.join(DRAFTS, name), "w", encoding="utf-8") as f:
+            json.dump({"root_id": root, "path": "eol.md", "text": "BOM line\nsecond", "base_hash": None, "saved_at": 1}, f)
         launch2 = restart_app()
         ctx.close()  # the browser profile (and its IndexedDB) is gone as well
         port2 = int(re.sub(r"http://127\.0\.0\.1:(\d+)/.*", r"\1", launch2))
@@ -139,7 +145,7 @@ def main() -> int:
         assert b"crash base" in kept, f"the replaced text is kept first: {kept}"
         wait_for(lambda: page.get_by_test_id("draft-recovery").count() == 0, 10, "dialog closed")
         wait_for(lambda: editor_text(page) == "crash base + typed before the crash", 10, "restored note shown")
-        wait_for(lambda: not server_drafts(), 10, "drafts deleted after restoring")
+        wait_for(lambda: not server_drafts(), 10, "drafts deleted after restoring (the CRLF+BOM one too)")
         print("ok: server killed -> restart -> recovery -> restore")
 
         # 2. The page dies while the server lives, and the server copy could not be written
@@ -194,6 +200,69 @@ def main() -> int:
         time.sleep(3)
         assert page.get_by_test_id("draft-recovery").count() == 0, "no recovery for saved text"
         print("ok: saved text leaves no draft")
+
+        # 5. Two windows on one note (fix round 1, I-1 and I-3).
+        page_a = page
+        block_saves(page_a, "twotab.md")
+        open_note(page_a, "twotab")
+        type_at_end(page_a, " + A")
+        pump_until(page_a, lambda: server_drafts().get("twotab.md", {}).get("text") == "twotab base + A", 10, "A's draft kept")
+        page_b = ctx.new_page()
+        page_b.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
+        page_b.goto(f"http://127.0.0.1:{port2}/")
+        # B's start-up scan sees A's unsaved text: "Later" keeps it and closes the dialog.
+        recovery(page_b).get_by_test_id("draft-later").click()
+        pump_until(page_b, lambda: page_b.get_by_test_id("draft-recovery").count() == 0, 5, "later closes")
+        assert server_drafts().get("twotab.md", {}).get("text") == "twotab base + A", "Later keeps the draft"
+        # Opening that note asks again.
+        block_saves(page_b, "twotab.md")
+        open_note(page_b, "twotab")
+        recovery(page_b).get_by_test_id("draft-later").click()
+        pump_until(page_b, lambda: page_b.get_by_test_id("draft-recovery").count() == 0, 5, "later closes again")
+        print("ok: Later keeps the draft; opening the note asks again")
+        # B types (its draft replaces A's: one draft per note), then B's save lands and B drops
+        # only its own text. A's next failed save writes A's text again.
+        type_at_end(page_b, " + B")
+        pump_until(page_b, lambda: server_drafts().get("twotab.md", {}).get("text") == "twotab base + B", 10, "B's draft kept")
+        page_b.unroute_all()
+        type_at_end(page_b, "!")
+        pump_until(page_b, lambda: read("twotab.md") == b"twotab base + B!", 15, "B saved")
+        pump_until(page_a, lambda: server_drafts().get("twotab.md", {}).get("text") == "twotab base + A", 40,
+                   "A's text kept again after B's save")
+        print("ok: two windows: a save in one never loses the other's unsaved text")
+        page_b.close()
+        # Discard: both copies go, and the dialog does not come back. A closes first: its
+        # closing writes A's unsaved text to IndexedDB once more, and that write can land a
+        # while after the page is gone. Wait for it, so it can't come in after the discard.
+        closed_ms = int(time.time() * 1000) - 1000
+        page_a.close()
+        page_c = ctx.new_page()
+        page_c.on("pageerror", lambda e: console.append(f"[pageerror] {e}"))
+        page_c.goto(f"http://127.0.0.1:{port2}/")
+        idb_rows = """() => new Promise((res) => { const r = indexedDB.open('mtl-drafts', 1);
+          r.onsuccess = () => { const q = r.result.transaction('drafts').objectStore('drafts').getAll();
+          q.onsuccess = () => res(q.result.map(x => [x.path, x.savedAt])); }; r.onerror = () => res([]); })"""
+        try:
+            pump_until(page_c, lambda: any(p == "twotab.md" and t >= closed_ms for p, t in page_c.evaluate(idb_rows)),
+                       10, "A's closing write landed")
+        except AssertionError:
+            pass  # it never came: nothing can come in late either
+        dlg = recovery(page_c)
+        assert "twotab" in dlg.inner_text()
+        page_c.once("dialog", lambda d: d.accept())
+        dlg.get_by_test_id("draft-discard").click()
+        pump_until(page_c, lambda: "twotab.md" not in server_drafts(), 10, "discarded on the server")
+        # (a reload right away could cut off the IndexedDB delete; the dialog would then just
+        # come back, nothing is lost)
+        pump_until(page_c, lambda: not any(p == "twotab.md" for p, _ in page_c.evaluate(idb_rows)), 10,
+                   "discarded in IndexedDB")
+        page_c.reload()
+        page_c.wait_for_load_state("networkidle")
+        page_c.wait_for_timeout(3000)
+        assert page_c.get_by_test_id("draft-recovery").count() == 0, "discarded text does not come back"
+        assert read("twotab.md") == b"twotab base + B!"
+        print("ok: discard removes both copies")
+        page = page_c
 
         page.screenshot(path=os.path.join(WORK, "final.png"))
         browser.close()

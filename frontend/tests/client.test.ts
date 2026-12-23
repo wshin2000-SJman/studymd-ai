@@ -549,8 +549,8 @@ test('drafts: put, get (404 = none), list and delete use the drafts API', async 
   assert.equal(seen[1].url, '/api/drafts/item?root_id=r1&path=a%20b.md');
   assert.equal(await getDraft('r1', 'missing.md'), null);
   assert.deepEqual(await listDrafts(), { rootId: 'r1', drafts: [{ rootId: 'r1', path: 'a.md', savedAt: 3 }] });
-  await deleteDraft('r1', 'dir/a.md');
-  assert.equal(seen.at(-1)!.url, '/api/drafts?root_id=r1&path=dir%2Fa.md');
+  await deleteDraft('r1', 'dir/a.md', ['h1', 'h2']);
+  assert.equal(seen.at(-1)!.url, '/api/drafts?root_id=r1&path=dir%2Fa.md&text_hash=h1%2Ch2');
   assert.equal(seen.at(-1)!.method, 'DELETE');
 });
 

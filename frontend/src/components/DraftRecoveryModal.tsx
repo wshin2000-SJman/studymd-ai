@@ -111,7 +111,7 @@ export const DraftRecoveryModal: React.FC<DraftRecoveryModalProps> = ({
         )}
         {more > 0 && <p className="mb-2 text-[11px] text-slate-500">{tr.draftMore(more)}</p>}
         <div className="flex flex-wrap justify-end gap-2">
-          {mode === 'recover' ? (
+          {mode === 'recover' && (
             <button
               type="button"
               disabled={busy}
@@ -121,17 +121,17 @@ export const DraftRecoveryModal: React.FC<DraftRecoveryModalProps> = ({
             >
               {tr.draftDiscard}
             </button>
-          ) : (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onLater}
-              data-testid="note-gone-later"
-              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-400 hover:bg-slate-800 disabled:opacity-40"
-            >
-              {tr.noteGoneLater}
-            </button>
           )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onLater}
+            data-testid="draft-later"
+            title={mode === 'recover' ? tr.draftLaterTitle : undefined}
+            className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+          >
+            {mode === 'recover' ? tr.draftLater : tr.noteGoneLater}
+          </button>
           <button
             type="button"
             disabled={busy}
