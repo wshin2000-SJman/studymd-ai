@@ -40,6 +40,18 @@ jobs:
       - name: Test the packing scripts
         run: node --test "scripts/plugins/*.test.mjs"
 
+      # The app refuses an unsigned list, so stop before publishing anything if the key is missing.
+      # The key is only ever handed to the signing script through the environment; never echo it.
+      - name: Check the index signing key is set
+        env:
+          PLUGIN_INDEX_SIGNING_KEY: ${{ secrets.PLUGIN_INDEX_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLUGIN_INDEX_SIGNING_KEY:-}" ]; then
+            echo "::error::The secret PLUGIN_INDEX_SIGNING_KEY is missing. Add it (Settings -> Secrets -> Actions) before releasing a plugin."
+            exit 1
+          fi
+
       - name: Read id and version from the tag
         id: tag
         env:
@@ -86,9 +98,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          PLUGIN_INDEX_SIGNING_KEY: ${{ secrets.PLUGIN_INDEX_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          rm -f plugins-index.json
+          # No `set -x` here: the signing key is in the environment.
+          rm -f plugins-index.json plugins-index.json.sig
           if gh release view plugins-index --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # The list must be read; starting empty would drop every other plugin from it.
             # Start empty only when the release surely has no list file yet.
@@ -111,4 +125,7 @@ jobs:
           "
           node scripts/plugins/update-index.mjs plugins-index.json entry.json
           cat plugins-index.json
-          gh release upload plugins-index plugins-index.json --repo "$GITHUB_REPOSITORY" --clobber
+          # Signs the exact bytes; fails (and nothing is uploaded) if the key is missing or not the
+          # one built into the app. Apps up to 1.0.6 keep reading plugins-index.json and ignore the .sig.
+          node scripts/plugins/sign-index.mjs plugins-index.json
+          gh release upload plugins-index plugins-index.json plugins-index.json.sig --repo "$GITHUB_REPOSITORY" --clobber

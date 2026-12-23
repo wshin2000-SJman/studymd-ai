@@ -4,8 +4,11 @@
 //! only folder served); `<id>/config.json` and `<id>/data/` belong to the plugin and survive
 //! updates. `installed.json` lists `{id, version, enabled}`.
 //!
-//! No signatures: the package must match the size and SHA-256 listed in the catalog, which is
-//! fetched over HTTPS from this project's GitHub releases (see the design doc).
+//! The catalog (`plugins-index.json`) is signed with ed25519: the release also carries
+//! `plugins-index.json.sig` (base64 of the 64-byte signature over the exact bytes of the list).
+//! The app checks it with the public key built in here before reading the list, and the package
+//! must then match the size and SHA-256 the signed list gives. A version lower than the installed
+//! one is never installed.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -86,6 +89,11 @@ pub(crate) enum PluginError {
     Io(String),
     Network(String),
     NeedsAppUpdate,
+    /// The list has no `.sig` next to it.
+    Unsigned,
+    /// The `.sig` does not match the list and the built-in key.
+    BadSignature,
+    Downgrade { installed: String, offered: String },
 }
 
 impl PluginError {
@@ -103,6 +111,20 @@ impl PluginError {
             PluginError::Io(why) => crate::tr!("플러그인 파일을 쓰지 못했습니다: {}", "Could not write the plugin files: {}", why),
             PluginError::Network(why) => crate::tr!("GitHub에 접속하지 못했습니다: {}", "Could not reach GitHub: {}", why),
             PluginError::NeedsAppUpdate => crate::tr!("이 플러그인을 쓰려면 앱을 먼저 업데이트하세요.", "Update the app first to use this plugin."),
+            PluginError::Unsigned => crate::tr!(
+                "플러그인 목록에 서명이 없어 믿을 수 없습니다. 안전을 위해 아무것도 설치하지 않았습니다. 나중에 다시 시도해 주세요.",
+                "The plugin list is not signed, so it cannot be trusted. Nothing was installed, to be safe. Please try again later."
+            ),
+            PluginError::BadSignature => crate::tr!(
+                "플러그인 목록의 서명이 맞지 않습니다. 누군가 목록을 바꿨거나 받는 중에 손상됐을 수 있어, 안전을 위해 아무것도 설치하지 않았습니다.",
+                "The plugin list's signature does not match. The list may have been changed by someone or damaged on the way, so nothing was installed, to be safe."
+            ),
+            PluginError::Downgrade { installed, offered } => crate::tr!(
+                "이미 더 새 판({})이 설치되어 있어 옛 판({})으로 바꾸지 않았습니다.",
+                "A newer version ({}) is already installed, so it was not replaced with the older {}.",
+                installed,
+                offered
+            ),
         }
     }
 }
@@ -237,6 +259,21 @@ fn remove_leftovers(dir: &Path) {
     }
 }
 
+/// Refuses a version lower than the installed one (the same version is a repair and is fine).
+fn refuse_downgrade(plugins_dir: &Path, id: &str, offered: &str) -> Result<(), PluginError> {
+    match read_installed(plugins_dir).into_iter().find(|e| e.id == id) {
+        Some(e) if version_cmp(offered, &e.version) == Ordering::Less => {
+            Err(PluginError::Downgrade { installed: e.version, offered: offered.to_string() })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The catalog's version must not be lower than the installed one.
+pub(crate) fn check_not_downgrade(plugins_dir: &Path, entry: &CatalogEntry) -> Result<(), PluginError> {
+    refuse_downgrade(plugins_dir, &entry.id, &entry.version)
+}
+
 /// Installs or updates `entry.id` from a package already checked with `check_package`.
 /// Only `<id>/pkg` is replaced; on any failure the installed version stays as it was.
 pub(crate) fn install_package(plugins_dir: &Path, entry: &CatalogEntry, bytes: &[u8]) -> Result<Manifest, PluginError> {
@@ -247,7 +284,10 @@ pub(crate) fn install_package(plugins_dir: &Path, entry: &CatalogEntry, bytes: &
     fs::create_dir_all(&dir)?;
     remove_leftovers(&dir);
     let tmp = dir.join(format!(".tmp-{}", nanos()));
-    let manifest = match unpack(bytes, &tmp).and_then(|_| check_manifest(&tmp, &entry.id)) {
+    let manifest = match unpack(bytes, &tmp)
+        .and_then(|_| check_manifest(&tmp, &entry.id))
+        .and_then(|m| refuse_downgrade(plugins_dir, &entry.id, &m.version).map(|_| m))
+    {
         Ok(m) => m,
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp);
@@ -366,6 +406,41 @@ const MAX_INDEX_BYTES: u64 = 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 60 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
+/// Raw 32-byte ed25519 public key (base64) whose private half signs `plugins-index.json`.
+/// The private key is a GitHub Actions secret (`PLUGIN_INDEX_SIGNING_KEY`).
+pub(crate) const INDEX_PUBLIC_KEY_B64: &str = "zdH+O29kW0zF3DPnjjYKxec630n7P6OmRvJGMZ82aX0=";
+
+/// The built-in key, unless both the test index URL and a test key are given (debug builds only
+/// pass them in, see `index_public_key`).
+pub(crate) fn public_key_from(test_url: Option<&str>, test_key: Option<&str>) -> Vec<u8> {
+    let builtin = || crate::audio::b64_decode(INDEX_PUBLIC_KEY_B64).unwrap_or_default();
+    match (test_url.map(str::trim), test_key.map(str::trim)) {
+        (Some(u), Some(k)) if !u.is_empty() && !k.is_empty() => crate::audio::b64_decode(k).unwrap_or_default(),
+        _ => builtin(),
+    }
+}
+
+/// Debug builds only: `MTL_PLUGIN_INDEX_PUBKEY` (with `MTL_PLUGIN_INDEX_URL`) is a test key.
+fn index_public_key() -> Vec<u8> {
+    #[cfg(debug_assertions)]
+    {
+        let url = std::env::var("MTL_PLUGIN_INDEX_URL").ok();
+        let key = std::env::var("MTL_PLUGIN_INDEX_PUBKEY").ok();
+        public_key_from(url.as_deref(), key.as_deref())
+    }
+    #[cfg(not(debug_assertions))]
+    public_key_from(None, None)
+}
+
+/// Checks `sig_file` (base64 of a 64-byte ed25519 signature) over the exact bytes of `index`.
+pub(crate) fn verify_index(index: &[u8], sig_file: &[u8], public_key: &[u8]) -> Result<(), PluginError> {
+    let text = std::str::from_utf8(sig_file).map_err(|_| PluginError::BadSignature)?;
+    let sig = crate::audio::b64_decode(text.trim()).filter(|s| s.len() == 64).ok_or(PluginError::BadSignature)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(index, &sig)
+        .map_err(|_| PluginError::BadSignature)
+}
+
 /// Debug builds only: `MTL_PLUGIN_INDEX_URL` points at a local test index.
 fn index_url() -> String {
     #[cfg(debug_assertions)]
@@ -410,15 +485,25 @@ pub(crate) fn build_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-pub(crate) fn catalog_from_response(status: u16, bytes: &[u8]) -> Result<Vec<CatalogEntry>, PluginError> {
+/// The list from its HTTP answer: 404 means no plugins yet; otherwise the signature
+/// (`None` = no `.sig` file) must check out before the list is read at all.
+pub(crate) fn catalog_from_response(
+    status: u16,
+    bytes: &[u8],
+    sig: Option<&[u8]>,
+    public_key: &[u8],
+) -> Result<Vec<CatalogEntry>, PluginError> {
     if status == 404 {
         return Ok(vec![]);
     }
     if !(200..300).contains(&status) {
         return Err(PluginError::Network(format!("HTTP {status}")));
     }
+    verify_index(bytes, sig.ok_or(PluginError::Unsigned)?, public_key)?;
     parse_catalog(bytes)
 }
+
+const MAX_SIG_BYTES: u64 = 1024;
 
 async fn read_capped(mut resp: reqwest::Response, max: u64) -> Result<Vec<u8>, PluginError> {
     if resp.content_length().is_some_and(|n| n > max) {
@@ -450,7 +535,22 @@ async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<CatalogEntry>, Pl
     let resp = client.get(&url).send().await.map_err(|e| PluginError::Network(e.to_string()))?;
     let status = resp.status().as_u16();
     let bytes = if resp.status().is_success() { read_capped(resp, MAX_INDEX_BYTES).await? } else { Vec::new() };
-    catalog_from_response(status, &bytes)
+    let sig = if resp_ok(status) { fetch_sig(client, &format!("{url}.sig")).await? } else { None };
+    catalog_from_response(status, &bytes, sig.as_deref(), &index_public_key())
+}
+
+fn resp_ok(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+/// The `.sig` next to the list; `None` when the release has none (404).
+async fn fetch_sig(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>, PluginError> {
+    let resp = client.get(url).send().await.map_err(|e| PluginError::Network(e.to_string()))?;
+    match resp.status().as_u16() {
+        404 => Ok(None),
+        s if resp_ok(s) => Ok(Some(read_capped(resp, MAX_SIG_BYTES).await?)),
+        s => Err(PluginError::Network(format!("HTTP {s}"))),
+    }
 }
 
 use axum::extract::{Path as AxumPath, State};
@@ -467,9 +567,12 @@ fn plugins_root(state: &AppState) -> PathBuf {
 
 fn err_resp(e: PluginError) -> Response {
     let status = match e {
-        PluginError::BadId | PluginError::BadPackage(_) | PluginError::Mismatch | PluginError::NeedsAppUpdate => {
-            StatusCode::BAD_REQUEST
-        }
+        PluginError::BadId
+        | PluginError::BadPackage(_)
+        | PluginError::Mismatch
+        | PluginError::NeedsAppUpdate
+        | PluginError::Downgrade { .. } => StatusCode::BAD_REQUEST,
+        PluginError::Unsigned | PluginError::BadSignature => StatusCode::BAD_GATEWAY,
         PluginError::NotFound => StatusCode::NOT_FOUND,
         PluginError::TooBig => StatusCode::PAYLOAD_TOO_LARGE,
         PluginError::Network(_) | PluginError::BadIndex(_) => StatusCode::BAD_GATEWAY,
@@ -571,6 +674,11 @@ pub async fn install(State(state): State<Arc<AppState>>, Json(body): Json<Instal
         if !is_compatible(&entry.min_app_version) {
             return Err(PluginError::NeedsAppUpdate);
         }
+        let dir = plugins_root(&state);
+        {
+            let (dir, entry) = (dir.clone(), entry.clone());
+            blocking(move || check_not_downgrade(&dir, &entry)).await?;
+        }
         if !download_url_ok(&entry.url, allow_loopback_http()) {
             return Err(PluginError::Network(format!("bad package url {}", entry.url)));
         }
@@ -578,7 +686,6 @@ pub async fn install(State(state): State<Arc<AppState>>, Json(body): Json<Instal
             return Err(PluginError::TooBig);
         }
         let bytes = download_capped(&state.plugin_client, &entry.url, MAX_PACKAGE_BYTES).await?;
-        let dir = plugins_root(&state);
         let id = entry.id.clone();
         blocking(move || {
             check_package(&bytes, &entry)?;
@@ -752,13 +859,110 @@ pub(crate) mod tests {
         make_zip(&[("manifest.json", &manifest_json(id, version)), ("web/index.js", "export function activate() {}")])
     }
 
+    /// A throwaway key pair made for the tests (the real private key is never needed).
+    pub(crate) fn test_key() -> ring::signature::Ed25519KeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    /// The `.sig` file for `index`: base64 of the 64-byte signature, with a trailing newline.
+    pub(crate) fn sig_file(key: &ring::signature::Ed25519KeyPair, index: &[u8]) -> Vec<u8> {
+        format!("{}\n", crate::audio::b64_encode(key.sign(index).as_ref())).into_bytes()
+    }
+
+    fn public(key: &ring::signature::Ed25519KeyPair) -> Vec<u8> {
+        use ring::signature::KeyPair;
+        key.public_key().as_ref().to_vec()
+    }
+
     #[test]
     fn catalog_404_is_empty() {
-        assert_eq!(catalog_from_response(404, b""), Ok(vec![]));
-        assert!(matches!(catalog_from_response(500, b""), Err(PluginError::Network(_))));
-        assert!(matches!(catalog_from_response(200, b"nope"), Err(PluginError::BadIndex(_))));
+        let key = test_key();
+        let pk = public(&key);
+        assert_eq!(catalog_from_response(404, b"", None, &pk), Ok(vec![]));
+        assert!(matches!(catalog_from_response(500, b"", None, &pk), Err(PluginError::Network(_))));
+        let nope = b"nope";
+        assert!(matches!(
+            catalog_from_response(200, nope, Some(&sig_file(&key, nope)), &pk),
+            Err(PluginError::BadIndex(_))
+        ));
         let ok = br#"{"plugins":[{"id":"a","name":{"ko":"a","en":"a"},"version":"1","url":"https://x","size":1,"sha256":"00"}]}"#;
-        assert_eq!(catalog_from_response(200, ok).unwrap().len(), 1);
+        assert_eq!(catalog_from_response(200, ok, Some(&sig_file(&key, ok)), &pk).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn built_in_public_key_is_32_bytes() {
+        assert_eq!(crate::audio::b64_decode(INDEX_PUBLIC_KEY_B64).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn unsigned_index_is_refused() {
+        let pk = public(&test_key());
+        let ok = br#"{"plugins":[]}"#;
+        assert_eq!(catalog_from_response(200, ok, None, &pk), Err(PluginError::Unsigned));
+    }
+
+    #[test]
+    fn bad_signature_is_refused() {
+        let key = test_key();
+        let pk = public(&key);
+        let ok = br#"{"plugins":[{"id":"a","name":{"ko":"a","en":"a"},"version":"1","url":"https://x","size":1,"sha256":"00"}]}"#;
+        // Signed by another key.
+        let other = sig_file(&test_key(), ok);
+        assert_eq!(catalog_from_response(200, ok, Some(&other), &pk), Err(PluginError::BadSignature));
+        // One byte of the list changed after signing (the size, say).
+        let sig = sig_file(&key, ok);
+        let changed = String::from_utf8(ok.to_vec()).unwrap().replace("\"size\":1", "\"size\":2");
+        assert_eq!(catalog_from_response(200, changed.as_bytes(), Some(&sig), &pk), Err(PluginError::BadSignature));
+        // Not base64, too short, empty.
+        for junk in [&b"%%%"[..], b"AAAA", b"", b"\n"] {
+            assert_eq!(catalog_from_response(200, ok, Some(junk), &pk), Err(PluginError::BadSignature), "{junk:?}");
+        }
+        // A key of the wrong length never verifies.
+        assert_eq!(catalog_from_response(200, ok, Some(&sig), &pk[..31]), Err(PluginError::BadSignature));
+        // The built-in key does not accept the test key's signature.
+        let builtin = crate::audio::b64_decode(INDEX_PUBLIC_KEY_B64).unwrap();
+        assert_eq!(catalog_from_response(200, ok, Some(&sig), &builtin), Err(PluginError::BadSignature));
+    }
+
+    #[test]
+    fn signature_messages_are_clear() {
+        assert!(PluginError::Unsigned.message().contains("서명") || PluginError::Unsigned.message().contains("signed"));
+        assert!(PluginError::BadSignature.message().contains("서명") || PluginError::BadSignature.message().contains("signature"));
+        let d = PluginError::Downgrade { installed: "0.2.0".into(), offered: "0.1.0".into() }.message();
+        assert!(d.contains("0.2.0") && d.contains("0.1.0"), "{d}");
+    }
+
+    #[test]
+    fn downgrade_is_refused_same_version_is_fine() {
+        let root = temp_root("downgrade");
+        let v2 = good_package("hello", "0.2.0");
+        install_package(&root, &entry_for("hello", "0.2.0", &v2), &v2).unwrap();
+        let v1 = good_package("hello", "0.1.0");
+        assert_eq!(
+            install_package(&root, &entry_for("hello", "0.1.0", &v1), &v1),
+            Err(PluginError::Downgrade { installed: "0.2.0".into(), offered: "0.1.0".into() })
+        );
+        assert_eq!(read_installed(&root)[0].version, "0.2.0");
+        assert!(read_manifest(&root, "hello").unwrap().version == "0.2.0");
+        // The same version again is a repair, not a downgrade.
+        install_package(&root, &entry_for("hello", "0.2.0", &v2), &v2).unwrap();
+        // A catalog entry lower than what is installed is refused before downloading.
+        assert!(matches!(check_not_downgrade(&root, &entry_for("hello", "0.1.9", &v1)), Err(PluginError::Downgrade { .. })));
+        assert_eq!(check_not_downgrade(&root, &entry_for("hello", "0.2.0", &v2)), Ok(()));
+        assert_eq!(check_not_downgrade(&root, &entry_for("other", "0.0.1", &v2)), Ok(()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debug_key_needs_the_debug_url_too() {
+        let builtin = crate::audio::b64_decode(INDEX_PUBLIC_KEY_B64).unwrap();
+        assert_eq!(public_key_from(None, Some("AAAA")), builtin);
+        let k = crate::audio::b64_encode(&[7u8; 32]);
+        assert_eq!(public_key_from(Some("http://127.0.0.1:9/i.json"), Some(&k)), vec![7u8; 32]);
+        assert_eq!(public_key_from(Some("http://127.0.0.1:9/i.json"), None), builtin);
+        assert_eq!(public_key_from(Some("http://127.0.0.1:9/i.json"), Some("  ")), builtin);
     }
 
     #[test]
@@ -918,7 +1122,9 @@ pub(crate) mod tests {
 
     #[test]
     fn bad_index_is_not_a_bad_package() {
-        assert!(matches!(catalog_from_response(200, b"<html>"), Err(PluginError::BadIndex(_))));
+        let key = test_key();
+        let html = b"<html>";
+        assert!(matches!(catalog_from_response(200, html, Some(&sig_file(&key, html)), &public(&key)), Err(PluginError::BadIndex(_))));
         assert!(matches!(parse_catalog(b"nope"), Err(PluginError::BadIndex(_))));
     }
 

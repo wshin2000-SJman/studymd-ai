@@ -23,6 +23,8 @@ url = "2"
 sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Already in the build through rustls (no new code): ed25519 check of the plugin index.
+ring = "=0.17.14"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
