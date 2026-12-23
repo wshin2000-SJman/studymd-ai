@@ -11,7 +11,7 @@ import { VoiceSession } from './session.ts';
 import type { State } from './session.ts';
 import { SettingsView } from './settingsPanel.ts';
 import { defaultFolder } from './transcript.ts';
-import { StartError, folderFromConfig, stateKey } from './voiceUi.ts';
+import { StartError, engineReady, folderFromConfig, stateKey } from './voiceUi.ts';
 
 const RUNNING: State[] = ['starting', 'listening', 'transcribing', 'thinking', 'speaking', 'ending'];
 
@@ -61,6 +61,9 @@ export class VoicePanel {
   private session: VoiceSession | null = null;
   private writer: NoteWriter | null = null;
   private settings: SettingsView;
+  private top = h('div', { display: 'flex', alignItems: 'center', gap: '6px' });
+  private chat = h('div', { display: 'flex', flexDirection: 'column', gap: '8px' });
+  private settingsBox = h('div', { display: 'none', flexDirection: 'column', gap: '8px' });
   private showSettings = false;
   /** Bumped by each start and by End before the session exists, so a stale start stops itself. */
   private startToken = 0;
@@ -92,13 +95,15 @@ export class VoicePanel {
     this.btn.dataset.plugin = 'mtl-voice-chat';
     this.btn.addEventListener('click', () => this.onButton());
     this.panel.dataset.plugin = 'mtl-voice-chat';
-    this.settings = new SettingsView(host, () => {
-      this.showSettings = false;
-      this.render();
-    });
+    this.settings = new SettingsView(host, () => this.closeSettings());
+    this.settingsBox.append(this.settings.root);
+    this.panel.append(this.top, this.chat, this.settingsBox);
     host.slots.header.appendChild(this.btn);
     host.slots.overlay.appendChild(this.panel);
-    this.stopLang = host.onLangChange(() => this.render());
+    this.stopLang = host.onLangChange(() => {
+      this.render();
+      if (this.showSettings) this.settings.render();
+    });
     this.render();
   }
 
@@ -107,7 +112,7 @@ export class VoicePanel {
     this.startToken++;
     void this.session?.stop();
     this.mouth.stopAll();
-    if (this.cueCtx && this.cueCtx.state !== 'closed') void this.cueCtx.close().catch(() => {});
+    this.closeCues();
     this.btn.remove();
     this.panel.remove();
   }
@@ -128,18 +133,30 @@ export class VoicePanel {
     this.start();
   }
 
+  private openSettings(): void {
+    this.showSettings = true;
+    this.settingsBox.style.display = 'flex';
+    this.panel.style.display = 'flex';
+    void this.settings.load(); // draws the form itself
+    this.render();
+  }
+
+  private closeSettings(): void {
+    this.showSettings = false;
+    this.settingsBox.style.display = 'none';
+    // Opened only for settings (engine not ready): nothing else to show.
+    if (this.view.state === 'idle') this.panel.style.display = 'none';
+    this.render();
+  }
+
   /** Runs inside the click: the audio contexts and the <audio> element are unlocked here (Safari). */
   private start(): void {
-    this.showSettings = false;
     this.view = { state: 'starting', me: '', ai: '', message: '', notePath: null };
     this.panel.style.display = 'flex';
     this.render();
-    if (typeof AudioContext !== 'function') {
-      this.failStart(new StartError('unsupported', this.t('unsupported')));
-      return;
-    }
     let vadCtx: AudioContext;
     try {
+      if (typeof AudioContext !== 'function') throw new Error('no AudioContext');
       vadCtx = new AudioContext();
       if (!this.cueCtx || this.cueCtx.state === 'closed') this.cueCtx = new AudioContext();
     } catch {
@@ -151,9 +168,11 @@ export class VoicePanel {
     this.mouth.unlock();
     const token = ++this.startToken;
     this.session = null;
-    this.run(token, vadCtx, this.cueCtx).catch((e) => {
+    const cueCtx = this.cueCtx;
+    this.run(token, vadCtx, cueCtx).catch((e) => {
       void vadCtx.close().catch(() => {});
       if (token !== this.startToken) return;
+      this.closeCues();
       const msg = `${this.t('startFailed')}: ${e instanceof Error ? e.message : String(e)}`;
       this.failStart(new StartError('unsupported', msg));
     });
@@ -162,15 +181,30 @@ export class VoicePanel {
   private async run(token: number, vadCtx: AudioContext, cueCtx: AudioContext): Promise<void> {
     const host = this.host;
     const lang = host.lang();
-    const folder = await chatFolder(host, lang);
     let bargeIn = true;
+    let ready = true;
     try {
-      bargeIn = (await host.api.getVoiceSettings()).voice.barge_in !== false;
+      const s = await host.api.getVoiceSettings();
+      bargeIn = s.voice.barge_in !== false;
+      ready = engineReady(s.voice, s.hasKey);
     } catch {
-      // keep the default
+      // unreadable: try anyway, the server's answer will say what is wrong
     }
     if (token !== this.startToken) {
       void vadCtx.close().catch(() => {}); // ended before the session existed
+      return;
+    }
+    if (!ready) {
+      // First use or a missing key: show the settings (with the warning), don't open the mic.
+      void vadCtx.close().catch(() => {});
+      this.closeCues();
+      this.view.state = 'idle';
+      this.openSettings();
+      return;
+    }
+    const folder = await chatFolder(host, lang);
+    if (token !== this.startToken) {
+      void vadCtx.close().catch(() => {});
       return;
     }
     const ears = new MicEars(vadCtx, lang);
@@ -204,6 +238,7 @@ export class VoicePanel {
       return;
     }
     this.startToken++; // still preparing: cancel the start
+    this.closeCues();
     this.view.state = 'ended';
     this.render();
   }
@@ -226,6 +261,7 @@ export class VoicePanel {
 
   private finished(): void {
     this.mouth.stopAll();
+    this.closeCues(); // made again by the next start
     const path = this.writer?.path ?? null;
     if (path === null) return;
     this.view.notePath = path;
@@ -233,6 +269,17 @@ export class VoicePanel {
     void this.host.refreshNotes().catch(() => {});
   }
 
+  private closeCues(): void {
+    const c = this.cueCtx;
+    this.cueCtx = null;
+    if (c && c.state !== 'closed') void c.close().catch(() => {});
+  }
+
+  /**
+   * Redraws the header button, the title row and the chat part. The settings form is not
+   * touched here (it is redrawn only when ⚙ opens it or the language changes), so typing in it
+   * survives every chat state change.
+   */
   private render(): void {
     const t = (k: StrKey) => this.t(k);
     const running = this.running();
@@ -243,28 +290,20 @@ export class VoicePanel {
     this.btn.style.color = running ? C.bright : C.dim;
     this.btn.style.borderColor = running ? C.accent : C.border;
 
-    const p = this.panel;
-    p.replaceChildren();
-    const top = h('div', { display: 'flex', alignItems: 'center', gap: '6px' });
-    top.append(h('div', { flex: '1', fontWeight: '600', color: C.bright, fontSize: '12px' }, `🎙 ${t('title')}`));
+    this.top.replaceChildren();
+    this.top.append(h('div', { flex: '1', fontWeight: '600', color: C.bright, fontSize: '12px' }, `🎙 ${t('title')}`));
     const gear = iconButton('⚙', t('settings'));
-    gear.addEventListener('click', () => {
-      this.showSettings = !this.showSettings;
-      if (this.showSettings) void this.settings.load();
-      this.render();
-    });
+    gear.addEventListener('click', () => (this.showSettings ? this.closeSettings() : this.openSettings()));
     const x = iconButton('✕', t('close'));
     x.addEventListener('click', () => {
       this.panel.style.display = 'none';
     });
-    top.append(gear, x);
-    p.append(top);
+    this.top.append(gear, x);
 
-    if (this.showSettings) {
-      this.settings.render();
-      p.append(this.settings.root);
-      return;
-    }
+    const c = this.chat;
+    c.replaceChildren();
+    c.style.display = this.view.state === 'idle' ? 'none' : 'flex';
+    if (this.view.state === 'idle') return;
 
     const key = stateKey(this.view.state);
     const status = h('div', { display: 'flex', alignItems: 'center', gap: '6px', color: C.bright, fontSize: '12px' });
@@ -278,12 +317,15 @@ export class VoicePanel {
       flex: 'none',
     });
     status.append(dot, document.createTextNode(key ? t(key) : ''));
-    p.append(status);
+    c.append(status);
 
-    if (this.view.message) p.append(h('div', { color: C.warn, fontSize: '11px', lineHeight: '1.5' }, this.view.message));
-    const lang = this.host.lang();
-    if (this.view.me) p.append(line(`${str(lang, 'me')}: ${this.view.me}`, C.text));
-    if (this.view.ai) p.append(line(`${str(lang, 'ai')}: ${this.view.ai}`, C.dim));
+    if (this.view.message) c.append(h('div', { color: C.warn, fontSize: '11px', lineHeight: '1.5' }, this.view.message));
+    // With the settings open, only the state and the buttons (keeps the panel short).
+    if (!this.showSettings) {
+      const lang = this.host.lang();
+      if (this.view.me) c.append(line(`${str(lang, 'me')}: ${this.view.me}`, C.text));
+      if (this.view.ai) c.append(line(`${str(lang, 'ai')}: ${this.view.ai}`, C.dim));
+    }
 
     const row = h('div', { display: 'flex', justifyContent: 'flex-end', gap: '6px' });
     if (running) {
@@ -304,13 +346,15 @@ export class VoicePanel {
         });
         row.append(open);
       }
-      const close = button(t('close'));
-      close.addEventListener('click', () => {
-        this.panel.style.display = 'none';
-      });
-      row.append(close);
+      if (!this.showSettings) {
+        const close = button(t('close'));
+        close.addEventListener('click', () => {
+          this.panel.style.display = 'none';
+        });
+        row.append(close);
+      }
     }
-    p.append(row);
+    c.append(row);
   }
 }
 

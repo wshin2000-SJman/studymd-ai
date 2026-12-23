@@ -67,6 +67,39 @@ def wait_for(cond, timeout, what):
     raise AssertionError(f"timed out waiting for: {what}")
 
 
+def put_settings(api, body):
+    r = api.put(f"{ORIGIN}/api/settings", data=json.dumps(body), headers={"Content-Type": "application/json"})
+    assert r.ok, f"settings: {r.status} {r.text()}"
+
+
+CLEANUP_JS = """
+async () => {
+  const mod = await import('/api/plugins/files/mtl-voice-chat/web/index.js');
+  const slots = { topBar: document.createElement('div'), overlay: document.createElement('div'),
+                  header: document.createElement('div') };
+  for (const s of Object.values(slots)) { s.dataset.cleanupTest = '1'; document.body.appendChild(s); }
+  const never = () => new Promise(() => {});
+  const host = {
+    appVersion: 'test', lang: () => 'ko', onLangChange: () => () => {}, slots,
+    openNote: async () => {}, refreshNotes: async () => {}, notify: () => {},
+    currentNote: () => null, includeNoteInChat: () => false,
+    config: { get: async () => ({ folder: 'cleanup-test' }), set: async () => {} },
+    api: {
+      getVoiceSettings: async () => ({ voice: { engine: 'local', voice: '', speed: 1,
+        local_base: 'http://127.0.0.1:1', stt_model: '', tts_model: '', barge_in: true },
+        hasLocalKey: false, hasKey: {} }),
+      setVoiceSettings: async () => {}, transcribe: never, speak: never, streamChat: never,
+      createNote: never, saveNote: never,
+    },
+  };
+  window.__cleanupSlots = slots;
+  window.__cleanupStreamsBefore = window.__mtlStreams.length;
+  window.__cleanup = mod.activate(host);
+  slots.header.querySelector('button').click();
+}
+"""
+
+
 def main() -> int:
     start_forwarder(PORT, "host.docker.internal")
     console, failed, csp = [], [], []
@@ -97,32 +130,24 @@ def main() -> int:
         page.on("requestfailed", lambda r: failed.append(f"FAILED {r.url} {r.failure}"))
         page.on("response", lambda r: failed.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
+        # Every microphone stream the page opens, to check later that it was closed.
+        ctx.add_init_script(
+            "window.__mtlStreams = [];"
+            "const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);"
+            "navigator.mediaDevices.getUserMedia = async (c) => { const s = await gum(c);"
+            " window.__mtlStreams.push(s); return s; };"
+        )
         page.goto(LAUNCH)
         page.wait_for_load_state("networkidle")
 
-        # App settings through the API (the page's cookie): fake chat provider, local voice engine.
+        # App settings through the API (the page's cookie): fake chat provider. The voice block
+        # stays at its default (OpenAI, no key) for the first-use check below.
         api = page.request
-        r = api.put(
-            f"{ORIGIN}/api/settings",
-            data=json.dumps(
-                {
-                    "provider": "custom",
-                    "model": "fake-model",
-                    "provider_bases": {"custom": f"http://127.0.0.1:{FAKE}/v1"},
-                    "voice": {
-                        "engine": "local",
-                        "voice": "",
-                        "speed": 1.0,
-                        "local_base": f"http://127.0.0.1:{FAKE}",
-                        "stt_model": "",
-                        "tts_model": "",
-                        "barge_in": True,
-                    },
-                }
-            ),
-            headers={"Content-Type": "application/json"},
-        )
-        assert r.ok, f"settings: {r.status} {r.text()}"
+        put_settings(api, {
+            "provider": "custom",
+            "model": "fake-model",
+            "provider_bases": {"custom": f"http://127.0.0.1:{FAKE}/v1"},
+        })
         r = api.post(
             f"{ORIGIN}/api/plugins/install",
             data=json.dumps({"id": "mtl-voice-chat"}),
@@ -132,20 +157,68 @@ def main() -> int:
         page.reload()
         page.wait_for_load_state("networkidle")
 
+        panel = page.locator("div[data-plugin=mtl-voice-chat]")
         mic = page.locator("button[data-plugin=mtl-voice-chat]")
         mic.wait_for(timeout=15000)
         print("header button:", mic.inner_text())
+
+        # First use, engine not ready (OpenAI without key): settings open, the mic stays off.
         mic.click()
-        state = page.locator("div[data-plugin=mtl-voice-chat] [data-role=state]")
+        warn = panel.locator("[data-role=engine-problem]")
+        warn.wait_for(timeout=10000)
+        print("first use:", warn.inner_text())
+        assert "OpenAI" in warn.inner_text()
+        assert page.evaluate("window.__mtlStreams.length") == 0, "mic opened although the engine is not ready"
+        page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-first-use.png"))
+        panel.get_by_role("button", name="취소", exact=True).click()
+        wait_for(lambda: not panel.is_visible(), 5, "panel hidden after cancel")
+
+        put_settings(api, {"voice": {
+            "engine": "local",
+            "voice": "",
+            "speed": 1.0,
+            "local_base": f"http://127.0.0.1:{FAKE}",
+            "stt_model": "",
+            "tts_model": "",
+            "barge_in": True,
+        }})
+
+        mic.click()
+        state = panel.locator("[data-role=state]")
         panel_state = lambda: state.get_attribute("data-state")  # noqa: E731
 
         try:
             wait_for(lambda: panel_state() == "listening", 60, "listening")
         except AssertionError:
-            print("panel:", page.locator("div[data-plugin=mtl-voice-chat]").inner_text())
+            print("panel:", panel.inner_text())
             raise
         print("listening")
         page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-listening.png"))
+
+        # Language switch during the chat: button and panel follow at once.
+        page.get_by_label("언어: 한국어 (영어로 바꾸기)").click()
+        wait_for(lambda: "Voice chat" in mic.inner_text(), 5, "English header button")
+        assert "Voice chat" in panel.inner_text() and panel.locator("[data-role=end]").inner_text() == "End"
+        print("english:", mic.inner_text(), "/", panel.locator("[data-role=end]").inner_text())
+        page.get_by_label("Language: English (switch to Korean)").click()
+        wait_for(lambda: "음성 대화" in mic.inner_text(), 5, "Korean header button")
+
+        # Typing in the settings survives the chat's state changes (the form is not redrawn).
+        panel.locator("button[aria-label='음성 설정']").click()
+        voice_input = panel.get_by_label("목소리")
+        voice_input.wait_for(timeout=5000)
+        voice_input.click()
+        voice_input.type("focus-test")
+        page.evaluate(
+            """() => {
+              window.__states = [];
+              const p = document.querySelector('div[data-plugin=mtl-voice-chat]');
+              new MutationObserver(() => {
+                const s = p.querySelector('[data-role=state]');
+                if (s) window.__states.push(s.dataset.state);
+              }).observe(p, { childList: true, subtree: true });
+            }"""
+        )
 
         first = wait_for(
             lambda: [f for f in note_files() if "**AI**:" in open(f, encoding="utf8").read()],
@@ -154,6 +227,15 @@ def main() -> int:
         )[0]
         print("note:", os.path.basename(first))
         wait_for(lambda: panel_state() == "listening", 30, "listening after the answer")
+        seen = page.evaluate("window.__states")
+        print("states while typing:", sorted(set(seen)))
+        assert {"transcribing", "thinking", "speaking"} <= set(seen), seen
+        focus = page.evaluate(
+            "() => { const a = document.activeElement; return [a && a.tagName, a && a.value]; }"
+        )
+        assert focus == ["INPUT", "focus-test"], f"settings input lost focus/value: {focus}"
+        print("settings input kept focus and value")
+        panel.get_by_role("button", name="취소", exact=True).click()
         page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-after-turn.png"))
         text = open(first, encoding="utf8").read()
         print("--- note after first turn ---\n" + text)
@@ -164,7 +246,7 @@ def main() -> int:
         page.locator("div[data-plugin=mtl-voice-chat] [data-role=open-note]").wait_for(timeout=5000)
         text = open(first, encoding="utf8").read()
         print("--- note after End ---\n" + text)
-        assert "## 요약 정리" in text and "### 핵심 아이디어" in text, "summary section"
+        assert "## 요약 정리" in text and "### 핵심 아이디어" in text and "### 할 일" in text, "summary section"
         page.screenshot(path=os.path.join(NOTES, f"..{os.sep}{BROWSER}-ended.png"))
         # Settings panel: loads the saved block, saves it back whole.
         page.locator("div[data-plugin=mtl-voice-chat] button[aria-label='음성 설정']").click()
@@ -183,6 +265,31 @@ def main() -> int:
         name = os.path.basename(first)[:-3]
         page.get_by_text(name).first.wait_for(timeout=10000)
         print("opened note:", name)
+
+        # The plugin's cleanup during a chat: mic off, elements gone. The app has no unload
+        # (turning a plugin off needs a reload), so a second instance is activated here on its
+        # own slots with a stub host, and its cleanup is called.
+        page.evaluate(CLEANUP_JS)
+        wait_for(
+            lambda: page.evaluate(
+                "() => window.__mtlStreams.length > window.__cleanupStreamsBefore &&"
+                " document.querySelector('[data-cleanup-test] [data-role=state]')?.dataset.state === 'listening'"
+            ),
+            30,
+            "cleanup-test chat listening",
+        )
+        page.evaluate("window.__cleanup()")
+        wait_for(
+            lambda: page.evaluate(
+                "() => window.__mtlStreams.slice(window.__cleanupStreamsBefore)"
+                ".every(s => s.getTracks().every(t => t.readyState === 'ended'))"
+            ),
+            10,
+            "mic track ended after cleanup",
+        )
+        left = page.evaluate("Object.values(window.__cleanupSlots).map(s => s.children.length)")
+        assert left == [0, 0, 0], f"elements left after cleanup: {left}"
+        print("cleanup: mic track ended, elements removed")
 
         # A chat ended before anyone spoke makes no note.
         page.locator("button[data-plugin=mtl-voice-chat]").click()  # starts a new chat; end it at once

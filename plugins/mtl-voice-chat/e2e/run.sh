@@ -48,7 +48,7 @@ with wave.open(src) as w:
 silence = b"\0" * (params.sampwidth * params.nchannels * params.framerate)
 with wave.open(dst, "wb") as o:
     o.setparams(params)
-    o.writeframes(silence * 2 + frames + silence * 40)
+    o.writeframes(silence * 6 + frames + silence * 40)
 PY
 
 # 4. Fake servers and the app.

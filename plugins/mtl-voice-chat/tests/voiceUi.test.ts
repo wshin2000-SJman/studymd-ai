@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {
   startErrorKind,
   stateKey,
-  missingKeyNotice,
+  engineProblem,
+  engineReady,
   cleanFolder,
   folderFromConfig,
   clampSpeed,
@@ -15,7 +16,11 @@ const domErr = (name: string) => Object.assign(new Error('x'), { name });
 test('startErrorKind_permission', () => {
   assert.equal(startErrorKind(domErr('NotAllowedError')), 'micDenied');
   assert.equal(startErrorKind(domErr('PermissionDeniedError')), 'micDenied');
-  assert.equal(startErrorKind(domErr('SecurityError')), 'micDenied');
+});
+
+test('startErrorKind_security_error_is_unsupported', () => {
+  // SecurityError = not allowed here at all (insecure page, policy), not a user refusal.
+  assert.equal(startErrorKind(domErr('SecurityError')), 'unsupported');
 });
 
 test('startErrorKind_no_mic', () => {
@@ -49,13 +54,32 @@ test('stateKey', () => {
   assert.equal(stateKey('ended'), 'stEnded');
 });
 
-test('missingKeyNotice', () => {
-  assert.equal(missingKeyNotice('openai', { openai: false }), 'needOpenaiKey');
-  assert.equal(missingKeyNotice('openai', {}), 'needOpenaiKey');
-  assert.equal(missingKeyNotice('openai', { openai: true }), null);
-  assert.equal(missingKeyNotice('gemini', { gemini: false, openai: true }), 'needGeminiKey');
-  assert.equal(missingKeyNotice('gemini', { gemini: true }), null);
-  assert.equal(missingKeyNotice('local', {}), null);
+const voice = (engine: string, local_base = '') => ({
+  engine,
+  voice: '',
+  speed: 1,
+  local_base,
+  stt_model: '',
+  tts_model: '',
+  barge_in: true,
+});
+
+test('engineProblem', () => {
+  assert.equal(engineProblem(voice('openai'), { openai: false }), 'needOpenaiKey');
+  assert.equal(engineProblem(voice('openai'), {}), 'needOpenaiKey');
+  assert.equal(engineProblem(voice('openai'), { openai: true }), null);
+  assert.equal(engineProblem(voice('gemini'), { gemini: false, openai: true }), 'needGeminiKey');
+  assert.equal(engineProblem(voice('gemini'), { gemini: true }), null);
+  assert.equal(engineProblem(voice('local'), {}), 'needLocalBase');
+  assert.equal(engineProblem(voice('local', '   '), {}), 'needLocalBase');
+  assert.equal(engineProblem(voice('local', 'http://127.0.0.1:8880'), {}), null);
+});
+
+test('engineReady', () => {
+  assert.equal(engineReady(voice('openai'), { openai: true }), true);
+  assert.equal(engineReady(voice('openai'), {}), false);
+  assert.equal(engineReady(voice('local', 'http://x'), {}), true);
+  assert.equal(engineReady(voice('local'), {}), false);
 });
 
 test('cleanFolder', () => {
@@ -64,6 +88,17 @@ test('cleanFolder', () => {
   assert.equal(cleanFolder('a\\b', 'en'), 'a/b');
   assert.equal(cleanFolder('', 'ko'), '음성대화');
   assert.equal(cleanFolder(' / ', 'en'), 'VoiceLogs');
+  assert.equal(cleanFolder(' a / b ', 'en'), 'a/b');
+});
+
+test('cleanFolder_rejects_dot_and_empty_parts', () => {
+  assert.equal(cleanFolder('..', 'ko'), null);
+  assert.equal(cleanFolder('a/../b', 'ko'), null);
+  assert.equal(cleanFolder('a\\..', 'ko'), null);
+  assert.equal(cleanFolder('./a', 'ko'), null);
+  assert.equal(cleanFolder('a//b', 'ko'), null);
+  assert.equal(cleanFolder('a/ /b', 'ko'), null);
+  assert.equal(cleanFolder('a..b', 'ko'), 'a..b');
 });
 
 test('folderFromConfig', () => {

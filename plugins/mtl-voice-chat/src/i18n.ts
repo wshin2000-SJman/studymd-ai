@@ -53,6 +53,8 @@ const S = {
     settingsSaveFailed: '음성 설정을 저장하지 못했습니다',
     needOpenaiKey: '설정(API 키)에서 OpenAI 키를 넣어 주세요.',
     needGeminiKey: '설정(API 키)에서 Gemini 키를 넣어 주세요.',
+    needLocalBase: '음성 서버 주소를 넣어 주세요.',
+    folderInvalid: '저장 폴더 이름이 올바르지 않습니다. 빈 칸, ".", ".."은 폴더 이름으로 쓸 수 없습니다.',
   },
   en: {
     title: 'Voice chat',
@@ -106,6 +108,8 @@ const S = {
     settingsSaveFailed: "Couldn't save the voice settings",
     needOpenaiKey: 'Add an OpenAI key in Settings (API keys).',
     needGeminiKey: 'Add a Gemini key in Settings (API keys).',
+    needLocalBase: 'Enter the voice server address.',
+    folderInvalid: 'The save folder name is not valid: empty parts, "." and ".." cannot be folder names.',
   },
 } as const;
 

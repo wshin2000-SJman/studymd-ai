@@ -1,4 +1,5 @@
 // Pure helpers for the panel and the microphone (no DOM, so they are unit-tested in node).
+import type { VoiceSettings } from './hostTypes.ts';
 import type { Lang, StrKey } from './i18n.ts';
 import type { State } from './session.ts';
 import { defaultFolder } from './transcript.ts';
@@ -19,7 +20,8 @@ export class StartError extends Error {
 export function startErrorKind(e: unknown): StartErrorKind {
   if (e instanceof StartError) return e.kind;
   const name = (e as { name?: unknown } | null)?.name;
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') return 'micDenied';
+  // SecurityError (insecure page, blocked by policy) is not a refusal the user can undo: unsupported.
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') return 'micDenied';
   if (name === 'NotFoundError' || name === 'NotReadableError' || name === 'OverconstrainedError') return 'micMissing';
   return 'unsupported';
 }
@@ -39,17 +41,28 @@ export function stateKey(s: State): StrKey | null {
   return STATE_KEYS[s];
 }
 
-/** The engine's API key is not saved on the server. */
-export function missingKeyNotice(engine: string, hasKey: Record<string, boolean>): StrKey | null {
-  if (engine === 'openai' && hasKey.openai !== true) return 'needOpenaiKey';
-  if (engine === 'gemini' && hasKey.gemini !== true) return 'needGeminiKey';
+/** Why the chosen engine can't work yet (key not saved, no local address), or null. */
+export function engineProblem(voice: VoiceSettings, hasKey: Record<string, boolean>): StrKey | null {
+  if (voice.engine === 'openai' && hasKey.openai !== true) return 'needOpenaiKey';
+  if (voice.engine === 'gemini' && hasKey.gemini !== true) return 'needGeminiKey';
+  if (voice.engine === 'local' && !voice.local_base.trim()) return 'needLocalBase';
   return null;
 }
 
-/** Folder typed in the settings: trimmed, `/` separators, no leading/trailing slash; empty = default. */
-export function cleanFolder(input: string, lang: Lang): string {
+export function engineReady(voice: VoiceSettings, hasKey: Record<string, boolean>): boolean {
+  return engineProblem(voice, hasKey) === null;
+}
+
+/**
+ * Folder typed in the settings: `/` separators, no leading/trailing slash; empty = default.
+ * Null when a part is empty, `.` or `..`.
+ */
+export function cleanFolder(input: string, lang: Lang): string | null {
   const s = input.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-  return s || defaultFolder(lang);
+  if (!s) return defaultFolder(lang);
+  const parts = s.split('/').map((p) => p.trim());
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return null;
+  return parts.join('/');
 }
 
 /** The saved folder from the plugin config, or null when there is none yet. */

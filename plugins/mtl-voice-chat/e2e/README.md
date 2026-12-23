@@ -17,7 +17,7 @@ What `run.sh` does:
    `e2e/.work/run-<time>/app/`, so its `data/` and `notes/` are separate from everything else.
    (Not under `/tmp`: the app refuses system folders as the notes folder.)
 3. Records a question with `say` (Korean voice Yuna), converts it to a 48 kHz WAV and adds
-   2 s of silence before and 40 s after (the fake microphone plays the file in a loop).
+   6 s of silence before and 40 s after (the fake microphone plays the file in a loop).
 4. Starts `fake_servers.py` on `127.0.0.1:9101` (index and package, an OpenAI-compatible chat
    stream, `/v1/audio/transcriptions` with a fixed text and `/v1/audio/speech` with a short silent
    MP3) and the app with `MTL_PLUGIN_INDEX_URL` (read by debug builds only).
@@ -30,11 +30,18 @@ browser opens `http://127.0.0.1:<port>` as usual. No server check is loosened.
 
 `browser_check.py` checks:
 
-- the app settings (fake chat provider `custom`, voice engine `local`) and the plugin install, through
-  the app's API;
-- 🎙 → `listening` → a note `음성대화/<date>_<time>_음성대화.md` with exactly one `**나**` / `**AI**` turn;
-- `끝내기` → `## 요약 정리` with `### 핵심 아이디어`, the `노트 열기` button opens the note;
+- the app settings (fake chat provider `custom`) and the plugin install, through the app's API;
+- first use with the engine not ready (OpenAI, no key): 🎙 opens the settings with the warning and
+  the microphone is never opened;
+- with voice engine `local`: 🎙 → `listening`; switching the app language changes the button and
+  panel text at once;
+- typing in the open settings form keeps focus and text while the chat goes through
+  transcribing / thinking / speaking;
+- a note `음성대화/<date>_<time>_음성대화.md` with exactly one `**나**` / `**AI**` turn;
+- `끝내기` → `## 요약 정리` with `### 핵심 아이디어` and `### 할 일`; `노트 열기` opens the note;
 - ⚙ shows the saved engine and saves the whole voice block back; the folder is in the plugin config;
+- the plugin cleanup during a chat (a second instance on its own slots with a stub host; the app
+  has no unload): the mic track ends and its elements are removed;
 - a chat ended before anyone spoke makes no note;
 - refused microphone (simulated `NotAllowedError`; headless Chromium cannot show the prompt)
   → the "allow the microphone" message and no note;

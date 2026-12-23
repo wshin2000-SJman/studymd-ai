@@ -4,7 +4,7 @@ import type { MtlHost, VoiceSettings } from './hostTypes.ts';
 import { str } from './i18n.ts';
 import type { StrKey } from './i18n.ts';
 import { C, button, h, input } from './dom.ts';
-import { clampSpeed, cleanFolder, folderFromConfig, missingKeyNotice } from './voiceUi.ts';
+import { clampSpeed, cleanFolder, engineProblem, folderFromConfig } from './voiceUi.ts';
 import { defaultFolder } from './transcript.ts';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e ?? ''));
@@ -89,8 +89,12 @@ export class SettingsView {
     });
     this.root.append(field(t('engine'), engine));
 
-    const keyNotice = missingKeyNotice(d.voice.engine, d.hasKey);
-    if (keyNotice) this.root.append(h('div', { color: C.warn, fontSize: '11px' }, t(keyNotice)));
+    const problem = engineProblem(d.voice, d.hasKey);
+    if (problem) {
+      const warn = h('div', { color: C.warn, fontSize: '11px' }, t(problem));
+      warn.dataset.role = 'engine-problem';
+      this.root.append(warn);
+    }
 
     const voice = textInput(d.voice.voice, t('defaultHint'), (v) => (d.voice.voice = v));
     this.root.append(field(t('voice'), voice));
@@ -141,6 +145,12 @@ export class SettingsView {
   private async save(): Promise<void> {
     const d = this.draft;
     if (!d || this.saving) return;
+    const folder = cleanFolder(d.folder, this.host.lang());
+    if (folder === null) {
+      this.error = this.t('folderInvalid');
+      this.render();
+      return;
+    }
     this.saving = true;
     this.error = '';
     this.render();
@@ -158,7 +168,7 @@ export class SettingsView {
       await this.host.api.setVoiceSettings(voice, d.key ? d.key : undefined);
       const cfg = await this.host.config.get();
       const base = cfg && typeof cfg === 'object' ? (cfg as Record<string, unknown>) : {};
-      await this.host.config.set({ ...base, folder: cleanFolder(d.folder, this.host.lang()) });
+      await this.host.config.set({ ...base, folder });
       this.saving = false;
       this.host.notify(this.t('settingsSaved'));
       this.onClose();

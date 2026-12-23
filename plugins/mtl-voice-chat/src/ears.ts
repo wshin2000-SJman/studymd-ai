@@ -29,6 +29,17 @@ function browserCanRun(): boolean {
 }
 
 /**
+ * Frees a MicVAD whose start() failed. Its destroy() throws before releasing the model when the
+ * audio nodes were never made, so the ONNX session is released directly (private field in 0.0.31).
+ */
+function releaseFailed(vad: MicVAD): void {
+  vad.destroy().catch(() => {
+    const model = (vad as unknown as { model?: { release?: () => Promise<void> } }).model;
+    void model?.release?.().catch(() => {});
+  });
+}
+
+/**
  * Real ears. `ctx` must be created (and resumed) inside the click that starts the chat,
  * so Safari lets it run; the ears close it when they stop.
  */
@@ -50,10 +61,11 @@ export class MicEars implements Ears {
       this.closeCtx();
       throw this.fail('unsupported');
     }
-    let vad: MicVAD;
+    let vad: MicVAD | null = null;
     let stream: MediaStream | null = null;
     const open = async () => (stream = await navigator.mediaDevices.getUserMedia({ audio: MIC }));
     try {
+      // Load first, start second, so a failed start still has an instance to release.
       vad = await MicVAD.new({
         model: 'v5',
         baseAssetPath: ASSET_BASE,
@@ -76,11 +88,13 @@ export class MicEars implements Ears {
         },
         onSpeechStart: () => {},
         onVADMisfire: () => {},
-        startOnLoad: true,
+        startOnLoad: false,
       });
+      await vad.start();
     } catch (e) {
       // MicVAD does not release a stream it opened before failing: turn the microphone off.
       (stream as MediaStream | null)?.getTracks().forEach((t) => t.stop());
+      if (vad) releaseFailed(vad);
       this.closeCtx(); // a failed start is final: the session never calls stop() for it
       if (this.stopped) throw e; // ended while starting: not a browser or permission problem
       throw this.fail(startErrorKind(e), e);
