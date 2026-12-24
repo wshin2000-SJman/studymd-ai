@@ -68,3 +68,28 @@
 .mtl-sheet__backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); display: flex; align-items: flex-end; z-index: 10; }
 .mtl-sheet { width: 100%; padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); background: var(--bg, #fff); border-radius: 16px 16px 0 0; }
 .mtl-sheet__title { font-weight: 600; margin-bottom: 8px; }
+.mtl-sheet__body { margin-bottom: 12px; font-size: 0.95rem; white-space: pre-line; }
+.mtl-sheet__hint { margin: 4px 0 12px; font-size: 0.85rem; opacity: 0.7; }
+.mtl-sheet__error { margin: 4px 0 8px; font-size: 0.9rem; color: #e11d48; }
+.mtl-sheet__actions { display: flex; gap: 8px; margin-top: 8px; }
+.mtl-sheet__item { display: block; margin-bottom: 8px; text-align: left; }
+.mtl-sheet--tall { max-height: 80dvh; display: flex; flex-direction: column; }
+.mtl-sheet--tall .mtl-picker { flex: 1; overflow-y: auto; }
+.mtl-sheet__layer > .mtl-sheet__backdrop { z-index: 80; }
+.mtl-sheet__toast { position: fixed; left: 0; right: 0; top: 0; z-index: 90; }
+.mtl-picker__row:disabled { opacity: 0.5; }
+.mtl-input { display: block; width: 100%; min-height: 44px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(128, 128, 128, 0.5); background: transparent; color: inherit; font-size: 1rem; }
+.mtl-mobile__btn--primary { background: rgba(99, 102, 241, 0.85); color: #fff; border-color: transparent; }
+.mtl-mobile__btn--danger { background: #e11d48; color: #fff; border-color: transparent; }
+
+/* Edit screen. The screen is a flex column as tall as the visible window (the Android shell
+   resizes the WebView above the keyboard), and the toolbar is the last row, sticky at the
+   bottom, so it stays right above the on-screen keyboard. */
+.mtl-edit { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.mtl-edit__status { font-size: 0.8rem; opacity: 0.7; white-space: nowrap; }
+.mtl-edit__body { flex: 1; min-height: 0; overflow: hidden; }
+.mtl-edit__toolbar { position: sticky; bottom: 0; display: flex; align-items: center; gap: 4px; padding: 2px 4px; border-top: 1px solid rgba(128, 128, 128, 0.3); background: var(--bg, #fff); }
+
+/* The shared recovery dialogs: touch-sized buttons on the phone. */
+.mtl-mobile [data-testid='draft-recovery'] button,
+.mtl-mobile [data-testid='note-gone'] button { min-height: 44px; min-width: 44px; }

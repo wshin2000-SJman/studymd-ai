@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/index.ts';
-import { back, push, ROOT, type Screen } from './nav.ts';
+import { back, dropFromStack, push, renameInStack, ROOT, type Screen } from './nav.ts';
 import { inShell, installBridge, openPdf } from './bridge.ts';
-import { getPositions, localToday } from '../api/client.ts';
+import { getPositions, listDrafts, localToday, serverDraftStore } from '../api/client.ts';
+import { scanDrafts } from '../utils/drafts.ts';
+import { idbDraftStore } from '../utils/draftStoreIdb.ts';
 import LibraryScreen from './LibraryScreen.tsx';
 import ReaderScreen from './ReaderScreen.tsx';
 import SearchScreen from './SearchScreen.tsx';
 import SettingsScreen from './SettingsScreen.tsx';
+import EditScreen from './EditScreen.tsx';
+import TrashScreen from './TrashScreen.tsx';
+import HistoryScreen from './HistoryScreen.tsx';
+import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
+import RecoveryPrompt from './RecoveryPrompt.tsx';
+import { phoneJournal, postponedDrafts, readNoteForDraft, recoveryQueue, removeDraft } from './noteStore.ts';
 import './mobile.css';
 
 function screenTitle(s: Screen): string {
@@ -42,14 +50,43 @@ export default function MobileApp() {
   const stackRef = useRef(stack);
   stackRef.current = stack;
 
-  const goBack = useCallback((): boolean => {
-    const r = back(stackRef.current);
-    if (r.handled) {
-      stackRef.current = r.stack;
-      setStack(r.stack);
-    }
-    return r.handled;
+  const setStackNow = useCallback((next: Screen[]) => {
+    stackRef.current = next;
+    setStack(next);
   }, []);
+
+  /** One step back, no questions asked. */
+  const popScreen = useCallback((): boolean => {
+    const r = back(stackRef.current);
+    if (r.handled) setStackNow(r.stack);
+    return r.handled;
+  }, [setStackNow]);
+
+  // The edit screen decides itself when it may be left (only once its text is on disk).
+  const leaveGuardRef = useRef<(() => boolean) | null>(null);
+  const setLeaveGuard = useCallback((guard: (() => boolean) | null) => {
+    leaveGuardRef.current = guard;
+  }, []);
+
+  /** Back button / back gesture. True = handled (also while the edit screen stays to save). */
+  const goBack = useCallback((): boolean => {
+    const top = stackRef.current[stackRef.current.length - 1];
+    if (top?.kind === 'edit' && leaveGuardRef.current) return leaveGuardRef.current();
+    return popScreen();
+  }, [popScreen]);
+
+  // Lists are drawn again after a file change (the key of the library screen).
+  const [libTick, setLibTick] = useState(0);
+  /** A file or folder changed: open screens follow a rename or move, and leave a deleted one. */
+  const applyChange = useCallback(
+    (c: FileChange) => {
+      if (c.kind === 'renamed') setStackNow(renameInStack(stackRef.current, c.from, c.to));
+      else if (c.kind === 'deleted') setStackNow(dropFromStack(stackRef.current, c.path));
+      setLibTick((n) => n + 1);
+    },
+    [setStackNow]
+  );
+  const [createSheet, setCreateSheet] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -57,6 +94,27 @@ export default function MobileApp() {
     const id = window.setTimeout(() => setNotice(null), 4000);
     return () => window.clearTimeout(id);
   }, [notice]);
+  const notify = useCallback((text: string) => setNotice(text), []);
+
+  // Start-up: kept unsaved text of any note of the notes folder ("저장하지 못한 글").
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      await phoneJournal.idle();
+      const found = await scanDrafts({
+        listServer: listDrafts,
+        idb: idbDraftStore,
+        server: serverDraftStore,
+        readNote: readNoteForDraft,
+        remove: removeDraft,
+        skip: (key) => postponedDrafts.has(key),
+      }).catch(() => []);
+      if (alive) recoveryQueue.add(found);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   /** PDFs open in the shell's own viewer at the page they were left on; no reader screen. */
   const openPdfFile = useCallback(async (path: string) => {
@@ -100,11 +158,38 @@ export default function MobileApp() {
     </div>
   ) : null;
 
+  const recovery = <RecoveryPrompt onRestored={() => setLibTick((n) => n + 1)} notify={notify} />;
+
+  if (top.kind === 'edit') {
+    return (
+      <div className="mtl-mobile" data-testid="mobile-app">
+        {noticeBar}
+        <EditScreen
+          key={top.path}
+          path={top.path}
+          setLeaveGuard={setLeaveGuard}
+          onLeave={popScreen}
+          onReplacePath={(next) => setStackNow(renameInStack(stackRef.current, top.path, next))}
+          notify={notify}
+        />
+      </div>
+    );
+  }
+
   if (top.kind === 'reader' && top.fileKind !== 'pdf') {
     return (
       <div className="mtl-mobile" data-testid="mobile-app">
         {noticeBar}
-        <ReaderScreen key={top.path} path={top.path} fileKind={top.fileKind} go={go} onBack={() => goBack()} />
+        <ReaderScreen
+          key={top.path}
+          path={top.path}
+          fileKind={top.fileKind}
+          go={go}
+          onBack={() => goBack()}
+          onChanged={applyChange}
+          notify={notify}
+        />
+        {recovery}
       </div>
     );
   }
@@ -119,23 +204,53 @@ export default function MobileApp() {
           </button>
         ) : null}
         <h1 className="mtl-mobile__title">{screenTitle(top)}</h1>
-        {top.kind === 'library' && !top.folder ? (
-          <button type="button" className="mtl-mobile__btn" aria-label={m.mobileSettings} onClick={() => go({ kind: 'settings' })}>
-            ⚙
+        {top.kind === 'library' ? (
+          <button
+            type="button"
+            className="mtl-mobile__btn"
+            aria-label={m.mobileAddNew}
+            onClick={() => setCreateSheet(top.folder ?? '')}
+            data-testid="library-add"
+          >
+            ＋
           </button>
+        ) : null}
+        {top.kind === 'library' && !top.folder ? (
+          <>
+            <button type="button" className="mtl-mobile__btn" aria-label={m.mobileTrash} onClick={() => go({ kind: 'trash' })} data-testid="open-trash">
+              🗑
+            </button>
+            <button type="button" className="mtl-mobile__btn" aria-label={m.mobileSettings} onClick={() => go({ kind: 'settings' })}>
+              ⚙
+            </button>
+          </>
         ) : null}
       </header>
       <main className="mtl-mobile__body">
         {top.kind === 'library' ? (
-          <LibraryScreen key={top.folder ?? ''} folder={top.folder} go={go} />
+          <LibraryScreen key={`${top.folder ?? ''}|${libTick}`} folder={top.folder} go={go} onChanged={applyChange} notify={notify} />
         ) : top.kind === 'search' ? (
           <SearchScreen go={go} />
         ) : top.kind === 'settings' ? (
           <SettingsScreen />
+        ) : top.kind === 'trash' ? (
+          <TrashScreen key={libTick} go={go} notify={notify} />
+        ) : top.kind === 'history' ? (
+          <HistoryScreen key={top.path} path={top.path} notify={notify} />
         ) : (
           m.mobilePlaceholder
         )}
       </main>
+      {createSheet !== null ? (
+        <FileActionSheet
+          target={{ type: 'folder', path: createSheet }}
+          onClose={() => setCreateSheet(null)}
+          onChanged={applyChange}
+          go={go}
+          notify={notify}
+        />
+      ) : null}
+      {recovery}
     </div>
   );
 }

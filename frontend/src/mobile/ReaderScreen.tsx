@@ -22,6 +22,7 @@ import type { NoteSummary } from '../types.ts';
 import type { Screen } from './nav.ts';
 import { kindOf, type FileKind } from './FileRow.tsx';
 import { loadMobileSettings, type TextSize } from './settings.ts';
+import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
 import { scrollFraction, scrollTopFor } from './readerPos.ts';
 
 const FONT_SIZE: Record<TextSize, string> = { s: '15px', m: '17px', l: '19px', xl: '22px' };
@@ -35,13 +36,15 @@ interface Props {
   fileKind: Exclude<FileKind, 'pdf'>;
   go: (s: Screen) => void;
   onBack: () => void;
+  onChanged: (c: FileChange) => void;
+  notify: (text: string) => void;
 }
 
 /**
  * Reading screen for a note (Markdown) or an HTML file. It never saves the note: editing is the
  * ✏️ button (edit screen). Remembers where you were as a scroll fraction (PUT /api/positions).
  */
-export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
+export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, notify }: Props) {
   const m = useT();
   const today = localToday();
   const [settings] = useState(loadMobileSettings);
@@ -278,23 +281,31 @@ export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
           )}
         </div>
       )}
-      {sheet ? (
-        <div className="mtl-sheet__backdrop" onClick={() => setSheet(null)} data-testid="reader-sheet">
-          <div className="mtl-sheet" role="dialog" aria-label={sheet === 'info' ? m.readerInfo : m.mobileActions} onClick={(e) => e.stopPropagation()}>
-            <p className="mtl-sheet__title">{title}</p>
-            {sheet === 'menu' ? (
-              <>
-                {fileKind === 'md' ? (
-                  <button type="button" className="mtl-mobile__btn mtl-mobile__btn--wide" onClick={() => go({ kind: 'history', path })}>
-                    {m.mobileHistory}
-                  </button>
-                ) : null}
-                <button type="button" className="mtl-mobile__btn mtl-mobile__btn--wide" onClick={() => setSheet('info')}>
-                  {m.readerInfo}
+      {sheet === 'menu' ? (
+        <FileActionSheet
+          target={{ type: 'file', path, kind: fileKind }}
+          onClose={() => setSheet(null)}
+          onChanged={onChanged}
+          go={go}
+          notify={notify}
+          extra={
+            <>
+              {fileKind === 'md' ? (
+                <button type="button" className="mtl-mobile__btn mtl-mobile__btn--wide mtl-sheet__item" onClick={() => go({ kind: 'history', path })}>
+                  {m.mobileHistory}
                 </button>
-              </>
-            ) : (
-              <dl className="mb-2 text-sm">
+              ) : null}
+              <button type="button" className="mtl-mobile__btn mtl-mobile__btn--wide mtl-sheet__item" onClick={() => setSheet('info')}>
+                {m.readerInfo}
+              </button>
+            </>
+          }
+        />
+      ) : sheet ? (
+        <div className="mtl-sheet__backdrop" onClick={() => setSheet(null)} data-testid="reader-sheet">
+          <div className="mtl-sheet" role="dialog" aria-label={m.readerInfo} onClick={(e) => e.stopPropagation()}>
+            <p className="mtl-sheet__title">{title}</p>
+            <dl className="mb-2 text-sm">
                 <dt className="opacity-70">{m.readerInfoPath}</dt>
                 <dd className="mtl-mono mb-2">{path}</dd>
                 <dt className="opacity-70">{m.readerInfoKind}</dt>
@@ -305,8 +316,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
                     <dd className="mb-2">{position.opened}</dd>
                   </>
                 ) : null}
-              </dl>
-            )}
+            </dl>
             <button type="button" className="mtl-mobile__btn" onClick={() => setSheet(null)}>
               {m.mobileClose}
             </button>

@@ -18,6 +18,8 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  redo as cmRedo,
+  undo as cmUndo,
 } from '@codemirror/commands';
 import {
   markdown,
@@ -79,6 +81,12 @@ export interface MarkdownEditorHandle {
   findPrevMatch: () => void;
   setScrollFraction: (fraction: number) => void;
   focus: () => void;
+  /** The whole text and the main selection (phone toolbar). */
+  getEditState: () => { text: string; sel: { from: number; to: number } } | null;
+  /** Replaces the text with `text` as one undoable change (only the difference) and selects `sel`. */
+  applyEdit: (text: string, sel: { from: number; to: number }) => void;
+  undo: () => void;
+  redo: () => void;
 }
 
 interface MarkdownEditorProps {
@@ -96,6 +104,8 @@ interface MarkdownEditorProps {
   currentPath?: string | null;
   /** The note's file is read-only: show it, but allow no change. */
   readOnly?: boolean;
+  /** Drop spot pin in the editor (desktop default on; the phone turns it off). Read once. */
+  dropSpot?: boolean;
 }
 
 const markdownHighlightStyle = HighlightStyle.define([
@@ -346,6 +356,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       notePaths = NO_PATHS,
       currentPath = null,
       readOnly = false,
+      dropSpot = true,
     },
     ref
   ) => {
@@ -356,6 +367,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     const wikiCompartmentRef = useRef(new Compartment());
     const readOnlyCompartmentRef = useRef(new Compartment());
     const readOnlyRef = useRef(readOnly);
+    const dropSpotOnRef = useRef(dropSpot);
+    const dropSpotExt = () => (dropSpotOnRef.current ? dropSpotExtension() : []);
     const wikiSourceRef = useRef({ notePaths, fromPath: currentPath });
     wikiSourceRef.current = { notePaths, fromPath: currentPath };
     const wikiExtension = (on: boolean) => (on ? wikiLinkCompletion(() => wikiSourceRef.current) : []);
@@ -508,7 +521,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           phrasesCompartmentRef.current.of(searchPhrases(getLang())),
           editorTheme,
           placeholderCompartmentRef.current.of(cmPlaceholder(tr().editorPlaceholder)),
-          dropSpotCompartmentRef.current.of(dropSpotExtension()),
+          dropSpotCompartmentRef.current.of(dropSpotExt()),
           wikiCompartmentRef.current.of(wikiExtension(wikiOnRef.current)),
           readOnlyCompartmentRef.current.of(readOnlyExtension(readOnlyRef.current)),
           customShortcuts,
@@ -571,7 +584,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         effects: [
           phrasesCompartmentRef.current.reconfigure(searchPhrases(lang)),
           placeholderCompartmentRef.current.reconfigure(cmPlaceholder(tr().editorPlaceholder)),
-          dropSpotCompartmentRef.current.reconfigure(dropSpotExtension()),
+          dropSpotCompartmentRef.current.reconfigure(dropSpotExt()),
         ],
       });
     }, [lang]);
@@ -702,6 +715,34 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         },
         focus: () => {
           viewRef.current?.focus();
+        },
+        getEditState: () => {
+          const view = viewRef.current;
+          if (!view) return null;
+          const sel = view.state.selection.main;
+          return { text: view.state.doc.toString(), sel: { from: sel.from, to: sel.to } };
+        },
+        applyEdit: (text, sel) => {
+          const view = viewRef.current;
+          if (!view || readOnlyRef.current) return;
+          const current = view.state.doc.toString();
+          const max = text.length;
+          const clamp = (n: number) => Math.max(0, Math.min(max, n));
+          view.dispatch({
+            changes: current === text ? undefined : minimalChange(current, text),
+            selection: { anchor: clamp(sel.from), head: clamp(sel.to) },
+            userEvent: 'input',
+            scrollIntoView: true,
+          });
+          view.focus();
+        },
+        undo: () => {
+          const view = viewRef.current;
+          if (view && !readOnlyRef.current) cmUndo(view);
+        },
+        redo: () => {
+          const view = viewRef.current;
+          if (view && !readOnlyRef.current) cmRedo(view);
         },
       }),
       []

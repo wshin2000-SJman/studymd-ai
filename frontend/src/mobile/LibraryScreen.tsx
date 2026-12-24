@@ -13,7 +13,7 @@ import {
 import type { NoteSummary } from '../types.ts';
 import type { Screen } from './nav.ts';
 import FileRow, { displayName, kindOf } from './FileRow.tsx';
-import FileActionSheet from './FileActionSheet.tsx';
+import FileActionSheet, { type FileChange, type SheetTarget } from './FileActionSheet.tsx';
 import NotesFolderBanner, { folderErrorMessage } from './NotesFolderBanner.tsx';
 import { loadMobileSettings } from './settings.ts';
 import { FORGOTTEN_SHOWN_KEY, pickForgotten } from './forgotten.ts';
@@ -49,11 +49,21 @@ function open(file: { path: string; kind?: string }, go: (s: Screen) => void) {
   go({ kind: 'reader', path: file.path, fileKind: kindOf(file.kind, file.path) });
 }
 
-export default function LibraryScreen({ folder, go }: { folder?: string; go: (s: Screen) => void }) {
+export default function LibraryScreen({
+  folder,
+  go,
+  onChanged,
+  notify,
+}: {
+  folder?: string;
+  go: (s: Screen) => void;
+  onChanged: (c: FileChange) => void;
+  notify: (text: string) => void;
+}) {
   const m = useT();
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState<{ text: string; banner: boolean } | null>(null);
-  const [sheet, setSheet] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<SheetTarget | null>(null);
   const [tick, setTick] = useState(0);
   const today = localToday();
 
@@ -166,7 +176,7 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
                   kind={kindOf(forgotten.kind, forgotten.path)}
                   subtitle={m.mobileForgottenHint}
                   onOpen={() => open(forgotten, go)}
-                  onMore={() => setSheet(forgotten.path)}
+                  onMore={() => setSheet({ type: 'file', path: forgotten.path, kind: kindOf(forgotten.kind, forgotten.path) })}
                 />
               </ul>
             </section>
@@ -187,7 +197,7 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
                       subtitle={pos.opened}
                       missing={!!pos.missing_since}
                       onOpen={() => open({ path, kind }, go)}
-                      onMore={() => setSheet(path)}
+                      onMore={() => setSheet({ type: 'file', path, kind })}
                     />
                   );
                 })}
@@ -201,7 +211,7 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
           <h2 className="mtl-h2">{m.mobileFolders}</h2>
           <ul className="mtl-list" data-testid="folders">
             {subfolders.map((name) => (
-              <li key={name} className="mtl-row">
+              <li key={name} className="mtl-row" data-testid="folder-row" data-path={prefix + name}>
                 <button type="button" className="mtl-row__main" onClick={() => go({ kind: 'library', folder: prefix + name })}>
                   <span className="mtl-row__icon" aria-hidden>
                     📁
@@ -209,6 +219,15 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
                   <span className="mtl-row__text">
                     <span className="mtl-row__title">{name}</span>
                   </span>
+                </button>
+                <button
+                  type="button"
+                  className="mtl-row__more"
+                  aria-label={m.mobileActions}
+                  onClick={() => setSheet({ type: 'folder', path: prefix + name })}
+                  data-testid="folder-more"
+                >
+                  ⋯
                 </button>
               </li>
             ))}
@@ -228,7 +247,7 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
                   title={displayName(n.name, n.path, kind)}
                   kind={kind}
                   onOpen={() => open(n, go)}
-                  onMore={() => setSheet(n.path)}
+                  onMore={() => setSheet({ type: 'file', path: n.path, kind })}
                 />
               );
             })}
@@ -236,7 +255,9 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
         </section>
       ) : null}
       {empty ? <p>{home ? m.mobileEmptyLibrary : m.mobileEmptyFolder}</p> : null}
-      {sheet ? <FileActionSheet path={sheet} onClose={() => setSheet(null)} /> : null}
+      {sheet ? (
+        <FileActionSheet target={sheet} onClose={() => setSheet(null)} onChanged={onChanged} go={go} notify={notify} />
+      ) : null}
     </div>
   );
 }
