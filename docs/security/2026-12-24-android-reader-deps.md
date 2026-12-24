@@ -6,7 +6,7 @@
 
 | 항목 | 위험도 | 한 줄 요약 |
 |---|---|---|
-| 러스트 `jni` 0.21.1 + 딸려 오는 crate | 안전 | 안드로이드 쪽 자바 연결용 표준 라이브러리. 내려받기 약 1.4억, 수상한 코드 없음 |
+| 러스트 `jni` 0.21.1 + 딸려 오는 crate | 안전 | 안드로이드 쪽 자바 연결용 표준 라이브러리. 내려받기 누적 약 1.4억(2026-12-24 crates.io 기준), 수상한 코드 없음 |
 | 러스트 타깃 `aarch64-linux-android`, `x86_64-linux-android` | 안전 | 러스트 공식 배포처에서 받는 공식 부품 |
 | Gradle 9.9.4 | 안전 | 공식 배포처, 체크섬 두 곳에서 일치 |
 | 안드로이드 빌드 플러그인(AGP) 9.5.3 + 코틀린 | 안전 | 구글 공식 저장소, 코틀린은 AGP에 내장 |
@@ -14,7 +14,11 @@
 | `reactivecircus/android-emulator-runner` v2.38.0 | 주의 | 개인·소규모 단체 관리, 많이 쓰이고 코드가 작아 직접 읽어 확인. 해시로 고정 |
 | `android-actions/setup-android` | 불필요 | 실행기에 이미 들어 있어 쓰지 않는다 |
 
-**전체 위험도: 안전** (emulator-runner만 "주의", 해시 고정과 아래 조건으로 해소). 권장 조치: **설치 진행**(아래 고정 값 그대로, 설치 중 스크립트는 따로 돌지 않음).
+**전체 위험도: 안전 (한 항목 주의, 해시 고정)**. 권장 조치: **설치 진행**(아래 고정 값 그대로, 설치 중 스크립트는 따로 돌지 않음).
+
+**사용자 승인: 2026-12-24**
+
+**알아 둘 점(쉬운 말)**: 안드로이드 빌드 도구(AGP, Gradle)가 설치 때 구글 저장소와 Maven Central에서 딸린 부품(jar 파일)을 더 내려받는다. 이 딸린 부품들은 **이름·버전만 믿고** 받는다(파일별 검증 목록 `verification-metadata.xml`은 쓰지 않음). 이번 승인은 이 점을 알고 하는 승인이다. 코틀린 표준 라이브러리(`kotlin-stdlib` 2.2.10)도 같은 방식으로 Maven Central에서 받는다.
 
 ## 고정할 값 (그대로 쓴다)
 
@@ -26,6 +30,7 @@
 | `gradle-wrapper.jar` | sha256 `621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8` (gradle.org 게시값, 저장소에 넣을 때 대조) |
 | Android Gradle Plugin | `com.android.application` 9.5.3 (9.5.x의 최신 안정판. 9.6은 rc, 9.7은 alpha라 제외) |
 | 코틀린 | AGP 9.5.3에 내장된 코틀린 지원 사용 → 코틀린 Gradle 플러그인 2.2.10이 AGP에 딸려 옴(별도 줄 불필요). 따로 올리고 싶으면 안정판 2.5.0 |
+| Kotlin 표준 라이브러리 | `org.jetbrains.kotlin:kotlin-stdlib:2.2.10` (Maven Central, JetBrains 공식). 별도 선언 없이 AGP 9 내장 코틀린이 앱 모듈에 기본으로 자동 추가한다(KGP 기본 동작, 버전은 내장 KGP와 같은 2.2.10). 모듈의 `dependencies`에 직접 쓰지 않아도 되며, 쓰려면 같은 좌표·버전으로 고정한다. 딸림: `org.jetbrains:annotations` |
 | compileSdk / targetSdk | 둘 다 36 (Play 규정: 2026-08-31부터 신규·업데이트 앱은 API 36 이상. AGP 9.5 지원 상한은 37) |
 | Build-Tools / JDK | 36.0.0 / 17 (AGP 9.5 기본·최소값) |
 | `actions/setup-java` | `d1374f8ac74474200d16ef8ecee22c7ae7a51880` # v6.3.0 (Temurin 17) |
@@ -36,7 +41,7 @@
 
 `jni`는 안드로이드 앱의 자바 코드와 러스트를 이어 주는 가장 많이 쓰는 crate다. 요청대로 0.21.x 최신(0.21.1)으로 고정한다. 최신은 0.22.5(2026-12-15)지만 0.22.0·0.22.1은 철회(yanked)됐고 큰 개정이라, 오래 검증된 0.21.1을 쓴다. 안드로이드 대상 의존 목록(`cargo tree --target aarch64-linux-android -e normal`)은 아래와 같다.
 
-| crate | 버전 | 새 것? | 내려받기(누적) | 관리자 | 빌드 스크립트 | 판정 |
+| crate | 버전 | 새 것? | 내려받기(누적, 2026-12-24 crates.io) | 관리자 | 빌드 스크립트 | 판정 |
 |---|---|---|---|---|---|---|
 | `jni` | 0.21.1 (2023-03) | 새 | 1.37억 | jni-rs 조직 (공식 저장소 github.com/jni-rs/jni-rs, 소유자 4명) | 없음 (`build-dependencies`에 walkdir가 적혀 있으나 build.rs가 없어 컴파일 안 됨) | 안전 |
 | `jni-sys` | 0.3.1 | 새 | 6650만 | sfackler, rib | `build.rs` 있음: 환경변수 `_JNI_SYS_TEST`가 있을 때만 `JAVA_HOME`으로 링크 경로 출력(우리는 설정 안 함), 그 외에는 `cargo:` 안내 줄만 출력 | 안전 |
@@ -71,7 +76,7 @@
 | 저장소 설정 | `settings.gradle.kts`에는 `google()`과 `mavenCentral()`만 둔다. `jcenter`·개인 저장소·`mavenLocal` 금지. 새 라이브러리는 AndroidX 포함 하나도 넣지 않는다(코틀린 stdlib만) |
 | 초기화 스크립트 | 이 점검 범위에는 우리가 만들 `build.gradle.kts`·`settings.gradle.kts`만 있고 외부 init script 없음. 구글·JetBrains 플러그인은 모두 서명된 공식 좌표 |
 
-판정: 안전. 설치 때 Gradle이 구글·Maven Central에서 AGP와 그 딸림 jar를 내려받는다. 버전과 체크섬 고정으로 충분하다. (선택) 더 엄격하게 하려면 `gradle/verification-metadata.xml`(의존성 검증)을 켜도 된다.
+판정: 안전. 설치 때 Gradle이 구글·Maven Central에서 AGP와 그 딸림 jar를 내려받는다. 버전과 체크섬 고정으로 충분하다. **딸린 jar는 좌표+버전만 신뢰한다**: AGP·Gradle이 내려받는 딸린 jar(구글 Maven, Maven Central)는 파일별 체크섬 검증 없이(`gradle/verification-metadata.xml` 미사용) 좌표와 버전만 믿는다. 사용자 승인은 이를 알고 한 것이다. 나중에 더 엄격하게 하려면 `verification-metadata.xml`을 켤 수 있다.
 
 ## 4. GitHub 액션
 
@@ -81,8 +86,8 @@
 | `reactivecircus/android-emulator-runner` | ReactiveCircus (소규모 조직, 별 약 1300, Apache-2.0, 보관 안 됨, 최근 푸시 2026-12-16) | v2.38.0 (2026-07-05) / 커밋 `a421e438…ca6bb0d` | 소스 629줄(`src/`) 전부 확인. 외부 주소는 `dl.google.com`(안드로이드 명령줄 도구 14742923, 에뮬레이터, 시스템 이미지)뿐. 실행하는 명령은 `sdkmanager`·`adb`·`emulator`와 우리가 넣은 `script` 입력. 환경변수는 `ANDROID_HOME`·`ANDROID_AVD_HOME`·`HOME` 용도뿐. 쓰기 위치는 `~/.android/avd`. 비밀·셸 설정 파일 접근 없음, 난독화 없음. `lib/`·`node_modules/`가 저장소에 들어 있어 빌드 결과물은 소스와 별도로 검증이 안 됐다(다만 의존은 `@actions/*`, `minimist`, `set-value` 5개) | 주의 → 해시 고정으로 수용 |
 | `android-actions/setup-android` | android-actions | v4.0.4 | **쓰지 않는다.** `ubuntu-24.04` 실행기 이미지(24.04.5)에 이미 Platforms `android-36`(rev 2)·`android-37.0`, Build-Tools 36.0.0·37.0.0, Platform-Tools 37.0.3, NDK 27.3.13750724(기본)·29·30, CMake 가 들어 있다. 우리가 쓰는 compileSdk 36·Build-Tools 36.0.0이 다 있음 | 불필요 |
 
-- KVM(에뮬레이터 가속): 공개 저장소의 `ubuntu-24.04` 표준 실행기에서도 `/dev/kvm`을 쓸 수 있다(GitHub가 2024년부터 제공). 단 권한을 열어 주는 단계가 필요하다 — emulator-runner README의 공식 3줄(`/etc/udev/rules.d/99-kvm4all.rules` 작성 + `udevadm` 재로드). 이 단계는 실행기 가상머신 안에서만 일어나고 우리 저장소·비밀값과 무관하다. KVM이 막히면 액션이 경고만 내고 소프트웨어 에뮬레이션으로 넘어가 매우 느려지므로, 스모크 테스트 작업에 `timeout-minutes`를 건다. 이 부분은 이 맥에서 실제 실행으로 확인할 수 없고 첫 CI 실행에서 확인된다.
-- 시스템 이미지(예: `system-images;android-29;default;x86_64`)는 emulator-runner가 CI에서 `sdkmanager`로 `dl.google.com`에서 받는다. 구글 공식 배포처이고 CI 일회용 가상머신 안에서만 쓰인다.
+- KVM(에뮬레이터 가속): 공개 저장소의 `ubuntu-24.04` 표준 실행기에서도 `/dev/kvm`을 쓸 수 있다(GitHub가 2024년부터 제공). 단 권한을 열어 주는 단계가 필요하다 — emulator-runner README의 공식 3줄(`/etc/udev/rules.d/99-kvm4all.rules` 작성 + `udevadm` 재로드). 이 단계는 실행기 가상머신 안에서만 일어나고 우리 저장소·비밀값과 무관하다. KVM이 막히면 액션이 경고를 내고 가속 없이 진행하는 것으로 코드(`main.ts`)에서 보이지만 실제 동작은 **확인하지 못했다**(미확인). 아주 느려질 수 있으니 스모크 테스트 작업에 `timeout-minutes`를 건다. 이 부분은 이 맥에서 실제 실행으로 확인할 수 없고 첫 CI 실행에서 확인된다.
+- 시스템 이미지(예: `system-images;android-29;default;x86_64`)는 emulator-runner가 CI에서 `sdkmanager`로 `dl.google.com`에서 받는다. 구글 공식 배포처이고 CI 일회용 가상머신 안에서만 쓰인다. 이 이미지는 Task 7·14에서 고정하며(`system-images;android-29;default;x86_64`), 받을 수 있는지는 첫 CI 실행에서 확인한다.
 
 ## 5. 데이터 오염 · 프롬프트 인젝션
 
@@ -90,6 +95,6 @@
 
 ## 판정
 
-- **위험도: 안전** (`android-emulator-runner`만 "주의"에 가깝다: 개인·소규모 조직 관리. 하지만 널리 쓰이고 코드가 629줄이며 직접 읽어 확인했고, 커밋 해시로 고정한다)
+- **위험도: 안전 (한 항목 주의, 해시 고정)** (`android-emulator-runner`만 "주의"에 가깝다: 개인·소규모 조직 관리. 하지만 널리 쓰이고 코드가 629줄이며 직접 읽어 확인했고, 커밋 해시로 고정한다)
 - **주요 발견 사항**: 의심 파일·패턴 없음. 확인한 것은 `jni-sys` 0.3.1·`thiserror` 1.0.69의 `build.rs`(무해: 링크 경로 안내·컴파일러 기능 시험), `android-emulator-runner`의 KVM 권한 단계(`sudo` 사용, 실행기 안에서만), `jni`의 윈도 전용 의존(잠금 파일에만 기록).
 - **권장 조치**: 설치 진행. 조건 ① `jni`는 `=0.21.1`로, 안드로이드 전용 의존 아래에만 ② 액션은 위 커밋 해시로 고정(주석에 버전) ③ Gradle은 9.9.4 + `distributionSha256Sum` ④ 저장소는 `google()`·`mavenCentral()`만 ⑤ AndroidX 등 다른 라이브러리는 추가하지 않음 ⑥ `android-actions/setup-android`는 쓰지 않음 ⑦ npm은 변경 없음.
