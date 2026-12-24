@@ -162,8 +162,24 @@ jobs:
           working-directory: android
           script: ./gradlew connectedDebugAndroidTest "-Pmtl.abis=${TEST_ABIS}" || { adb logcat -d -t 5000 > ../emulator-logcat.txt; exit 1; }
 
+      # A runner that finds no tests still says BUILD SUCCESSFUL: insist the emulator ran some
+      # and that none failed (JUnit XML written by connectedDebugAndroidTest).
+      - name: Check that the emulator tests really ran
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(android/app/build/outputs/androidTest-results/connected/**/*.xml android/app/build/outputs/androidTest-results/connected/*.xml)
+          if [ ${#files[@]} -eq 0 ]; then echo "::error::No test result files were written."; exit 1; fi
+          read -r total bad < <(cat "${files[@]}" | grep -o '<testsuite [^>]*' | awk '
+            { for (i = 1; i <= NF; i++) { split($i, kv, "="); gsub(/"/, "", kv[2]);
+                if (kv[1] == "tests") t += kv[2]; if (kv[1] == "failures" || kv[1] == "errors") b += kv[2] } }
+            END { print t + 0, b + 0 }')
+          echo "Emulator tests run: ${total}, failed: ${bad}"
+          if [ "$total" -lt 10 ]; then echo "::error::Expected at least 10 emulator tests, got ${total}."; exit 1; fi
+          if [ "$bad" -ne 0 ]; then echo "::error::${bad} emulator tests failed."; exit 1; fi
+
       - name: Upload test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-test-reports
