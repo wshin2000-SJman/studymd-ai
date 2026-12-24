@@ -18,6 +18,7 @@ mod plugins;
 #[cfg(feature = "desktop")]
 mod llm;
 mod history;
+mod htmlview;
 mod drafts;
 mod trash;
 mod notes;

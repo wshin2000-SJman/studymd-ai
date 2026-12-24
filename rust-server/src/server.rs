@@ -23,7 +23,7 @@ use crate::get_asset;
 use crate::notes::StatsCache;
 #[cfg(feature = "desktop")]
 use crate::{audio, llm, plugins, presence};
-use crate::{applog, diag, drafts, history, i18n, launch, links, notes, trash, uistate};
+use crate::{applog, diag, drafts, history, htmlview, i18n, launch, links, notes, trash, uistate};
 
 const CSP_HEADER: &str = "default-src 'self'; \
     script-src 'self' 'wasm-unsafe-eval'; \
@@ -32,6 +32,7 @@ const CSP_HEADER: &str = "default-src 'self'; \
     img-src 'self' data: blob:; \
     media-src 'self' blob:; \
     connect-src 'self'; \
+    frame-src 'self'; \
     object-src 'none'; \
     base-uri 'self'; \
     form-action 'self'; \
@@ -108,6 +109,8 @@ pub struct AppState {
     pub instance_secret: String,
     /// One-time launch codes for `/?launch=` (120 s, once).
     pub launch_codes: launch::OneTimeCodes,
+    /// Tickets for the sandboxed HTML view (`htmlview.rs`, 10 min, at most 64).
+    pub view_tickets: htmlview::ViewTickets,
     /// Server challenges for the second-start check (10 s, once).
     #[cfg(feature = "desktop")]
     pub instance_challenges: launch::OneTimeCodes,
@@ -305,6 +308,11 @@ async fn security_middleware(
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
+    // The sandboxed html view (`htmlview.rs`) has its own fixed headers, replacing any others.
+    if path == "/view" || path.starts_with("/view/") {
+        htmlview::lock_down_headers(headers, state.port, &path);
+        return resp;
+    }
     headers
         .entry("X-Content-Type-Options")
         .or_insert(HeaderValue::from_static("nosniff"));
@@ -553,6 +561,11 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
 
 async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let raw_path = req.uri().path().trim_start_matches('/');
+    // `/view/<ticket>/...` is the sandboxed html view; anything else under it is not the app page.
+    if raw_path == "view" || raw_path.starts_with("view/") {
+        return (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Not found")
+            .into_response();
+    }
     if raw_path == "api" || raw_path.starts_with("api/") {
         return (
             StatusCode::NOT_FOUND,
@@ -756,6 +769,9 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/trash/delete", post(trash::delete_item))
         .route("/api/trash/empty", post(trash::empty_trash))
         .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
+        // Sandboxed html view: the ticket request needs the token, the view itself only the ticket.
+        .route("/api/view/html", post(htmlview::create_ticket))
+        .route("/view/:ticket/*path", get(htmlview::serve_view))
         // A note's path goes in `?path=`, never in the route (S-M2).
         .route(
             "/api/note",
@@ -916,6 +932,7 @@ pub(crate) mod tests {
             #[cfg(feature = "desktop")]
             instance_secret: SECRET.into(),
             launch_codes: launch::OneTimeCodes::new(launch::LAUNCH_CODE_TTL),
+            view_tickets: htmlview::ViewTickets::new(),
             #[cfg(feature = "desktop")]
             instance_challenges: launch::OneTimeCodes::new(launch::CHALLENGE_TTL),
             #[cfg(feature = "desktop")]
@@ -942,7 +959,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn get(uri: &str) -> axum::http::request::Builder {
+    pub(crate) fn get(uri: &str) -> axum::http::request::Builder {
         axum::http::Request::builder()
             .method(Method::GET)
             .uri(uri)
@@ -951,6 +968,11 @@ pub(crate) mod tests {
 
     async fn send(t: &TmpDir, req: axum::http::Request<Body>) -> Response {
         build_app(test_state(t)).oneshot(req).await.unwrap()
+    }
+
+    pub(crate) async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
     }
 
     async fn body_json(resp: Response) -> serde_json::Value {
@@ -2228,12 +2250,6 @@ pub(crate) mod tests {
 
     // ---- Diagnosis (S-M5) ----
 
-    #[cfg(feature = "desktop")]
-    async fn body_text(resp: Response) -> String {
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
     #[tokio::test]
     async fn client_log_needs_the_token_and_caps_the_body() {
         let t = TmpDir::new();
@@ -2312,6 +2328,18 @@ pub(crate) mod tests {
             async move { next.run(req).await }
         }));
         (app, TOKEN.to_string())
+    }
+
+    /// `test_app` that also hands back the state (to backdate view tickets).
+    pub(crate) async fn test_app_with_state() -> (Router, String, Arc<AppState>) {
+        let t = Arc::new(TmpDir::new());
+        let state = test_state(&t);
+        let keep = Arc::clone(&t);
+        let app = build_app(Arc::clone(&state)).layer(middleware::from_fn(move |req: Request, next: Next| {
+            let _keep = Arc::clone(&keep);
+            async move { next.run(req).await }
+        }));
+        (app, TOKEN.to_string(), state)
     }
 
     async fn get_with_token(app: &Router, uri: &str, token: &str) -> Response {

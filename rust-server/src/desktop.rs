@@ -337,6 +337,7 @@ pub async fn run_desktop() {
         cookie_secret,
         instance_secret,
         launch_codes: launch::OneTimeCodes::new(launch::LAUNCH_CODE_TTL),
+        view_tickets: crate::htmlview::ViewTickets::new(),
         instance_challenges: launch::OneTimeCodes::new(launch::CHALLENGE_TTL),
         challenge_rate: launch::RateLimit::new(launch::CHALLENGES_PER_SECOND, Duration::from_secs(1)),
         bad_proof_log: launch::LogThrottle::new(Duration::from_secs(60)),

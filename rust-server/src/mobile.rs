@@ -76,6 +76,7 @@ pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
         session_token,
         cookie_secret,
         launch_codes: launch::OneTimeCodes::new(launch::LAUNCH_CODE_TTL),
+        view_tickets: crate::htmlview::ViewTickets::new(),
         dev_mode: false,
         port,
         started: Instant::now(),
