@@ -26,7 +26,7 @@ impl SyncHttp for AndroidHttp {
             .jvm
             .attach_current_thread()
             .map_err(|e| format!("jni attach failed: {e}"))?;
-        let cls = JClass::from(self.bridge_class.as_obj());
+        let cls = <&JClass>::from(self.bridge_class.as_obj());
         let j_method = env.new_string(&req.method).map_err(|e| format!("jni method: {e}"))?;
         let j_url = env.new_string(&req.url).map_err(|e| format!("jni url: {e}"))?;
         let headers_json = serde_json::to_string(&req.headers).map_err(|e| e.to_string())?;
