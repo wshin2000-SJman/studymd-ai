@@ -36,3 +36,57 @@ export function previewDropLineY(blocks: PreviewBlock[], target: PreviewDropTarg
   const next = blocks[i + 1];
   return next ? (blocks[i].bottom + next.top) / 2 : blocks[i].bottom + 4;
 }
+
+/** A top-level preview element and its source offsets (missing when it has none). */
+export interface BlockSource<T> {
+  item: T;
+  start?: number;
+  end?: number;
+}
+
+/** Top-level elements grouped into drop blocks: each with its source offsets and its elements. */
+export interface BlockGroup<T> {
+  items: T[];
+  start: number;
+  end: number;
+}
+
+/**
+ * Groups the preview's top-level elements (in document order, the pin itself left out) into
+ * blocks. An element without offsets (e.g. the footnotes section) counts as part of the block
+ * before it, or of the first block when it comes first, so the line drawn while dragging and the
+ * place the marker lands always agree.
+ */
+export function groupPreviewBlocks<T>(list: BlockSource<T>[]): BlockGroup<T>[] {
+  const groups: BlockGroup<T>[] = [];
+  let leading: T[] = [];
+  for (const b of list) {
+    const positioned = typeof b.start === 'number' && typeof b.end === 'number' && Number.isFinite(b.start) && Number.isFinite(b.end);
+    if (positioned) {
+      groups.push({ items: [...leading, b.item], start: b.start as number, end: b.end as number });
+      leading = [];
+    } else if (groups.length) {
+      groups[groups.length - 1].items.push(b.item);
+    } else {
+      leading.push(b.item);
+    }
+  }
+  return groups;
+}
+
+/**
+ * `offset` in `shown` (the text the preview drew) moved to the same place in `current` (the
+ * editor's newer text), found by their common start and end. An offset inside the changed part
+ * goes to the end of the new part. Used when the split-view preview lags behind typing.
+ */
+export function mapOffset(shown: string, current: string, offset: number): number {
+  if (shown === current) return offset;
+  const max = Math.min(shown.length, current.length);
+  let pre = 0;
+  while (pre < max && shown.charCodeAt(pre) === current.charCodeAt(pre)) pre++;
+  let suf = 0;
+  while (suf < max - pre && shown.charCodeAt(shown.length - 1 - suf) === current.charCodeAt(current.length - 1 - suf)) suf++;
+  if (offset <= pre) return offset;
+  if (offset >= shown.length - suf) return offset + (current.length - shown.length);
+  return current.length - suf;
+}

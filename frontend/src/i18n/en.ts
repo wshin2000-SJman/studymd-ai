@@ -398,6 +398,7 @@ export const en: typeof ko = {
   dropSpotPlaceTitle: 'Mark a "drop spot" at the cursor. Clips will go here',
   dropSpotRemove: 'Move back to the end',
   dropSpotDragHint: 'Drag to move',
+  dropSpotBusy: "The drop spot can't be moved right now. Try again in a moment.",
   clipPart: 'Clip part',
   clipGuideStart: '① Click the line to start',
   clipGuideEnd: '② Click the line to end (click the same line again for just that line)',

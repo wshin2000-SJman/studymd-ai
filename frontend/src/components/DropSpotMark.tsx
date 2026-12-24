@@ -2,8 +2,11 @@ import React from 'react';
 import logo from '../assets/logo-192.png';
 import { useT } from '../i18n/useT.ts';
 import {
+  groupPreviewBlocks,
   previewDropLineY,
   previewDropOffset,
+  type BlockGroup,
+  type BlockSource,
   type PreviewBlock,
   type PreviewDropTarget,
 } from '../utils/previewDrop.ts';
@@ -31,17 +34,17 @@ function scrollParent(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
-/** The preview's top-level blocks with source offsets, in document order (rects are read on demand). */
-function topLevelBlocks(root: HTMLElement): { el: HTMLElement; start: number; end: number }[] {
-  const out: { el: HTMLElement; start: number; end: number }[] = [];
+/** The preview's top-level blocks in document order (rects are read on demand). Elements without
+ *  source offsets join a neighbouring block (groupPreviewBlocks); the pin itself is left out. */
+function topLevelBlocks(root: HTMLElement): BlockGroup<HTMLElement>[] {
+  const list: BlockSource<HTMLElement>[] = [];
   for (const child of Array.from(root.children)) {
-    if (!(child instanceof HTMLElement)) continue;
-    const start = Number(child.getAttribute('data-src-start'));
-    const end = Number(child.getAttribute('data-src-end'));
-    if (!child.hasAttribute('data-src-start') || !Number.isFinite(start) || !Number.isFinite(end)) continue;
-    out.push({ el: child, start, end });
+    if (!(child instanceof HTMLElement) || child.classList.contains('mtl-drop-spot')) continue;
+    const start = child.getAttribute('data-src-start');
+    const end = child.getAttribute('data-src-end');
+    list.push({ item: child, start: start === null ? undefined : Number(start), end: end === null ? undefined : Number(end) });
   }
-  return out;
+  return groupPreviewBlocks(list);
 }
 
 /** Starts a pointer drag of the preview pin; dropping over the preview calls `onMove`. */
@@ -59,13 +62,15 @@ function startDrag(pin: HTMLElement, down: React.PointerEvent, onMove: (target: 
   let dragging = false;
   let frame = 0;
   // Collected once (a big note has thousands of blocks); each move reads only a few rects.
-  let items: { el: HTMLElement; start: number; end: number }[] = [];
+  let items: BlockGroup<HTMLElement>[] = [];
   const indicator = document.createElement('div');
   indicator.className = 'mtl-drop-spot-indicator';
 
   const blockAt = (i: number): PreviewBlock => {
-    const r = items[i].el.getBoundingClientRect();
-    return { start: items[i].start, end: items[i].end, top: r.top, bottom: r.bottom };
+    const els = items[i].items;
+    const top = els[0].getBoundingClientRect().top;
+    const bottom = els[els.length - 1].getBoundingClientRect().bottom;
+    return { start: items[i].start, end: items[i].end, top, bottom };
   };
   const inside = (x: number, y: number) => {
     const box = (scroller ?? root).getBoundingClientRect();

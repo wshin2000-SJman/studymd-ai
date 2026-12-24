@@ -357,3 +357,13 @@ test('dropSpotLanding: an HTML block ending the note gets a blank line before th
   assert.equal(placed.indexOf(M), landing.offset + 2);
   assert.equal(dropSpotLanding('a\n\nb\n', 0).blankBefore, false);
 });
+
+test('markers inside $$ are kept as text: not found, not stripped, not removed', () => {
+  const md = `a\n\n$$\n${M}\n$$\n`;
+  assert.equal(findDropSpot(md), null);
+  assert.equal(stripDropSpots(md), md);
+  assert.deepEqual(removeDropSpotChanges(md), []);
+  // Placing a pin adds a new marker and leaves the one in the math block alone.
+  const placed = applyChanges(md, placeDropSpotChanges(md, 1));
+  assert.equal(placed, `a\n${M}\n\n$$\n${M}\n$$\n`);
+});

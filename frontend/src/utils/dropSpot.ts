@@ -1,7 +1,6 @@
 import {
   appendFootnoteDefinitions,
   computeFenceIds,
-  computeFenceMask,
   findBlockEnd,
   getNextFootnoteNumber,
   renumberAnswerFootnotes,
@@ -50,15 +49,37 @@ function joinSegs(segs: Seg[], nl: string): string {
   return segs.map((s, i) => (i < segs.length - 1 ? s.text + (s.brk || nl) : s.text)).join('');
 }
 
-/** First marker line outside code fences: offsets of the line (without its line break). */
+/**
+ * The one rule for which lines are marker lines, shared by insertion, the editor pin and the
+ * preview pin (`remarkDropSpot`): the marker alone on its line, indented at most 3 spaces (4+ is
+ * code or list content), and not inside a code fence or a `$$` math block.
+ */
+function markerLineFlags(segs: Seg[]): boolean[] {
+  const lines = segs.map((s) => s.text);
+  if (!lines.some((l) => l.includes('mtl-drop-spot'))) return lines.map(() => false);
+  const fenceIds = computeFenceIds(lines);
+  const mathIds = computeMathIds(lines, fenceIds);
+  return lines.map((l, i) => fenceIds[i] === -1 && mathIds[i] === -1 && isMarkerLine(l));
+}
+
+/** First marker line (see markerLineFlags): offsets of the line (without its line break). */
 export function findDropSpot(md: string): { from: number; to: number } | null {
   if (!md.includes('mtl-drop-spot')) return null;
   const segs = segments(md);
-  const mask = computeFenceMask(md);
+  const flags = markerLineFlags(segs);
   for (let i = 0; i < segs.length; i++) {
-    if (!mask[i] && isMarkerLine(segs[i].text)) return { from: segs[i].start, to: segs[i].start + segs[i].text.length };
+    if (flags[i]) return { from: segs[i].start, to: segs[i].start + segs[i].text.length };
   }
   return null;
+}
+
+/** 1-based line number of the first marker line, or null (for the preview's remarkDropSpot). */
+export function dropSpotLineNumber(md: string): number | null {
+  const spot = findDropSpot(md);
+  if (!spot) return null;
+  let line = 1;
+  for (let i = md.indexOf('\n'); i !== -1 && i < spot.from; i = md.indexOf('\n', i + 1)) line++;
+  return line;
 }
 
 export function hasDropSpot(md: string): boolean {
@@ -66,11 +87,12 @@ export function hasDropSpot(md: string): boolean {
 }
 
 function withoutMarkers(md: string): Seg[] {
-  const mask = computeFenceMask(md);
-  return segments(md).filter((s, i) => mask[i] || !isMarkerLine(s.text));
+  const segs = segments(md);
+  const flags = markerLineFlags(segs);
+  return segs.filter((_s, i) => !flags[i]);
 }
 
-/** Every marker line removed (fenced ones kept). For text sent to the AI. */
+/** Every marker line removed (see markerLineFlags; ones in code or math are kept). For text sent to the AI. */
 export function stripDropSpots(md: string): string {
   if (!md.includes('mtl-drop-spot')) return md;
   return joinSegs(withoutMarkers(md), eol(md));
@@ -270,7 +292,7 @@ function dropSpotSlot(lines: string[], idx: number): { line: number; above: bool
 
 interface DropSpotPlan {
   segs: Seg[];
-  /** Indexes into `segs` of the lines kept (every line but the old markers outside fences). */
+  /** Indexes into `segs` of the lines kept (every line but the old marker lines, see markerLineFlags). */
   kept: number[];
   /** Line (an index into `kept`) the new marker goes next to; -1 when no line is kept. */
   slot: { line: number; above: boolean; blankBefore?: boolean };
@@ -278,7 +300,7 @@ interface DropSpotPlan {
 
 function planDropSpot(md: string, cursor: number): DropSpotPlan {
   const segs = segments(md);
-  const mask = computeFenceMask(md);
+  const flags = markerLineFlags(segs);
   let idx = 0;
   for (let i = 0; i < segs.length; i++) {
     idx = i;
@@ -286,8 +308,8 @@ function planDropSpot(md: string, cursor: number): DropSpotPlan {
   }
   // The slot is found on the note without its old marker, so an old marker never ends a block early.
   const kept: number[] = [];
-  segs.forEach((s, i) => {
-    if (mask[i] || !isMarkerLine(s.text)) kept.push(i);
+  segs.forEach((_s, i) => {
+    if (!flags[i]) kept.push(i);
   });
   let keptIdx = kept.findIndex((i) => i >= idx);
   if (keptIdx === -1) keptIdx = kept.length - 1;
@@ -337,7 +359,7 @@ export function placeDropSpotAtTopChanges(md: string): TextChange[] {
   return diffChange(md, `${DROP_SPOT_MARK}${eol(md)}${stripDropSpots(md)}`);
 }
 
-/** Changes that remove every marker line outside fences. */
+/** Changes that remove every marker line (see markerLineFlags). */
 export function removeDropSpotChanges(md: string): TextChange[] {
   return diffChange(md, stripDropSpots(md));
 }

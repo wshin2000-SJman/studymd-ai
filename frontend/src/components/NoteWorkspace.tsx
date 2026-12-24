@@ -49,7 +49,7 @@ import {
   removeDropSpotChanges,
   type TextChange,
 } from '../utils/dropSpot';
-import type { PreviewDropTarget } from '../utils/previewDrop';
+import { mapOffset, type PreviewDropTarget } from '../utils/previewDrop';
 import { selectionToSourceRange } from '../utils/selectionSource';
 import { ErrorBoundary } from './ErrorBoundary';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
@@ -589,27 +589,32 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     [onChangeContent, onNotify]
   );
 
-  // Preview pin: dropped places are source offsets into the text the preview shows, so a drop is
-  // ignored while the (debounced) preview still lags behind the editor. Stable callbacks (sameRender).
+  // Preview pin. Stable callbacks (sameRender). Dropped places are source offsets into the text
+  // the preview drew; when the (debounced, split view) preview lags behind typing, they are moved to
+  // the same place in the newer text. While the editor is locked nothing is written.
   const previewContentRef = useRef(previewContent);
   previewContentRef.current = previewContent;
   const editLockedRef = useRef(editLocked);
   editLockedRef.current = editLocked;
   const applyDropSpotEdit = useCallback(
     (changesFor: (md: string) => TextChange[]) => {
+      if (editLockedRef.current) {
+        onNotify?.(t().dropSpotBusy);
+        return;
+      }
       const md = contentRef.current;
-      if (editLockedRef.current) return;
       const changes = changesFor(md);
       if (!changes.length) return;
       onChangeContent(applyChanges(md, changes));
     },
-    [onChangeContent]
+    [onChangeContent, onNotify]
   );
   const moveDropSpot = useCallback(
     (target: PreviewDropTarget) => {
-      if (previewContentRef.current !== contentRef.current) return;
       applyDropSpotEdit((md) =>
-        target.kind === 'top' ? placeDropSpotAtTopChanges(md) : placeDropSpotChanges(md, target.offset)
+        target.kind === 'top'
+          ? placeDropSpotAtTopChanges(md)
+          : placeDropSpotChanges(md, mapOffset(previewContentRef.current, md, target.offset))
       );
     },
     [applyDropSpotEdit]

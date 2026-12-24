@@ -22,6 +22,7 @@ import { useLang, useT } from '../i18n/useT.ts';
 import { remarkPluginsFor } from '../utils/remarkPlugins';
 import { DropSpotMark } from './DropSpotMark';
 import { hasDropSpot } from '../utils/dropSpot';
+import rehypeTopSourcePositions, { rehypeRecordTopPositions } from '../utils/rehypeTopSourcePositions';
 import type { PreviewDropTarget } from '../utils/previewDrop';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
@@ -337,7 +338,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     onResetDropSpot,
   }) => {
     // Once per shown text (not per keystroke: the preview only redraws when `content` changes).
-    const hasMarker = useMemo(() => showVirtualDropSpot && hasDropSpot(content), [content, showVirtualDropSpot]);
+    const contentHasMarker = useMemo(() => hasDropSpot(content), [content]);
     const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
     // Bumped when an add-on finishes loading, so the note renders again with it.
     const [extrasLoaded, setExtrasLoaded] = useState(0);
@@ -369,12 +370,15 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
 
     const rehypePlugins = useMemo<RehypePlugins>(() => {
       const list = [...BASE_REHYPE_PLUGINS];
+      // Offsets on every top-level block (KaTeX ones too), for dropping the preview pin.
+      if (sourcePositions) list.push(rehypeRecordTopPositions);
       if (needs.math && mathPlugin) list.push(mathPlugin);
       if (needs.code && codePlugin) list.push(codePlugin);
+      if (sourcePositions) list.push(rehypeTopSourcePositions);
       return list;
       // extrasLoaded: re-read the module-level plugins after one finishes loading.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [needs.math, needs.code, extrasLoaded]);
+    }, [needs.math, needs.code, extrasLoaded, sourcePositions]);
 
     // Heading ids come from the same TOC list the sidebar uses (looked up by
     // source line), so clicking a TOC entry always finds its heading.
@@ -695,7 +699,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
         <ReactMarkdown remarkPlugins={remarkPluginsFor(wikiLinks ? wikiPlugin : null)} rehypePlugins={rehypePlugins} components={components}>
           {content}
         </ReactMarkdown>
-        {showVirtualDropSpot && !hasMarker && <DropSpotMark virtual onMove={moveDrop} />}
+        {showVirtualDropSpot && !contentHasMarker && <DropSpotMark virtual onMove={moveDrop} />}
       </>
     );
   },

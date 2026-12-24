@@ -85,3 +85,22 @@ test('dropSpotField: typing at the end keeps the virtual pin at the end', () => 
   state = state.update({ changes: { from: 1, insert: 'bc' } }).state;
   assert.deepEqual(pins(state), [{ from: 3, to: 3, virtual: true }]);
 });
+
+test('dropSpotField: a marker inside $$ or indented 4 spaces does not count (same rule as insertion)', () => {
+  const math = `$$\n${M}\n$$\n`;
+  assert.deepEqual(pins(make(math)), [{ from: math.length, to: math.length, virtual: true }]);
+  const indented = `- a\n\n    ${M}\n`;
+  assert.deepEqual(pins(make(indented)), [{ from: indented.length, to: indented.length, virtual: true }]);
+  // A real marker after the math block is the one shown.
+  const both = `$$\n${M}\n$$\n\n${M}\n`;
+  const at = both.lastIndexOf(M);
+  assert.deepEqual(pins(make(both)), [{ from: at, to: at + M.length, virtual: false }]);
+});
+
+test('dropSpotField: closing a $$ block around the marker turns the pin virtual', () => {
+  let state = make(`${M}\n`);
+  assert.equal(pins(state)[0].virtual, false);
+  state = state.update({ changes: { from: 0, insert: '$$\n' } }).state;
+  state = state.update({ changes: { from: state.doc.length, insert: '$$\n' } }).state;
+  assert.equal(pins(state)[0].virtual, true);
+});

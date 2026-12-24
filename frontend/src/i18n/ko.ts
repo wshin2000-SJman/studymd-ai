@@ -396,6 +396,7 @@ export const ko = {
   dropSpotPlaceTitle: '커서 위치에 "넣을 자리"를 표시해요. 스크랩이 여기에 들어가요',
   dropSpotRemove: '맨 끝으로 되돌리기',
   dropSpotDragHint: '끌어서 옮길 수 있어요',
+  dropSpotBusy: '지금은 넣을 자리를 옮길 수 없어요. 잠시 뒤 다시 해 보세요.',
   clipPart: '부분 스크랩',
   clipGuideStart: '① 시작할 줄을 누르세요',
   clipGuideEnd: '② 끝낼 줄을 누르세요 (같은 줄을 다시 누르면 그 줄만)',

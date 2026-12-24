@@ -1,25 +1,33 @@
-import { DROP_SPOT_MARK } from './dropSpot.ts';
+import { DROP_SPOT_MARK, dropSpotLineNumber } from './dropSpot.ts';
 
 interface MdNode {
   type: string;
   value?: string;
   children?: MdNode[];
   data?: Record<string, unknown>;
+  position?: { start?: { line?: number } };
 }
 
 const BLOCK_CONTAINERS = new Set(['root', 'listItem']);
 
 /**
- * Turns the first lone `<!-- mtl-drop-spot -->` block-level html node into a div the preview
- * draws as the drop spot. Inline html inside a paragraph is left alone, and so is every marker
- * after the first (the editor only draws the first one too).
+ * Turns a lone `<!-- mtl-drop-spot -->` block-level html node into a div the preview draws as the
+ * drop spot. Only one node is converted: with the note's text at hand, the one on the line
+ * `findDropSpot` picks (the rule insertion and the editor use, so they never disagree: a marker
+ * inside `$$` or indented 4+ spaces is not one); without it, the first. Inline html inside a
+ * paragraph is left alone.
  */
-function walk(node: MdNode, state: { done: boolean }): void {
+function walk(node: MdNode, state: { done: boolean; line: number | null | undefined }): void {
   if (!node.children) return;
   const blockParent = BLOCK_CONTAINERS.has(node.type);
   for (const child of node.children) {
     if (state.done) return;
-    if (blockParent && child.type === 'html' && child.value?.trim() === DROP_SPOT_MARK) {
+    if (
+      blockParent &&
+      child.type === 'html' &&
+      child.value?.trim() === DROP_SPOT_MARK &&
+      (state.line === undefined || child.position?.start?.line === state.line)
+    ) {
       child.type = 'mtlDropSpot';
       child.value = undefined;
       child.children = [];
@@ -32,5 +40,10 @@ function walk(node: MdNode, state: { done: boolean }): void {
 }
 
 export default function remarkDropSpot() {
-  return (tree: MdNode) => walk(tree, { done: false });
+  return (tree: MdNode, file?: { value?: unknown }) => {
+    const text = typeof file?.value === 'string' ? file.value : null;
+    const line = text === null ? undefined : dropSpotLineNumber(text);
+    if (line === null) return;
+    walk(tree, { done: false, line });
+  };
 }

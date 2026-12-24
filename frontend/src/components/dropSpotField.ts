@@ -1,7 +1,6 @@
 import { EditorState, StateField, type Transaction } from '@codemirror/state';
 import { Decoration, EditorView, type DecorationSet, type WidgetType } from '@codemirror/view';
-import { ensureSyntaxTree } from '@codemirror/language';
-import { isMarkerLine } from '../utils/dropSpot.ts';
+import { findDropSpot } from '../utils/dropSpot.ts';
 
 /**
  * The editor's drop pin as a state field, without any DOM (so node tests can run it). The widget
@@ -11,41 +10,30 @@ export type DropSpotWidgetFactory = (virtual: boolean) => WidgetType;
 
 const FENCE_LINE_RE = /^\s*(```|~~~)/;
 
-function insideCode(state: EditorState, pos: number): boolean {
-  const tree = ensureSyntaxTree(state, pos, 50);
-  if (!tree) return false;
-  for (let n: { name: string; parent: unknown } | null = tree.resolveInner(pos, 1); n; ) {
-    if (n.name === 'FencedCode' || n.name === 'CodeBlock') return true;
-    n = n.parent as typeof n;
-  }
-  return false;
-}
-
 /**
- * Whole-document scan; runs only when the cheap check in `needsRebuild` says it matters. With no
- * marker line, a virtual pin is drawn after the last line (a widget, not a replace: the text is
+ * Whole-document scan; runs only when the cheap check in `needsRebuild` says it matters. The
+ * marker line is the one `findDropSpot` picks (the same rule as insertion and the preview). With
+ * none, a virtual pin is drawn after the last line (a widget, not a replace: the text is
  * untouched). A read-only note shows no pin.
  */
 function build(state: EditorState, makeWidget: DropSpotWidgetFactory): DecorationSet {
   if (state.readOnly) return Decoration.none;
   const doc = state.doc;
-  for (let ln = 1; ln <= doc.lines; ln++) {
-    const line = doc.line(ln);
-    if (!line.text.includes('mtl-drop-spot') || !isMarkerLine(line.text)) continue;
-    if (insideCode(state, line.from)) continue;
-    // Only the first marker outside a code fence counts.
-    return Decoration.set([Decoration.replace({ widget: makeWidget(false), block: true }).range(line.from, line.to)]);
+  const spot = findDropSpot(doc.toString());
+  if (spot) {
+    return Decoration.set([Decoration.replace({ widget: makeWidget(false), block: true }).range(spot.from, spot.to)]);
   }
   return Decoration.set([Decoration.widget({ widget: makeWidget(true), block: true, side: 1 }).range(doc.length)]);
 }
 
+/** A marker, a fence line or a `$$` line: these can change which line is the marker. */
 function touches(text: string): boolean {
-  return text.includes('mtl-drop-spot') || text.split(/\r?\n/).some((l) => FENCE_LINE_RE.test(l));
+  return text.includes('mtl-drop-spot') || text.includes('$$') || text.split(/\r?\n/).some((l) => FENCE_LINE_RE.test(l));
 }
 
 /**
- * Rebuild only when an edit (old or new side, widened to whole lines) touches a marker or a
- * fence line. Ordinary typing just maps the existing decoration, so a big note is not rescanned.
+ * Rebuild only when an edit (old or new side, widened to whole lines) touches a marker, a fence
+ * line or a `$$` line. Ordinary typing just maps the existing decoration, so a big note is not rescanned.
  */
 function needsRebuild(tr: Transaction): boolean {
   let hit = false;
