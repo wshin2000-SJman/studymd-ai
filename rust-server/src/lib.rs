@@ -22,6 +22,8 @@ mod htmlview;
 mod drafts;
 mod trash;
 mod notes;
+#[cfg(all(feature = "mobile", target_os = "android"))]
+mod android;
 #[cfg(feature = "mobile")]
 pub mod inbox;
 #[cfg(feature = "mobile")]

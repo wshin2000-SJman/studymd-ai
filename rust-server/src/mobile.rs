@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::ConfigManager;
@@ -112,6 +112,75 @@ pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
     Ok(MobileHandle { port, state })
 }
 
+/// The one running phone server of this process, with the runtime that drives it.
+struct Running {
+    /// Kept alive for as long as the process lives: the server stops when it drops.
+    _runtime: tokio::runtime::Runtime,
+    handle: MobileHandle,
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts the server once per process on a runtime of its own (Kotlin has none). A second call
+/// returns the running port with a fresh launch code. Blocks until the port is open.
+pub fn start(dirs: MobileDirs) -> Result<(u16, String), String> {
+    let mut slot = running();
+    if let Some(r) = slot.as_ref() {
+        return Ok((r.handle.port, r.handle.new_launch_code()));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("mtl-server")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("could not start the runtime: {e}"))?;
+    let handle = runtime.block_on(run_mobile(dirs))?;
+    let out = (handle.port, handle.new_launch_code());
+    *slot = Some(Running { _runtime: runtime, handle });
+    Ok(out)
+}
+
+/// A fresh launch code, or "" when the server is not started.
+pub fn launch_code() -> String {
+    running().as_ref().map(|r| r.handle.new_launch_code()).unwrap_or_default()
+}
+
+fn notes_root() -> Result<PathBuf, String> {
+    let guard = running();
+    let r = guard.as_ref().ok_or_else(|| "the server is not started".to_string())?;
+    Ok(PathBuf::from(r.handle.state.config.load().notes_dir))
+}
+
+/// Copies a file into the inbox of the current library; returns the library-relative path.
+pub fn import_file_now(src: &str, wanted_name: &str) -> Result<String, String> {
+    crate::inbox::import_file(&notes_root()?, std::path::Path::new(src), wanted_name)
+}
+
+/// Saves shared text as a new note in the current library; returns the library-relative path.
+pub fn import_text_now(title: &str, text: &str) -> Result<String, String> {
+    crate::inbox::import_text(&notes_root()?, title, text)
+}
+
+/// JSON for `NativeServer.start`: `{"port":n,"code":"…"}` or `{"error":"…"}`.
+pub fn start_result_json(r: Result<(u16, String), String>) -> String {
+    match r {
+        Ok((port, code)) => serde_json::json!({ "port": port, "code": code }).to_string(),
+        Err(error) => serde_json::json!({ "error": error }).to_string(),
+    }
+}
+
+/// JSON for the import calls: `{"path":"…"}` or `{"error":"…"}`.
+pub fn path_result_json(r: Result<String, String>) -> String {
+    match r {
+        Ok(path) => serde_json::json!({ "path": path }).to_string(),
+        Err(error) => serde_json::json!({ "error": error }).to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +208,40 @@ mod tests {
 
     fn dirs(t: &TmpDir, fallback: bool) -> MobileDirs {
         MobileDirs { data_dir: t.0.join("phone-data"), notes_dir: t.0.join("phone-notes"), notes_fallback: fallback }
+    }
+
+    #[test]
+    fn start_result_json_ok() {
+        let v: serde_json::Value = serde_json::from_str(&start_result_json(Ok((4242, "abc".into())))).unwrap();
+        assert_eq!(v["port"], 4242);
+        assert_eq!(v["code"], "abc");
+        assert!(v.get("error").is_none());
+    }
+
+    #[test]
+    fn start_result_json_error() {
+        let v: serde_json::Value = serde_json::from_str(&start_result_json(Err("bad \"x\"".into()))).unwrap();
+        assert_eq!(v["error"], "bad \"x\"");
+        assert!(v.get("port").is_none());
+        let p: serde_json::Value = serde_json::from_str(&path_result_json(Ok("받은 파일/a.md".into()))).unwrap();
+        assert_eq!(p["path"], "받은 파일/a.md");
+        let e: serde_json::Value = serde_json::from_str(&path_result_json(Err("no".into()))).unwrap();
+        assert_eq!(e["error"], "no");
+    }
+
+    #[test]
+    fn start_twice_returns_same_port() {
+        let t = TmpDir::new();
+        assert_eq!(launch_code(), "", "no code before the start");
+        assert!(import_text_now("t", "x").is_err(), "no import before the start");
+        let (port, code) = start(dirs(&t, false)).unwrap();
+        let (port2, code2) = start(dirs(&t, false)).unwrap();
+        assert_ne!(port, 0);
+        assert_eq!(port, port2);
+        assert_ne!(code, code2, "a second start gives a fresh code");
+        assert_ne!(launch_code(), "");
+        let path = import_text_now("공유", "본문").unwrap();
+        assert!(t.0.join("phone-notes").join(&path).is_file(), "{path}");
     }
 
     #[tokio::test]

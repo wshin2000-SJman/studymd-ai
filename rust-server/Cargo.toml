@@ -9,7 +9,7 @@ publish = false
 [lib]
 name = "my_tiny_library"
 path = "src/lib.rs"
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "MyTinyLibrary"
@@ -45,6 +45,10 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"], 
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 # Already in the build through rustls (no new code): ed25519 check of the plugin index.
 ring = { version = "=0.17.14", optional = true }
+
+# JNI entry point of the Android app (approved: docs/security/2026-12-24-android-reader-deps.md).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "=0.21.1", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
