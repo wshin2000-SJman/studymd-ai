@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileText, Folder, RotateCcw, Trash2, X } from 'lucide-react';
+import { FileText, Folder, Globe, RotateCcw, Trash2, X } from 'lucide-react';
+import { isHtmlPath } from '../utils/htmlView';
 import { deleteTrashItem, emptyTrash, listTrash, restoreTrashItem } from '../api/client';
 import type { TrashItem } from '../types';
 import { useT } from '../i18n/useT.ts';
@@ -133,6 +134,8 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
             >
               {item.kind === 'folder' ? (
                 <Folder className="h-4 w-4 shrink-0 text-amber-300" />
+              ) : isHtmlPath(item.original_path) ? (
+                <Globe className="h-4 w-4 shrink-0 text-slate-400" />
               ) : (
                 <FileText className="h-4 w-4 shrink-0 text-slate-400" />
               )}

@@ -109,7 +109,6 @@ import { lazyWithRetry } from './utils/lazyWithRetry';
 import { voiceSettingsOrDefault } from './utils/voiceSettings';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
 import { isHtmlPath } from './utils/htmlView';
-import HtmlViewer from './components/HtmlViewer';
 import { useT, useLang } from './i18n/useT';
 import { getLang, setLang, t } from './i18n/index';
 import logo192 from './assets/logo-192.png';
@@ -132,6 +131,7 @@ const SettingsModal = lazyWithRetry(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 );
 const GraphModal = lazyWithRetry(() => import('./components/GraphModal'));
+const HtmlViewer = lazyWithRetry(() => import('./components/HtmlViewer'));
 
 /** Shown when settings can't be loaded, so the settings window still opens. */
 const FALLBACK_SETTINGS: AppSettings = {
@@ -1255,15 +1255,31 @@ export default function App() {
         setMobileTab('note');
         return true;
       }
-      if ((await saveBeforeLeave()) === 'stay') return false;
-      loadAbortRef.current?.abort();
-      if (activeNotePathRef.current) clearActiveNote();
-      htmlPathRef.current = path;
-      setHtmlPath(path);
-      setMobileTab('note');
-      return true;
+      const session = sessionRef.current;
+      // The same protection as switching notes (switchNote): keep saving while typing goes on,
+      // stay when text would be lost, and give up when another note or file was opened
+      // meanwhile (its load aborts ours through loadAbortRef). There is nothing to fetch.
+      const ok = await switchNote({
+        save: saveBeforeLeave,
+        fetch: async () => {
+          loadAbortRef.current?.abort();
+          const controller = new AbortController();
+          loadAbortRef.current = controller;
+          return { data: path, signal: controller.signal };
+        },
+        isSameNote: () => sessionRef.current === session,
+        hasUnsavedEdits,
+        currentText: () => contentRef.current,
+        show: (p: string) => {
+          if (activeNotePathRef.current) clearActiveNote();
+          htmlPathRef.current = p;
+          setHtmlPath(p);
+        },
+      });
+      if (ok) setMobileTab('note');
+      return ok;
     },
-    [clearActiveNote, saveBeforeLeave]
+    [clearActiveNote, hasUnsavedEdits, saveBeforeLeave]
   );
 
   const handleSelectNote = useCallback(
@@ -2265,7 +2281,7 @@ export default function App() {
           <ErrorBoundary
             name="workspace"
             fallback={(reset, error) => panelFallback(reset, error, tr.panelTextKept)}
-            resetKey={activeNotePath}
+            resetKey={activeNotePath ?? `html:${htmlPath ?? ''}`}
             onError={retryEditorLoad}
           >
             <TestCrash panel="workspace" />
@@ -2276,7 +2292,9 @@ export default function App() {
                   <span className="shrink-0 text-[11px] text-slate-500">{tr.htmlReadOnly}</span>
                 </header>
                 <div className="relative min-h-0 flex-1">
-                  <HtmlViewer key={htmlPath} path={htmlPath} />
+                  <Suspense fallback={null}>
+                    <HtmlViewer key={htmlPath} path={htmlPath} />
+                  </Suspense>
                 </div>
               </section>
             ) : (

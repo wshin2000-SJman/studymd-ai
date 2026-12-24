@@ -35,3 +35,11 @@ test('links that leave the notes, are not notes, or are missing give null', () =
   assert.equal(resolveNoteLink('missing.md', 'a.md', notes), null);
   assert.equal(resolveNoteLink('#only', 'a.md', notes), null);
 });
+
+test('noteLinkTarget gives the path before the note check', async () => {
+  const { noteLinkTarget } = await import('../src/utils/noteLink.ts');
+  assert.equal(noteLinkTarget('page.html#x', 'a/b.md'), 'a/page.html');
+  assert.equal(noteLinkTarget('note', 'a/b.md'), 'a/note.md');
+  assert.equal(noteLinkTarget('../../x', 'a/b.md'), null);
+  assert.equal(noteLinkTarget('', null), null);
+});

@@ -20,11 +20,11 @@ export function isNoteHref(href: string | undefined | null): href is string {
 const keyOf = (p: string) => p.normalize('NFC').toLowerCase();
 
 /**
- * The note `href` points to, seen from the note at `fromPath` (a leading `/` means the notes
- * root). `#part` and `?query` are dropped, `%20` decoded, `.md` added when there is no extension.
- * Exact match first, then case- and NFC-insensitive. Null if it leaves the notes or no note matches.
+ * The notes-folder path `href` points to, seen from the note at `fromPath` (a leading `/` means
+ * the notes root): `#part` and `?query` dropped, `%20` decoded, `.md` added when there is no
+ * extension. Null if it leaves the notes folder or is empty. Does not check that a file exists.
  */
-export function resolveNoteLink(href: string, fromPath: string | null, notePaths: readonly string[]): string | null {
+export function noteLinkTarget(href: string, fromPath: string | null): string | null {
   let raw = href.trim().split('#')[0].split('?')[0];
   try {
     raw = decodeURIComponent(raw);
@@ -49,8 +49,23 @@ export function resolveNoteLink(href: string, fromPath: string | null, notePaths
   let path = parts.join('/');
   const last = parts[parts.length - 1];
   if (!/\.[^./]+$/.test(last)) path += '.md';
-  if (!/\.md$/i.test(path)) return null; // not a note (an image, a PDF, …)
-  if (notePaths.includes(path)) return path;
+  return path;
+}
+
+/** `path` itself if listed, else the listed path equal to it ignoring case and NFC. */
+export function findPath(path: string, paths: readonly string[]): string | null {
+  if (paths.includes(path)) return path;
   const key = keyOf(path);
-  return notePaths.find((p) => keyOf(p) === key) ?? null;
+  return paths.find((p) => keyOf(p) === key) ?? null;
+}
+
+/**
+ * The note `href` points to, seen from the note at `fromPath` (see `noteLinkTarget`).
+ * Exact match first, then case- and NFC-insensitive. Null if it leaves the notes or no note matches.
+ */
+export function resolveNoteLink(href: string, fromPath: string | null, notePaths: readonly string[]): string | null {
+  const path = noteLinkTarget(href, fromPath);
+  if (!path) return null;
+  if (!/\.md$/i.test(path)) return null; // not a note (an image, a PDF, …)
+  return findPath(path, notePaths);
 }

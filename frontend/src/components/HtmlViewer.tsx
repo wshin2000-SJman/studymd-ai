@@ -131,13 +131,18 @@ export default function HtmlViewer({ path, fit = false }: Props) {
   }, [state]);
 
   const openAgain = useCallback(() => setAttempt((n) => n + 1), []);
+  // Phone (fit): the phone's 44 px buttons (mobile.css is loaded there); desktop: small ones.
+  const actionBtn = fit
+    ? 'mtl-mobile__btn mtl-mobile__btn--wide mt-2'
+    : 'mt-2 rounded border border-slate-500/50 px-3 py-1.5';
+  const closeBtn = fit ? 'mtl-mobile__btn shrink-0' : 'shrink-0 px-2 py-1';
 
   return (
     <div className="flex h-full w-full min-h-0 flex-col" data-testid="html-viewer">
       {netNote ? (
         <div className="flex items-center justify-between gap-2 bg-slate-500/15 px-3 py-1.5 text-xs" data-testid="html-net-note">
           <span>{m.htmlNetNote}</span>
-          <button type="button" className="shrink-0 px-2 py-1" aria-label={m.mobileClose} onClick={() => setNetNote(false)}>
+          <button type="button" className={closeBtn} aria-label={m.mobileClose} onClick={() => setNetNote(false)}>
             ✕
           </button>
         </div>
@@ -148,14 +153,14 @@ export default function HtmlViewer({ path, fit = false }: Props) {
         ) : state.kind === 'error' ? (
           <div className="p-4 text-sm">
             <p>{m.htmlLoadFailed(state.message)}</p>
-            <button type="button" className="mt-2 rounded border border-slate-500/50 px-3 py-1.5" onClick={openAgain}>
+            <button type="button" className={actionBtn} onClick={openAgain}>
               {m.htmlOpenAgain}
             </button>
           </div>
         ) : state.kind === 'blocked' ? (
           <div className="p-4 text-sm" role="alert" data-testid="html-blocked">
             <p>{m.htmlNavBlocked}</p>
-            <button type="button" className="mt-2 rounded border border-slate-500/50 px-3 py-1.5" onClick={openAgain}>
+            <button type="button" className={actionBtn} onClick={openAgain}>
               {m.htmlOpenAgain}
             </button>
           </div>
@@ -245,14 +250,15 @@ function FittedFrame({
           </div>
         ) : null}
       </div>
-      <div className="flex shrink-0 justify-end gap-1 p-1 text-sm">
-        <button type="button" className="min-h-[40px] min-w-[44px] rounded border border-slate-500/40" aria-label={m.htmlZoomOut} onClick={() => setScale((s) => Math.max(0.2, s / 1.25))}>
+      {/* Only used on the phone (fit), so the phone's 44 px button class applies. */}
+      <div className="flex shrink-0 justify-end gap-1 p-1">
+        <button type="button" className="mtl-mobile__btn border border-slate-500/40" aria-label={m.htmlZoomOut} onClick={() => setScale((s) => Math.max(0.2, s / 1.25))}>
           −
         </button>
-        <button type="button" className="min-h-[40px] rounded border border-slate-500/40 px-3" onClick={() => setScale(fitted)}>
+        <button type="button" className="mtl-mobile__btn border border-slate-500/40" onClick={() => setScale(fitted)}>
           {m.htmlZoomFit}
         </button>
-        <button type="button" className="min-h-[40px] min-w-[44px] rounded border border-slate-500/40" aria-label={m.htmlZoomIn} onClick={() => setScale((s) => Math.min(3, s * 1.25))}>
+        <button type="button" className="mtl-mobile__btn border border-slate-500/40" aria-label={m.htmlZoomIn} onClick={() => setScale((s) => Math.min(3, s * 1.25))}>
           +
         </button>
       </div>

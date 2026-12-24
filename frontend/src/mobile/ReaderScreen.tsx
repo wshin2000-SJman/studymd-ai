@@ -15,7 +15,7 @@ import {
 import { RichMarkdown } from '../components/RichMarkdown.tsx';
 import HtmlViewer from '../components/HtmlViewer.tsx';
 import { toEditorText } from '../utils/noteSafety.ts';
-import { resolveNoteLink } from '../utils/noteLink.ts';
+import { resolveReaderLink } from './readerLink.ts';
 import { parseWikiTarget, resolveWikiTarget } from '../utils/wikiLink.ts';
 import { useLinksFeature } from '../utils/linksFeature.ts';
 import type { NoteSummary } from '../types.ts';
@@ -58,6 +58,8 @@ export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
   const saveTimer = useRef<number | null>(null);
   const restored = useRef(false);
   const touched = useRef(false);
+  /** Set when the restore itself moves the page: that scroll event saves nothing. */
+  const restoreScroll = useRef(false);
   const goRef = useRef(go);
   goRef.current = go;
 
@@ -106,7 +108,10 @@ export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
     const apply = () => {
       const el = scrollRef.current;
       if (!el || touched.current) return;
-      el.scrollTop = scrollTopFor(target, el.scrollHeight, el.clientHeight);
+      const top = scrollTopFor(target, el.scrollHeight, el.clientHeight);
+      if (top === el.scrollTop) return; // no scroll event would come
+      restoreScroll.current = true;
+      el.scrollTop = top;
     };
     const raf = requestAnimationFrame(apply);
     const late = window.setTimeout(apply, 500);
@@ -133,11 +138,17 @@ export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
     const el = scrollRef.current;
     if (!el) return;
     fractionRef.current = scrollFraction(el.scrollTop, el.scrollHeight, el.clientHeight);
+    if (restoreScroll.current) {
+      // Our own restore: the position on the server is already this one.
+      restoreScroll.current = false;
+      return;
+    }
     if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(save, SAVE_AFTER_MS);
   }, [save]);
   const onTouch = useCallback(() => {
     touched.current = true;
+    restoreScroll.current = false;
   }, []);
 
   // Links: the file list is read once, on the first link tap.
@@ -175,9 +186,9 @@ export default function ReaderScreen({ path, fileKind, go, onBack }: Props) {
     (href: string) => {
       void fileList()
         .then((notes) => {
-          const found = resolveNoteLink(href, path, notes.map((n) => n.path));
-          const note = found ? notes.find((n) => n.path === found) : undefined;
-          if (found) goRef.current({ kind: 'reader', path: found, fileKind: kindOf(note?.kind, found) });
+          // Notes as on the desktop; html opens the html reader, pdf the shell's viewer (go()).
+          const found = resolveReaderLink(href, path, notes);
+          if (found) goRef.current({ kind: 'reader', path: found.path, fileKind: found.kind });
           else showMessage(m.noteLinkNotFound(href));
         })
         .catch((err) => showMessage(m.mobileLoadFailed((err as Error).message)));
