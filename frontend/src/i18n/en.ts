@@ -577,4 +577,6 @@ export const en: typeof ko = {
   editToolHeading: 'Change heading level',
   editToolUndo: 'Undo',
   editToolRedo: 'Redo',
+  editLeftKeptDraft: 'The unsaved text is kept. It will be offered when you open this note for editing again.',
+  editTypedWhileLeaving: 'The text changed while saving. It will be saved shortly; tap back again.',
 };

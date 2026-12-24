@@ -216,6 +216,39 @@ def main():
         page.wait_for_selector('[data-testid="reader"]')
         home()
 
+        # 4b. A save that landed but got no answer (the client gave up): the next save adopts
+        #     it instead of showing a false conflict sheet.
+        state = {"held": 0}
+
+        def drop_answer(route):
+            if route.request.method != "PUT" or state["held"] >= 1:
+                route.continue_()
+                return
+            state["held"] += 1
+            route.fetch()  # the server writes the file ...
+            route.abort()  # ... but the page never hears back (status 0)
+
+        page.route(lambda url: "/api/note?path=landed.md" in url, drop_answer)
+        open_editor("landed.md")
+        type_at_end(" one")
+        pump(lambda: read("landed.md") == b"base one", 6, "unanswered save reached the disk")
+        pump(lambda: page.locator('[data-testid="edit-message"]').count() > 0, 6, "save failure message")
+        type_at_end(" two")
+        pump(lambda: read("landed.md") == b"base one two", 10, "next save after the unanswered one")
+        assert page.locator('[data-testid="conflict-sheet"]').count() == 0, "false conflict sheet"
+        page.unroute(lambda url: "/api/note?path=landed.md" in url)
+        ok("unanswered save that landed is adopted: next save goes through, no conflict sheet")
+
+        # 4c. The shell opens a file while the editor has unsaved text: saved first, then opened.
+        type_at_end(" three")
+        page.evaluate("window.mtlOpen('tools.md')")
+        page.wait_for_selector('[data-testid="reader"]')
+        pump(lambda: page.locator(".mtl-mobile__title").first.inner_text() == "tools.md", 5, "tools.md opened")
+        assert read("landed.md") == b"base one two three", read("landed.md")
+        assert page.locator('[data-testid="edit-screen"]').count() == 0
+        ok("mtlOpen while editing saves the text first, then opens the file")
+        home()
+
         # 5. File actions.
         page.locator('[data-testid="library-add"]').click()
         page.locator('[data-testid="action-new-folder"]').click()

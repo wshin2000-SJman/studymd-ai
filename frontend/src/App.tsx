@@ -828,6 +828,7 @@ export default function App() {
    * choice throws away is kept first ("Overwrite": the server keeps the disk version;
    * "Reload": the editor text goes to the note's history; "Keep both": a new note).
    */
+  // Phone copy in mobile/EditScreen.tsx (handleConflict, save): change both together.
   const handleConflict = useCallback(
     async (failedPath: string, session: number): Promise<SaveResult> => {
       setBlocked(failedPath);
@@ -877,6 +878,7 @@ export default function App() {
    * 'saved': the note on disk now matches what was sent. 'skipped': nothing to
    * save, or the open note changed before this save's turn. 'failed': tried and failed.
    */
+  // Phone copy in mobile/EditScreen.tsx (save, adoptIfLanded): change both together.
   const handleSaveNote = useCallback(
     async (overrideContent?: string, options: SaveOptions = {}): Promise<SaveResult> => {
       if (!activeNotePathRef.current) return 'skipped';

@@ -40,6 +40,7 @@ import {
   toEditorText,
 } from '../utils/noteSafety.ts';
 import type { SaveResult } from '../utils/saveQueue.ts';
+import { adoptLandedSave, type UnansweredSave } from '../utils/noteSwitch.ts';
 import {
   askAgainWhenOpened,
   draftStores,
@@ -51,6 +52,7 @@ import {
   removeDraft,
 } from './noteStore.ts';
 import RecoveryPrompt from './RecoveryPrompt.tsx';
+import type { Screen } from './nav.ts';
 import { cycleHeading, toggleBold, toggleList, type Edit, type Sel } from './editToolbar.ts';
 
 /** Autosave this long after typing stops. */
@@ -62,10 +64,10 @@ type Status = 'idle' | 'saving' | 'saved' | 'unsaved';
 
 interface Props {
   path: string;
-  /** Installs the "leave" check the back button runs (null removes it). */
-  setLeaveGuard: (guard: (() => boolean) | null) => void;
-  /** Leaves the screen (after the text is safe). */
-  onLeave: () => void;
+  /** Installs the "leave" check the back button runs (null removes it). `next`: open that instead. */
+  setLeaveGuard: (guard: ((next?: Screen) => boolean) | null) => void;
+  /** Leaves the screen (after the text is safe), then opens `next` if given. */
+  onLeave: (next?: Screen) => void;
   /** The note now lives at another path (saved as a new note after it vanished). */
   onReplacePath: (path: string) => void;
   notify: (text: string) => void;
@@ -100,6 +102,8 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
   /** Autosave paused after a conflict, 412/403 or a missing file, until a manual save. */
   const blockedRef = useRef(false);
   const conflictResolveRef = useRef<((c: ConflictChoice) => void) | null>(null);
+  /** A save of `body` got no answer: it may have landed. Checked before the next save. */
+  const unansweredRef = useRef<UnansweredSave | null>(null);
   const autoTimer = useRef<number | null>(null);
   const draftTimer = useRef<number | null>(null);
   const errorsRef = useRef(0);
@@ -153,6 +157,7 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
       rootIdRef.current = data.root_id;
       loadedRef.current = true;
       blockedRef.current = false;
+      unansweredRef.current = null;
       setReadOnly(data.read_only === true);
       setContent(text);
       setEditorKey((k) => k + 1);
@@ -312,23 +317,61 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
         if (conflictResolveRef.current) return 'skipped';
         if (!opts.manual && blockedRef.current) return 'skipped';
         if (opts.manual) blockedRef.current = false;
+        // An earlier save got no answer (timeout, WebView frozen mid-request). If it did land,
+        // take the file's new hash as our base so this save is not reported as a conflict
+        // (desktop App.handleSaveNote does the same). True when it landed.
+        const adoptIfLanded = async (): Promise<boolean> => {
+          const unanswered = unansweredRef.current;
+          if (!unanswered || unanswered.path !== path) return false;
+          try {
+            const onDisk = await getNote(path);
+            const landed = adoptLandedSave(unanswered, path, { ...onDisk, content: toEditorText(onDisk.content) });
+            if (!landed) return false;
+            baseMtimeRef.current = landed.baseMtime;
+            if (landed.baseHash) baseHashRef.current = landed.baseHash;
+            lastSavedRef.current = landed.lastSavedBody;
+            unansweredRef.current = null;
+            return true;
+          } catch {
+            return false; // keep the check for next time; the save reports its own error
+          }
+        };
+        const adopted = await adoptIfLanded();
         const body = contentRef.current;
-        if (body === lastSavedRef.current) return 'skipped';
+        if (body === lastSavedRef.current) {
+          if (!adopted) return 'skipped';
+          // The unanswered save had all of it: done, like a save.
+          const cur = currentDraft();
+          if (cur) void phoneJournal.afterSave(cur, body);
+          return 'saved';
+        }
         if (aliveRef.current) setStatus('saving');
         try {
-          const saved = await saveNote(path, body, {
-            baseMtime: baseMtimeRef.current,
-            baseHash: baseHashRef.current,
-            rootId: rootIdRef.current,
-          });
+          const put = () =>
+            saveNote(path, body, {
+              baseMtime: baseMtimeRef.current,
+              baseHash: baseHashRef.current,
+              rootId: rootIdRef.current,
+            });
+          let saved;
+          try {
+            saved = await put();
+          } catch (err) {
+            // The unanswered save may have landed after our check: not a real conflict.
+            if (getErrorStatus(err) !== 409 || !(await adoptIfLanded())) throw err;
+            saved = await put();
+          }
           if (typeof saved?.mtime === 'number') baseMtimeRef.current = saved.mtime;
           if (typeof saved?.hash === 'string') baseHashRef.current = saved.hash;
           lastSavedRef.current = body;
+          if (unansweredRef.current?.path === path) unansweredRef.current = null;
           const cur = currentDraft();
           if (cur) void phoneJournal.afterSave(cur, body);
           return 'saved';
         } catch (err) {
           failure = err;
+          // No answer (status 0): the write may still have reached the disk.
+          if (getErrorStatus(err) === 0) unansweredRef.current = { path, body };
           return 'failed';
         }
       });
@@ -418,12 +461,15 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
     // Back in the app: the note may have changed on disk. No unsaved edits: show the new text.
     // With unsaved edits the next save gets 409 and the conflict sheet.
     const recheck = async () => {
-      if (!loadedRef.current || hasUnsavedEdits() || conflictResolveRef.current) return;
+      if (!loadedRef.current || conflictResolveRef.current) return;
+      if (unansweredRef.current) return; // the next save sorts that out
       await phoneSaveQueue.enqueue(async () => {
         try {
           const meta = await getNoteMeta(path);
-          if (!aliveRef.current || hasUnsavedEdits() || meta.hash === baseHashRef.current) return;
+          if (!aliveRef.current) return;
           if (rootIdRef.current && meta.root_id !== rootIdRef.current) return;
+          if (meta.read_only !== readOnlyRef.current) setReadOnly(meta.read_only);
+          if (hasUnsavedEdits() || meta.hash === baseHashRef.current) return;
           const data = await getNote(path);
           if (aliveRef.current && !hasUnsavedEdits()) showLoaded(data);
         } catch {
@@ -441,7 +487,7 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
       if (draftTimer.current !== null) window.clearTimeout(draftTimer.current);
       draftTimer.current = null;
     };
-  }, [currentDraft, hasUnsavedEdits, path, showLoaded]);
+  }, [currentDraft, hasUnsavedEdits, path, setReadOnly, showLoaded]);
 
   // The app was restarted (token gone) with unsaved text: keep it and stay on the page.
   useEffect(() => {
@@ -458,51 +504,76 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
     return () => setRelaunchGuard(null);
   }, [currentDraft, hasUnsavedEdits, m]);
 
-  // Leaving (back button, back gesture): only once the text is on disk.
+  /**
+   * "Leave anyway": the text stays as kept unsaved text, offered again when the note is opened
+   * for editing. `next`: a screen to open instead (a file the shell asked to open).
+   */
+  const leaveKeepingDraft = useCallback(
+    async (next?: Screen) => {
+      const d = currentDraft();
+      const kept = d !== null && hasUnsavedEdits();
+      if (kept && d) await phoneJournal.write(d, { force: true });
+      await phoneJournal.idle();
+      loadedRef.current = false; // nothing more to save from this screen
+      if (kept) notifyRef.current(m.editLeftKeptDraft);
+      onLeave(next);
+    },
+    [currentDraft, hasUnsavedEdits, m, onLeave]
+  );
+
+  // Leaving (back button, back gesture, a file opened from the shell): only once the text is
+  // on disk. `next` (shell open): if the text can't be saved now, it is kept as unsaved text
+  // and the file opens anyway, so an "open with" from another app is never lost.
   const leavingRef = useRef(false);
-  const requestLeave = useCallback((): boolean => {
-    if (leavingRef.current) return true;
-    leavingRef.current = true;
-    void (async () => {
-      try {
-        clearAutoSave();
-        if (!hasUnsavedEdits()) {
-          // Nothing typed: no save at all (wait for one still running).
-          await phoneSaveQueue.idle();
-          if (!hasUnsavedEdits() && !conflictResolveRef.current) {
-            if (aliveRef.current) onLeave();
+  const nextRef = useRef<Screen | undefined>(undefined);
+  const requestLeave = useCallback(
+    (next?: Screen): boolean => {
+      if (next) nextRef.current = next;
+      if (leavingRef.current) return true;
+      leavingRef.current = true;
+      void (async () => {
+        try {
+          clearAutoSave();
+          if (!hasUnsavedEdits()) {
+            // Nothing typed: no save at all (wait for one still running).
+            await phoneSaveQueue.idle();
+            if (!hasUnsavedEdits() && !conflictResolveRef.current) {
+              if (aliveRef.current) onLeave(nextRef.current);
+              return;
+            }
+          }
+          const r = await saveRef.current({ manual: true });
+          if (!aliveRef.current) return;
+          if (!hasUnsavedEdits() && r !== 'failed') {
+            onLeave(nextRef.current);
             return;
           }
+          if (nextRef.current) {
+            await leaveKeepingDraft(nextRef.current);
+            return;
+          }
+          if (r === 'saved') {
+            // Saved, but more was typed meanwhile: that is saved soon; ask for another back.
+            setMessage(m.editTypedWhileLeaving);
+            return;
+          }
+          // Stay: the conflict sheet, the "file gone" prompt or a message says why.
+          setStuck(true);
+          if (r === 'skipped' && !conflictResolveRef.current) setMessage(m.editStayNotice);
+        } finally {
+          leavingRef.current = false;
+          nextRef.current = undefined;
         }
-        const r = await saveRef.current({ manual: true });
-        if (!aliveRef.current) return;
-        if (!hasUnsavedEdits() && r !== 'failed') {
-          onLeave();
-          return;
-        }
-        // Stay: the conflict sheet, the "file gone" prompt or a message says why.
-        setStuck(true);
-        if (r === 'skipped' && !conflictResolveRef.current) setMessage(m.editStayNotice);
-      } finally {
-        leavingRef.current = false;
-      }
-    })();
-    return true;
-  }, [clearAutoSave, hasUnsavedEdits, m, onLeave]);
+      })();
+      return true;
+    },
+    [clearAutoSave, hasUnsavedEdits, leaveKeepingDraft, m, onLeave]
+  );
 
   useEffect(() => {
     setLeaveGuard(requestLeave);
     return () => setLeaveGuard(null);
   }, [requestLeave, setLeaveGuard]);
-
-  /** "Leave anyway": the text stays as kept unsaved text (offered again later). */
-  const leaveKeepingDraft = useCallback(async () => {
-    const d = currentDraft();
-    if (d && hasUnsavedEdits()) await phoneJournal.write(d, { force: true });
-    await phoneJournal.idle();
-    loadedRef.current = false; // nothing more to save from this screen
-    onLeave();
-  }, [currentDraft, hasUnsavedEdits, onLeave]);
 
   const saveGoneAsNew = useCallback(async () => {
     setGoneBusy(true);

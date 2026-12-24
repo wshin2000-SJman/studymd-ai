@@ -575,4 +575,6 @@ export const ko = {
   editToolHeading: '제목 단계 바꾸기',
   editToolUndo: '되돌리기',
   editToolRedo: '다시 하기',
+  editLeftKeptDraft: '저장하지 못한 글은 보관해 두었어요. 이 노트를 다시 편집하려고 열면 되살릴 수 있어요.',
+  editTypedWhileLeaving: '저장하는 사이 글이 더 바뀌었어요. 곧 저장되니 뒤로를 한 번 더 눌러 주세요.',
 };

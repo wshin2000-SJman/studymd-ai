@@ -30,6 +30,7 @@ printf 'Windows note\r\nline two\r\nline three' > "$N/crlf.md"
 printf 'hello' > "$N/edit-me.md"
 printf 'original' > "$N/conflict.md"
 printf 'tools' > "$N/tools.md"
+printf 'base' > "$N/landed.md"
 printf '<!doctype html><title>p</title><p>page</p>' > "$N/page.html"
 
 # 3. The phone host.

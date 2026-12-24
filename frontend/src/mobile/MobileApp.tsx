@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/index.ts';
 import { back, dropFromStack, push, renameInStack, ROOT, type Screen } from './nav.ts';
 import { inShell, installBridge, openPdf } from './bridge.ts';
-import { getPositions, listDrafts, localToday, serverDraftStore } from '../api/client.ts';
+import { getPositions, listDrafts, localToday, serverDraftStore, setHistoryWarningHandler } from '../api/client.ts';
 import { scanDrafts } from '../utils/drafts.ts';
 import { idbDraftStore } from '../utils/draftStoreIdb.ts';
 import LibraryScreen from './LibraryScreen.tsx';
@@ -63,8 +63,8 @@ export default function MobileApp() {
   }, [setStackNow]);
 
   // The edit screen decides itself when it may be left (only once its text is on disk).
-  const leaveGuardRef = useRef<(() => boolean) | null>(null);
-  const setLeaveGuard = useCallback((guard: (() => boolean) | null) => {
+  const leaveGuardRef = useRef<((next?: Screen) => boolean) | null>(null);
+  const setLeaveGuard = useCallback((guard: ((next?: Screen) => boolean) | null) => {
     leaveGuardRef.current = guard;
   }, []);
 
@@ -139,14 +139,35 @@ export default function MobileApp() {
     [openPdfFile]
   );
 
+  /** The edit screen leaves (its text is safe), then `next` opens if given. */
+  const leaveEdit = useCallback(
+    (next?: Screen) => {
+      popScreen();
+      if (next) go(next);
+    },
+    [popScreen, go]
+  );
+
   useEffect(
     () =>
       installBridge({
         back: goBack,
-        open: (path) => go({ kind: 'reader', path, fileKind: fileKindOf(path) }),
+        open: (path) => {
+          const next: Screen = { kind: 'reader', path, fileKind: fileKindOf(path) };
+          const top = stackRef.current[stackRef.current.length - 1];
+          // While editing: save first (or keep the text as unsaved text), then open the file.
+          if (top?.kind === 'edit' && leaveGuardRef.current) leaveGuardRef.current(next);
+          else go(next);
+        },
       }),
     [goBack, go]
   );
+
+  // Saves, renames and deletes that couldn't keep an earlier version say so once per run.
+  useEffect(() => {
+    setHistoryWarningHandler(() => setNotice(t().historyKeepFailedToast));
+    return () => setHistoryWarningHandler(null);
+  }, []);
 
   const top = stack[stack.length - 1] ?? ROOT[0];
   const m = t();
@@ -168,7 +189,7 @@ export default function MobileApp() {
           key={top.path}
           path={top.path}
           setLeaveGuard={setLeaveGuard}
-          onLeave={popScreen}
+          onLeave={leaveEdit}
           onReplacePath={(next) => setStackNow(renameInStack(stackRef.current, top.path, next))}
           notify={notify}
         />
