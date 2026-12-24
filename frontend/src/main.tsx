@@ -5,10 +5,13 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { CrashScreen } from './components/CrashScreen';
 import { initTheme } from './utils/theme';
 import { installGlobalErrorReporting, setClientLogSender } from './utils/clientLog';
-import { getUiState, postClientLog, putUiState } from './api/client';
+import { getCapabilities, getUiState, postClientLog, putUiState } from './api/client';
 import { LANGUAGE_KEY, UiStateSync, startUiStateSync } from './utils/uiState';
 import { setLang } from './i18n/index.ts';
 import './index.css';
+
+// Phone UI is its own chunk: the desktop start never downloads it.
+const MobileApp = React.lazy(() => import('./mobile/MobileApp'));
 
 initTheme();
 // Page errors (also from plugins) go to the app log, data/logs/app.log.
@@ -37,10 +40,24 @@ async function boot(): Promise<void> {
     const sync = new UiStateSync(storage, { get: getUiState, put: putUiState });
     await startUiStateSync(sync, applyPulled).catch(() => undefined);
   }
+  // The session token exists by now (the calls above trade the launch code; if there was no
+  // storage, the first API call below does). Any failure (old server, network) = desktop UI.
+  let mobile = false;
+  try {
+    mobile = (await getCapabilities()).mobile === true;
+  } catch {
+    mobile = false;
+  }
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <ErrorBoundary name="app" fallback={(reset) => <CrashScreen reset={reset} />}>
-        <App />
+        {mobile ? (
+          <React.Suspense fallback={null}>
+            <MobileApp />
+          </React.Suspense>
+        ) : (
+          <App />
+        )}
       </ErrorBoundary>
     </React.StrictMode>
   );

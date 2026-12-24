@@ -217,9 +217,12 @@ function apiJson<T>(path: string, init: RequestInit = {}, ms = REQUEST_TIMEOUT_M
 }
 
 /** Note list plus whether the server stopped early because there were too many notes. */
-export async function listNotesInfo(): Promise<{ notes: NoteSummary[]; truncated: boolean }> {
+export async function listNotesInfo(
+  opts: { kinds?: 'all' } = {}
+): Promise<{ notes: NoteSummary[]; truncated: boolean }> {
+  const qs = opts.kinds ? `?kinds=${opts.kinds}` : '';
   return withTimeout(undefined, REQUEST_TIMEOUT_MS, async (signal) => {
-    const res = await apiFetch('/api/notes', { signal });
+    const res = await apiFetch(`/api/notes${qs}`, { signal });
     const truncated = /^(1|true)$/i.test(res.headers.get('x-notes-truncated') || '');
     const notes = await handleJson<NoteSummary[]>(res);
     return { notes, truncated };
@@ -235,8 +238,104 @@ export async function getNoteLinks(signal?: AbortSignal): Promise<{ notes: NoteL
   return apiJson<{ notes: NoteLinks[]; truncated: boolean }>('/api/notes/links', { signal });
 }
 
-export async function searchNotes(query: string): Promise<SearchMatch[]> {
-  return apiJson<SearchMatch[]>(`/api/notes/search?q=${encodeURIComponent(query)}`);
+export async function searchNotes(query: string, opts: { kinds?: 'all' } = {}): Promise<SearchMatch[]> {
+  const kinds = opts.kinds ? `&kinds=${opts.kinds}` : '';
+  return apiJson<SearchMatch[]>(`/api/notes/search?q=${encodeURIComponent(query)}${kinds}`);
+}
+
+/** What this server build can do (`mobile` is true only in the Android build). */
+export interface Capabilities {
+  mobile: boolean;
+  pdf: boolean;
+  ai: boolean;
+  plugins: boolean;
+  notes_dir?: string;
+  notes_fallback?: boolean;
+}
+
+export async function getCapabilities(): Promise<Capabilities> {
+  return apiJson<Capabilities>('/api/capabilities', { cache: 'no-store' });
+}
+
+/** Phone-local date, `YYYY-MM-DD` (the server never guesses the phone's time zone). */
+export function localToday(d: Date = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** A short-lived address for showing an HTML file in an iframe. */
+export async function getHtmlViewUrl(notePath: string): Promise<string> {
+  const r = await apiJson<{ url: string }>(`/api/view/html?path=${encodeURIComponent(notePath)}`, {
+    method: 'POST',
+  });
+  return r.url;
+}
+
+export interface ReviewItem {
+  path: string;
+  kind: 'md' | 'html' | 'pdf';
+  days_since_last?: number;
+  due?: string;
+  step?: number;
+}
+export interface ReviewMissing {
+  path: string;
+  kind: 'md' | 'html' | 'pdf';
+  missing_since: string;
+}
+export interface ReviewList {
+  due: ReviewItem[];
+  all: ReviewItem[];
+  missing: ReviewMissing[];
+}
+export type ReviewRating = 'remember' | 'fuzzy' | 'know';
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+export async function getReview(today: string): Promise<ReviewList> {
+  return apiJson<ReviewList>(`/api/review?today=${encodeURIComponent(today)}`, { cache: 'no-store' });
+}
+
+export async function addReview(
+  notePath: string,
+  today: string
+): Promise<{ path: string; kind: string; added: boolean; due: string }> {
+  return apiJson('/api/review/item', {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ path: notePath, today }),
+  });
+}
+
+export async function removeReview(notePath: string): Promise<{ removed: boolean }> {
+  return apiJson(`/api/review/item?path=${encodeURIComponent(notePath)}`, { method: 'DELETE' });
+}
+
+export async function rateReview(
+  notePath: string,
+  rating: ReviewRating,
+  today: string
+): Promise<{ path: string; removed: boolean; step?: number; due?: string }> {
+  return apiJson('/api/review/rate', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ path: notePath, rating, today }),
+  });
+}
+
+export interface PositionEntry {
+  opened: string;
+  pos: number;
+  page: number | null;
+  missing_since: string | null;
+}
+
+export async function getPositions(today: string): Promise<Record<string, PositionEntry>> {
+  return apiJson(`/api/positions?today=${encodeURIComponent(today)}`, { cache: 'no-store' });
+}
+
+export async function putPosition(p: { path: string; pos: number; page?: number; today: string }): Promise<void> {
+  await apiJson<unknown>('/api/positions', { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(p) });
 }
 
 export async function uploadNoteAsset(

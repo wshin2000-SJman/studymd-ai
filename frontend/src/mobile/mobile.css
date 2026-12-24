@@ -1,0 +1,45 @@
+/* Phone layout only. Imported by MobileApp, so the desktop bundle never carries it. */
+.mtl-mobile {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  background: var(--bg, #fff);
+  color: var(--text, inherit);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.mtl-mobile__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 8px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.3);
+}
+.mtl-mobile__btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 1rem;
+}
+.mtl-mobile__title {
+  flex: 1;
+  font-size: 1.05rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mtl-mobile__body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+}
+.mtl-mobile__notice {
+  padding: 12px 16px;
+  font-size: 0.9rem;
+  background: rgba(128, 128, 128, 0.15);
+}
