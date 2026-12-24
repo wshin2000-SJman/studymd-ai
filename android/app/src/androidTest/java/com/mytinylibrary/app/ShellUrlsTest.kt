@@ -58,6 +58,9 @@ class ShellUrlsTest : TestCase() {
         assertEquals(Action.Block, main("mtl://other?x=1"))
     }
 
+    // Navigations as shouldOverrideUrlLoading sees them. Chromium sends only non-http(s) sub-frame
+    // navigations there; for http(s) frames the server's frame-ancestors 'none' / X-Frame-Options:
+    // DENY is the primary guard and blockFrameDocument (below) the native second layer.
     fun testSubframeOnlyForTheHtmlViewer() {
         assertEquals(Action.InApp, frame("$origin/view/$ticket/x.html"))
         assertEquals(Action.InApp, frame("$origin/view/$ticket/%ED%95%9C.html"))
@@ -86,5 +89,33 @@ class ShellUrlsTest : TestCase() {
         assertFalse(ShellUrls.allowRequest("blob:https://example.com/1234", port))
         assertFalse(ShellUrls.allowRequest("file:///etc/hosts", port))
         assertFalse(ShellUrls.allowRequest("mtl://pdf?path=x.pdf", port))
+    }
+
+    private fun frameDoc(url: String, headers: Map<String, String>, isMainFrame: Boolean = false) =
+        ShellUrls.blockFrameDocument(url, isMainFrame, port, headers)
+
+    fun testFrameDocumentOutsideTheViewerIsBlocked() {
+        assertTrue(frameDoc("$origin/api/notes", mapOf("Sec-Fetch-Dest" to "iframe")))
+        assertTrue(frameDoc("$origin/api/notes", mapOf("sec-fetch-dest" to "frame")))
+        assertTrue(frameDoc("$origin/", mapOf("Sec-Fetch-Dest" to "document")))
+        // No Sec-Fetch-Dest: decided by Accept.
+        assertTrue(frameDoc("$origin/api/notes", mapOf("Accept" to "text/html,application/xhtml+xml,*/*;q=0.8")))
+    }
+
+    fun testViewerDocumentsAndSubresourcesPass() {
+        assertFalse(frameDoc("$origin/view/$ticket/a.html", mapOf("Sec-Fetch-Dest" to "iframe")))
+        assertFalse(frameDoc("$origin/view/$ticket/a.html", mapOf("Accept" to "text/html")))
+        assertFalse(frameDoc("$origin/view/$ticket/a.png", mapOf("Accept" to "image/*")))
+        // The app's own fetches and assets.
+        assertFalse(frameDoc("$origin/api/notes", mapOf("Accept" to "*/*")))
+        assertFalse(frameDoc("$origin/api/notes", mapOf("Sec-Fetch-Dest" to "empty", "Accept" to "text/html")))
+        assertFalse(frameDoc("$origin/assets/x.png", mapOf("Sec-Fetch-Dest" to "image")))
+        assertFalse(frameDoc("$origin/api/notes", emptyMap()))
+    }
+
+    fun testMainFrameAndOtherOriginsAreNotHandledHere() {
+        assertFalse(frameDoc("$origin/", mapOf("Sec-Fetch-Dest" to "document"), isMainFrame = true))
+        assertFalse(frameDoc("https://example.com/", mapOf("Sec-Fetch-Dest" to "iframe")))
+        assertFalse(frameDoc("not a url", mapOf("Sec-Fetch-Dest" to "iframe")))
     }
 }

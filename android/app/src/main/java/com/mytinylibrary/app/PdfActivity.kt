@@ -117,7 +117,7 @@ class PdfActivity : Activity() {
         bar.addView(goTo, LinearLayout.LayoutParams(WRAP, dp(48)))
 
         val total = sizes.size
-        val view = PdfPagesView(this, renderer, sizes, start) {
+        val view = PdfPagesView(this, renderer, sizes, start, getString(R.string.pdf_page_failed)) {
             // Runs last on the render thread, after every render.
             try {
                 renderer.close()
@@ -209,6 +209,7 @@ private class PdfPagesView(
     private val renderer: PdfRenderer,
     private val sizes: List<Pair<Int, Int>>,
     startPage: Int,
+    private val failedText: String,
     private val onReleased: () -> Unit,
 ) : View(context) {
     var onPageChanged: ((Int) -> Unit)? = null
@@ -229,6 +230,8 @@ private class PdfPagesView(
 
     private val cache = HashMap<Int, Bitmap>()
     private val inFlight = HashSet<Int>()
+    /** Pages whose render threw (broken page, out of memory): not retried until the zoom or size changes. */
+    private val failed = HashSet<Int>()
     @Volatile private var wantFirst = 0
     @Volatile private var wantLast = 0
     private val lock = Any()
@@ -238,6 +241,11 @@ private class PdfPagesView(
     private val pagePaint = Paint().apply { color = Color.WHITE }
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dst = RectF()
+    private val failedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.DKGRAY
+        textAlign = Paint.Align.CENTER
+        textSize = 16 * resources.displayMetrics.scaledDensity
+    }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
@@ -253,6 +261,7 @@ private class PdfPagesView(
 
         override fun onScaleEnd(detector: ScaleGestureDetector) {
             scaling = false
+            failed.clear() // a page too big at one zoom may fit at another
             invalidate() // renders at the new zoom
         }
     })
@@ -276,6 +285,7 @@ private class PdfPagesView(
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
+            failed.clear()
             zoomTo(if (zoom < 1.5f) 2f else 1f, e.x, e.y)
             return true
         }
@@ -295,6 +305,7 @@ private class PdfPagesView(
         baseTotal = max(0f, top - gap)
         maxPixels = max(2_000_000, 2 * w * h)
         dropAll() // sizes changed
+        failed.clear()
         pendingPage = -1
         sx = 0f
         scrollToClamped(sx, baseTops[keepPage] * zoom)
@@ -377,15 +388,19 @@ private class PdfPagesView(
             dst.set(-sx, top, -sx + width * zoom, top + baseHeights[i] * zoom)
             canvas.drawRect(dst, pagePaint)
             val bmp = cache[i]
-            if (bmp != null) canvas.drawBitmap(bmp, null, dst, bitmapPaint)
-            if (!scaling && needsRender(i, bmp)) requestRender(i)
+            if (bmp != null) {
+                canvas.drawBitmap(bmp, null, dst, bitmapPaint)
+            } else if (i in failed) {
+                canvas.drawText(failedText, dst.centerX(), dst.centerY(), failedPaint)
+            }
+            if (!scaling && i !in failed && needsRender(i, bmp)) requestRender(i)
             i++
         }
         wantFirst = max(0, first - 1)
         wantLast = min(n - 1, last + 1)
         if (!scaling) {
-            if (wantFirst < first && cache[wantFirst] == null) requestRender(wantFirst)
-            if (wantLast > last && cache[wantLast] == null) requestRender(wantLast)
+            if (wantFirst < first && cache[wantFirst] == null && wantFirst !in failed) requestRender(wantFirst)
+            if (wantLast > last && cache[wantLast] == null && wantLast !in failed) requestRender(wantLast)
         }
         val drop = cache.keys.filter { it < wantFirst || it > wantLast }
         for (k in drop) cache.remove(k)?.recycle()
@@ -416,6 +431,7 @@ private class PdfPagesView(
         val (tw, th) = targetSize(i)
         renderThread.execute {
             var bmp: Bitmap? = null
+            var broke = false
             if (i in wantFirst..wantLast) {
                 try {
                     synchronized(lock) {
@@ -432,14 +448,20 @@ private class PdfPagesView(
                         }
                     }
                 } catch (ignored: Throwable) {
-                    // Out of memory or a broken page: it stays a white page.
+                    // Out of memory or a broken page: a plain placeholder, not retried every frame.
                     bmp?.recycle()
                     bmp = null
+                    broke = true
                 }
             }
             val done = bmp
+            val renderFailed = broke
             main.post {
                 inFlight.remove(i)
+                if (renderFailed && !released) {
+                    failed.add(i)
+                    invalidate()
+                }
                 if (done == null) return@post
                 if (released || i !in wantFirst..wantLast) {
                     done.recycle()

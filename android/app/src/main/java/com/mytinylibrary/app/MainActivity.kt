@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +21,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -61,6 +63,9 @@ class MainActivity : Activity() {
         private const val PAGE_CALL_TRIES = 80
         private const val PAGE_CALL_DELAY_MS = 250L
         private const val MAX_SHARED_TEXT_BYTES = 5 * 1024 * 1024
+        private const val MAX_RECEIVED_FILE_BYTES = 200L * 1024 * 1024
+        private const val STATE_PENDING = "pendingIntents"
+        private const val INCOMING = "incoming"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -86,14 +91,45 @@ class MainActivity : Activity() {
         fitSystemBars(this, root)
         registerBack()
 
-        // After a restore the launch intent was already handled before the process died.
-        if (savedInstanceState == null) takeIntent(intent)
+        // Leftovers of a copy cut off when an earlier process died mid-import (first activity of
+        // this process only: a finished activity's worker may still be copying).
+        if (session.port == 0 && !starting) worker.execute { File(cacheDir, INCOMING).listFiles()?.forEach { it.delete() } }
+
+        // After a restore the launch intent was already taken; only what was still waiting comes back.
+        if (savedInstanceState == null) {
+            takeIntent(intent)
+        } else {
+            savedPendingIntents(savedInstanceState).forEach { takeIntent(it) }
+        }
 
         if (session.port > 0 || hasAllFiles() || prefs().getBoolean(KEY_ASKED_ALL_FILES, false)) {
             startServer()
         } else {
             askAllFilesOnce()
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (pendingIntents.isNotEmpty()) outState.putParcelableArrayList(STATE_PENDING, ArrayList(pendingIntents))
+    }
+
+    private fun savedPendingIntents(state: Bundle): List<Intent> =
+        if (Build.VERSION.SDK_INT >= 33) {
+            state.getParcelableArrayList(STATE_PENDING, Intent::class.java).orEmpty()
+        } else {
+            @Suppress("DEPRECATION")
+            state.getParcelableArrayList<Intent>(STATE_PENDING).orEmpty()
+        }
+
+    /** uiMode is handled here (no recreate, so the page is not reloaded on a dark-mode switch). */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The WebView follows prefers-color-scheme by itself; the shell's own colours follow here.
+        root.setBackgroundColor(getColor(R.color.shell_bg))
+        if (!webViewGone) webView.setBackgroundColor(getColor(R.color.shell_bg))
+        statusText.setTextColor(getColor(R.color.shell_text))
+        applySystemBarColors(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -196,17 +232,25 @@ class MainActivity : Activity() {
 
     /** First start only: a plain explanation, then settings (11+) or the system prompt (10). */
     private fun askAllFilesOnce() {
-        prefs().edit().putBoolean(KEY_ASKED_ALL_FILES, true).apply()
         val legacy = Build.VERSION.SDK_INT < 30
         AlertDialog.Builder(this)
             .setTitle(R.string.perm_title)
             .setMessage(R.string.perm_body)
             .setCancelable(false)
             .setPositiveButton(if (legacy) R.string.perm_allow else R.string.perm_open_settings) { _, _ ->
+                markAsked()
                 if (legacy) requestLegacyStorage() else openAllFilesSettings()
             }
-            .setNegativeButton(R.string.perm_later) { _, _ -> startServer() }
+            .setNegativeButton(R.string.perm_later) { _, _ ->
+                markAsked()
+                startServer()
+            }
             .show()
+    }
+
+    /** Saved only when a button is picked: a dialog cut off by a crash asks again next time. */
+    private fun markAsked() {
+        prefs().edit().putBoolean(KEY_ASKED_ALL_FILES, true).apply()
     }
 
     private fun requestLegacyStorage() {
@@ -336,9 +380,19 @@ class MainActivity : Activity() {
             navigate(request.url.toString(), request.isForMainFrame)
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            if (ShellUrls.allowRequest(request.url.toString(), session.port)) return null
-            return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            val url = request.url.toString()
+            val port = session.port
+            if (!ShellUrls.allowRequest(url, port)) return forbidden()
+            // Second layer only: the server already forbids framing anything outside /view/
+            // (frame-ancestors 'none', X-Frame-Options: DENY). Chromium doesn't send http(s)
+            // sub-frame navigations to shouldOverrideUrlLoading, so this is the native check.
+            val headers = request.requestHeaders ?: emptyMap()
+            if (ShellUrls.blockFrameDocument(url, request.isForMainFrame, port, headers)) return forbidden()
+            return null
         }
+
+        private fun forbidden() =
+            WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
             // The page's renderer died: start over with a fresh page (and launch code).
@@ -432,6 +486,9 @@ class MainActivity : Activity() {
                 }
                 else -> null
             }
+        } catch (e: FileTooBig) {
+            main.post { if (!isDestroyed) Toast.makeText(this, R.string.file_too_big, Toast.LENGTH_LONG).show() }
+            return
         } catch (e: Exception) {
             Json.quote(e.message ?: e.javaClass.simpleName).let { "{\"error\":$it}" }
         } ?: return
@@ -453,7 +510,7 @@ class MainActivity : Activity() {
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
             @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
         }
         return extra ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
     }
@@ -483,12 +540,24 @@ class MainActivity : Activity() {
             return NativeServer.importText(name.substringBeforeLast('.'), String(bytes, Charsets.UTF_8))
         }
 
-        val dir = File(cacheDir, "incoming")
+        val dir = File(cacheDir, INCOMING)
         dir.mkdirs()
         val tmp = File(dir, UUID.randomUUID().toString())
         try {
             val input = contentResolver.openInputStream(uri) ?: return null
-            input.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
+            input.use { inp ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_RECEIVED_FILE_BYTES) throw FileTooBig()
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
             return NativeServer.importFile(tmp.path, name)
         } finally {
             tmp.delete()
@@ -504,6 +573,32 @@ class MainActivity : Activity() {
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+}
+
+/** A received file over the size cap (200 MB): not copied, a plain notice instead. */
+private class FileTooBig : Exception("file too big")
+
+/**
+ * Status/navigation bar colours and icon shade for the current light/dark setting. The theme sets
+ * them at start; this is for a dark-mode switch while the activity stays (uiMode handled).
+ */
+@Suppress("DEPRECATION")
+internal fun applySystemBarColors(activity: Activity) {
+    val window = activity.window
+    val bg = activity.getColor(R.color.shell_bg)
+    val light = activity.resources.getBoolean(R.bool.light_bars)
+    if (Build.VERSION.SDK_INT < 35) {
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+    }
+    if (Build.VERSION.SDK_INT >= 30) {
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
+    } else {
+        val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        val decor = window.decorView
+        decor.systemUiVisibility = if (light) decor.systemUiVisibility or flags else decor.systemUiVisibility and flags.inv()
+    }
 }
 
 private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT

@@ -28,12 +28,15 @@ object ShellUrls {
     private val VIEW_PATH = Regex("^/view/[0-9a-f]{32}/.+")
 
     /**
-     * A navigation (main frame or a frame inside the page).
+     * A navigation, as `shouldOverrideUrlLoading` sees it.
      *  - Main frame: our origin → [Action.InApp]; `mtl://pdf` and `mtl://keep-screen-on` → their
      *    actions; other http(s) → [Action.External]; anything else → [Action.Block].
-     *  - Sub frame: only the HTML viewer address on our origin is [Action.InApp]. Everything else is
-     *    [Action.Block]: the sandboxed HTML page can navigate its own frame, and `mtl://` must only
-     *    come from the app page itself.
+     *  - Sub frame: only the HTML viewer address on our origin is [Action.InApp], everything else is
+     *    [Action.Block] (`mtl://` must only come from the app page itself). Note: Chromium WebView
+     *    sends only non-http(s) sub-frame navigations here. For an http(s) frame the primary guard
+     *    is the server: every response outside `/view/` carries `frame-ancestors 'none'` and
+     *    `X-Frame-Options: DENY`, so it can't be shown in a frame. [blockFrameDocument] in
+     *    `shouldInterceptRequest` is a second, best-effort layer.
      */
     fun classify(url: String, isMainFrame: Boolean, port: Int): Action {
         val uri = parse(url) ?: return Action.Block
@@ -61,6 +64,26 @@ object ShellUrls {
             "blob" -> parse(uri.rawSchemeSpecificPart ?: "")?.let { isOurs(it, port) } ?: false
             else -> false
         }
+    }
+
+    /**
+     * Second layer behind the server's `frame-ancestors 'none'` / `X-Frame-Options: DENY`: true
+     * when a request on our origin outside `/view/<ticket>/` looks like a frame document (the
+     * sandboxed HTML page navigating its frame to e.g. `/api/notes`). It is decided from the
+     * request headers: `Sec-Fetch-Dest` (iframe, frame or document) when the WebView gives it, else
+     * an `Accept` starting with `text/html`. Main-frame requests and other origins are not handled
+     * here (false); images, css and scripts stay with [allowRequest]. Header names are matched
+     * without regard to case.
+     */
+    fun blockFrameDocument(url: String, isMainFrame: Boolean, port: Int, headers: Map<String, String>): Boolean {
+        if (isMainFrame) return false
+        val uri = parse(url) ?: return false
+        if (!isOurs(uri, port) || VIEW_PATH.matches(uri.rawPath ?: "")) return false
+        fun header(name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.trim()?.lowercase()
+        val dest = header("Sec-Fetch-Dest")
+        if (!dest.isNullOrEmpty()) return dest == "iframe" || dest == "frame" || dest == "document"
+        return header("Accept")?.startsWith("text/html") == true
     }
 
     /** `http://127.0.0.1:<port>` exactly (no user info, which could hide another host). */

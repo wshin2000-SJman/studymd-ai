@@ -12,6 +12,8 @@
     <string name="perm_later">Later</string>
     <string name="file_cant_open">This file can\'t be opened</string>
     <string name="import_failed">The file could not be added: %1$s</string>
+    <string name="file_too_big">The file is larger than 200 MB, so it was not added.</string>
+    <string name="pdf_page_failed">This page could not be shown</string>
     <string name="no_app_for_link">No app can open this link</string>
     <string name="pdf_close">Close</string>
     <string name="pdf_go_to_page">Go to page</string>
