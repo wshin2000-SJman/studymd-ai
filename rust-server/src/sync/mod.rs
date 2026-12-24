@@ -1,37 +1,22 @@
-//! Google Drive sync (`drive.file` scope).
-//!
-//! `engine` and `hash` compile on both desktop and mobile so Android can reuse the exact same
-//! 3-way sync logic; `drive` and the HTTP handlers below are desktop-only until PR 2 adds the
-//! Android HTTP bridge.
+//! Google Drive sync (`drive.file` scope) — shared across desktop and Android mobile.
 
+pub mod drive;
 pub mod engine;
 pub mod hash;
-#[cfg(feature = "desktop")]
-pub mod drive;
+pub mod http;
 
-#[cfg(feature = "desktop")]
 use axum::extract::{Query, State};
-#[cfg(feature = "desktop")]
 use axum::http::StatusCode;
-#[cfg(feature = "desktop")]
 use axum::response::{Html, IntoResponse, Response};
-#[cfg(feature = "desktop")]
 use axum::Json;
-#[cfg(feature = "desktop")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "desktop")]
 use std::path::PathBuf;
-#[cfg(feature = "desktop")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "desktop")]
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "desktop")]
 use crate::server::{err_resp, AppState};
-#[cfg(feature = "desktop")]
 use crate::{applog, notes};
 
-#[cfg(feature = "desktop")]
 pub struct SyncRuntime {
     pub flows: drive::OAuthFlows,
     pub lock: tokio::sync::Mutex<()>,
@@ -40,7 +25,6 @@ pub struct SyncRuntime {
     pub last_summary: Mutex<Option<engine::SyncSummary>>,
 }
 
-#[cfg(feature = "desktop")]
 impl SyncRuntime {
     pub fn new() -> Self {
         Self {
@@ -54,6 +38,18 @@ impl SyncRuntime {
 }
 
 #[cfg(feature = "desktop")]
+fn build_http(state: &AppState) -> Result<Arc<dyn http::SyncHttp>, String> {
+    Ok(Arc::new(http::ReqwestHttp::new(
+        state.http_client.clone(),
+        tokio::runtime::Handle::current(),
+    )))
+}
+
+#[cfg(feature = "mobile")]
+fn build_http(_state: &AppState) -> Result<Arc<dyn http::SyncHttp>, String> {
+    http::get_mobile_http()
+}
+
 #[derive(Serialize)]
 struct SyncStatusResp {
     configured: bool,
@@ -66,7 +62,6 @@ struct SyncStatusResp {
     last_summary: Option<engine::SyncSummary>,
 }
 
-#[cfg(feature = "desktop")]
 pub async fn get_status(State(state): State<Arc<AppState>>) -> Response {
     let data_dir = &state.config.data_dir;
     let auth = drive::load_auth(data_dir);
@@ -86,7 +81,6 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-#[cfg(feature = "desktop")]
 pub async fn start_oauth(State(state): State<Arc<AppState>>) -> Response {
     let Some(cfg) = drive::OAuthConfig::from_env() else {
         return err_resp(
@@ -101,7 +95,6 @@ pub async fn start_oauth(State(state): State<Arc<AppState>>) -> Response {
     Json(serde_json::json!({ "auth_url": auth_url })).into_response()
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 pub struct OAuthCallbackQuery {
     pub code: Option<String>,
@@ -109,9 +102,8 @@ pub struct OAuthCallbackQuery {
     pub error: Option<String>,
 }
 
-#[cfg(feature = "desktop")]
 fn oauth_result_html(ok: bool, ko: &str, en: &str) -> Response {
-    let color = if ok { "#166534" } else { "#991b1b" };
+    let color = if ok { "#4ade80" } else { "#f87171" };
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="ko">
@@ -140,7 +132,6 @@ p{{margin:.4rem 0;color:#cbd5e1;font-size:.92rem}}
 
 /// Public loopback OAuth callback (`/oauth/google/callback`): protected by the single-use
 /// cryptographic `state` parameter (10 min TTL) rather than `X-StudyMD-Token`.
-#[cfg(feature = "desktop")]
 pub async fn oauth_callback(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OAuthCallbackQuery>,
@@ -174,7 +165,23 @@ pub async fn oauth_callback(
             "Google OAuth configuration is missing.",
         );
     };
-    match drive::exchange_code(&state.http_client, &cfg, &pending, &code).await {
+    let http = match build_http(&state) {
+        Ok(h) => h,
+        Err(e) => {
+            applog::warn("sync", &format!("oauth http bridge unavailable: {e}"));
+            return oauth_result_html(
+                false,
+                "네트워크 브리지를 사용할 수 없습니다.",
+                "Network bridge is not available.",
+            );
+        }
+    };
+    let exchange = tokio::task::spawn_blocking(move || drive::exchange_code(http.as_ref(), &cfg, &pending, &code))
+        .await
+        .map_err(|e| format!("oauth task failed: {e}"))
+        .and_then(|r| r);
+
+    match exchange {
         Ok(auth) => {
             if let Err(e) = drive::save_auth(&state.config.data_dir, &auth) {
                 applog::error("sync", &format!("failed to save sync auth: {e}"));
@@ -203,13 +210,11 @@ pub async fn oauth_callback(
     }
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Deserialize, Default)]
 pub struct SyncNowQuery {
     pub reason: Option<String>,
 }
 
-#[cfg(feature = "desktop")]
 pub async fn sync_now(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SyncNowQuery>,
@@ -225,26 +230,19 @@ pub async fn sync_now(
             ),
         );
     };
+    let http = match build_http(&state) {
+        Ok(h) => h,
+        Err(e) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, e),
+    };
     let notes_root = match notes::notes_root_writable(&state).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     state.sync.syncing.store(true, Ordering::Relaxed);
-    let token_res = drive::ensure_access_token(&state.http_client, &cfg, &state.config.data_dir).await;
-    let token = match token_res {
-        Ok(t) => t,
-        Err(e) => {
-            state.sync.syncing.store(false, Ordering::Relaxed);
-            *state.sync.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
-            return err_resp(StatusCode::UNAUTHORIZED, e);
-        }
-    };
-
     let data_dir: PathBuf = state.config.data_dir.clone();
-    let client = state.http_client.clone();
-    let rt = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(move || {
-        let api = drive::ReqwestDrive::new(client, token, rt);
+        let token = drive::ensure_access_token(http.as_ref(), &cfg, &data_dir)?;
+        let api = drive::HttpDrive::new(http, token);
         engine::sync_with_options(&notes_root, &data_dir, &api, poll_only)
     })
     .await
@@ -275,7 +273,6 @@ pub async fn sync_now(
     }
 }
 
-#[cfg(feature = "desktop")]
 pub async fn disconnect(State(state): State<Arc<AppState>>) -> Response {
     let _guard = state.sync.lock.lock().await;
     drive::clear_auth(&state.config.data_dir);

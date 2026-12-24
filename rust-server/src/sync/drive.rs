@@ -1,10 +1,10 @@
-//! Google Drive API v3 + OAuth2 PKCE client for desktop (`reqwest`).
+//! Google Drive API v3 + OAuth2 PKCE client backed by `SyncHttp` (shared by desktop and mobile).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::applog;
@@ -12,6 +12,7 @@ use crate::config::atomic_write_bytes;
 use crate::launch::{ct_eq, random_hex};
 use crate::sync::engine::{DriveApi, RemoteFile};
 use crate::sync::hash::{base64url_encode, pkce_challenge};
+use crate::sync::http::{HttpRequest, SyncHttp};
 
 pub const GOOGLE_DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -45,8 +46,8 @@ impl OAuthConfig {
                 option_env!("MTL_GOOGLE_CLIENT_SECRET")
                     .map(str::to_string)
                     .filter(|s| !s.is_empty())
-            });
-        let client_secret = client_secret.map(|s| s.trim().to_string());
+            })
+            .map(|s| s.trim().to_string());
         if let Some(sec) = client_secret.as_deref() {
             applog::register_secret(sec);
         }
@@ -101,7 +102,7 @@ pub struct PendingOAuth {
     pub created: Instant,
 }
 
-/// Holds at most one active desktop OAuth flow (10 min TTL, single-use).
+/// Holds at most one active loopback OAuth flow (10 min TTL, single-use).
 pub struct OAuthFlows {
     pending: Mutex<Option<PendingOAuth>>,
 }
@@ -158,6 +159,25 @@ impl OAuthFlows {
     }
 }
 
+fn build_url(base: &str, query: &[(&str, &str)]) -> String {
+    let mut u = url::Url::parse(base).expect("valid url");
+    {
+        let mut pairs = u.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
+        }
+    }
+    u.to_string()
+}
+
+fn encode_form(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(k, v);
+    }
+    ser.finish().into_bytes()
+}
+
 #[derive(Deserialize)]
 struct TokenResp {
     access_token: String,
@@ -165,8 +185,8 @@ struct TokenResp {
     refresh_token: Option<String>,
 }
 
-pub async fn exchange_code(
-    client: &reqwest::Client,
+pub fn exchange_code(
+    http: &dyn SyncHttp,
     cfg: &OAuthConfig,
     pending: &PendingOAuth,
     code: &str,
@@ -181,25 +201,24 @@ pub async fn exchange_code(
     if let Some(secret) = cfg.client_secret.as_deref() {
         form.push(("client_secret", secret));
     }
-    let resp = client
-        .post(GOOGLE_TOKEN_URL)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| format!("token request failed: {e}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("token exchange HTTP {status}: {body}"));
+    let resp = http.send(HttpRequest {
+        method: "POST".to_string(),
+        url: GOOGLE_TOKEN_URL.to_string(),
+        headers: vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string())],
+        body: Some(encode_form(&form)),
+    })?;
+    if !(200..300).contains(&resp.status) {
+        let body = String::from_utf8_lossy(&resp.body);
+        return Err(format!("token exchange HTTP {}: {body}", resp.status));
     }
-    let tok: TokenResp = resp.json().await.map_err(|e| format!("bad token json: {e}"))?;
+    let tok: TokenResp = serde_json::from_slice(&resp.body).map_err(|e| format!("bad token json: {e}"))?;
     let refresh_token = tok
         .refresh_token
         .ok_or_else(|| "Google did not return a refresh_token (try reconnecting)".to_string())?;
     applog::register_secret(&refresh_token);
     applog::register_secret(&tok.access_token);
     let expires_at = tok.expires_in.map(|s| chrono::Utc::now().timestamp() + s - 60);
-    let email = fetch_account_email(client, &tok.access_token).await.ok();
+    let email = fetch_account_email(http, &tok.access_token).ok();
     Ok(SyncAuth {
         refresh_token,
         access_token: Some(tok.access_token),
@@ -208,8 +227,8 @@ pub async fn exchange_code(
     })
 }
 
-pub async fn ensure_access_token(
-    client: &reqwest::Client,
+pub fn ensure_access_token(
+    http: &dyn SyncHttp,
     cfg: &OAuthConfig,
     data_dir: &Path,
 ) -> Result<String, String> {
@@ -228,57 +247,60 @@ pub async fn ensure_access_token(
     if let Some(secret) = cfg.client_secret.as_deref() {
         form.push(("client_secret", secret));
     }
-    let resp = client
-        .post(GOOGLE_TOKEN_URL)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| format!("token refresh failed: {e}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        return Err(format!("token refresh HTTP {status}"));
+    let resp = http.send(HttpRequest {
+        method: "POST".to_string(),
+        url: GOOGLE_TOKEN_URL.to_string(),
+        headers: vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string())],
+        body: Some(encode_form(&form)),
+    })?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("token refresh HTTP {}", resp.status));
     }
-    let tok: TokenResp = resp.json().await.map_err(|e| format!("bad refresh json: {e}"))?;
+    let tok: TokenResp = serde_json::from_slice(&resp.body).map_err(|e| format!("bad refresh json: {e}"))?;
     auth.access_token = Some(tok.access_token.clone());
     auth.expires_at = tok.expires_in.map(|s| chrono::Utc::now().timestamp() + s - 60);
     if auth.account_email.is_none() {
-        auth.account_email = fetch_account_email(client, &tok.access_token).await.ok();
+        auth.account_email = fetch_account_email(http, &tok.access_token).ok();
     }
     save_auth(data_dir, &auth)?;
     Ok(tok.access_token)
 }
 
-async fn fetch_account_email(client: &reqwest::Client, token: &str) -> Result<String, String> {
-    let resp = client
-        .get(DRIVE_ABOUT_URL)
-        .query(&[("fields", "user(emailAddress)")])
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+fn fetch_account_email(http: &dyn SyncHttp, token: &str) -> Result<String, String> {
+    let resp = http.send(HttpRequest {
+        method: "GET".to_string(),
+        url: build_url(DRIVE_ABOUT_URL, &[("fields", "user(emailAddress)")]),
+        headers: vec![("Authorization".to_string(), format!("Bearer {token}"))],
+        body: None,
+    })?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("about HTTP {}", resp.status));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
     v["user"]["emailAddress"]
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| "no email".to_string())
 }
 
-/// Blocking-bridge Drive client backed by `reqwest::Client` and the Tokio runtime handle.
-pub struct ReqwestDrive {
-    client: reqwest::Client,
+/// Google Drive v3 client backed by any `SyncHttp` implementation (desktop reqwest or Android JNI).
+pub struct HttpDrive {
+    http: Arc<dyn SyncHttp>,
     token: String,
-    rt: tokio::runtime::Handle,
     folder_cache: Mutex<HashMap<String, String>>,
 }
 
-impl ReqwestDrive {
-    pub fn new(client: reqwest::Client, token: String, rt: tokio::runtime::Handle) -> Self {
+impl HttpDrive {
+    pub fn new(http: Arc<dyn SyncHttp>, token: String) -> Self {
         Self {
-            client,
+            http,
             token,
-            rt,
             folder_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn auth_header(&self) -> (String, String) {
+        ("Authorization".to_string(), format!("Bearer {}", self.token))
     }
 
     fn escape_q(s: &str) -> String {
@@ -317,50 +339,49 @@ impl ReqwestDrive {
             DRIVE_FOLDER_MIME,
             Self::escape_q(parent_id),
         );
-        self.rt.block_on(async {
-            let resp = self
-                .client
-                .get(DRIVE_FILES_URL)
-                .bearer_auth(&self.token)
-                .query(&[
+        let resp = self.http.send(HttpRequest {
+            method: "GET".to_string(),
+            url: build_url(
+                DRIVE_FILES_URL,
+                &[
                     ("q", q.as_str()),
                     ("orderBy", "createdTime asc"),
                     ("pageSize", "1"),
                     ("fields", "files(id)"),
-                ])
-                .send()
-                .await
-                .map_err(|e| format!("drive list folder: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("drive list folder HTTP {}", resp.status()));
-            }
-            let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            if let Some(id) = v["files"][0]["id"].as_str() {
-                return Ok(id.to_string());
-            }
-            let body = serde_json::json!({
-                "name": name,
-                "mimeType": DRIVE_FOLDER_MIME,
-                "parents": [parent_id],
-            });
-            let create = self
-                .client
-                .post(DRIVE_FILES_URL)
-                .bearer_auth(&self.token)
-                .query(&[("fields", "id")])
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("drive create folder: {e}"))?;
-            if !create.status().is_success() {
-                return Err(format!("drive create folder HTTP {}", create.status()));
-            }
-            let cv: serde_json::Value = create.json().await.map_err(|e| e.to_string())?;
-            cv["id"]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| "drive create folder: missing id".to_string())
-        })
+                ],
+            ),
+            headers: vec![self.auth_header()],
+            body: None,
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive list folder HTTP {}", resp.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        if let Some(id) = v["files"][0]["id"].as_str() {
+            return Ok(id.to_string());
+        }
+        let body = serde_json::json!({
+            "name": name,
+            "mimeType": DRIVE_FOLDER_MIME,
+            "parents": [parent_id],
+        });
+        let create = self.http.send(HttpRequest {
+            method: "POST".to_string(),
+            url: build_url(DRIVE_FILES_URL, &[("fields", "id")]),
+            headers: vec![
+                self.auth_header(),
+                ("Content-Type".to_string(), "application/json; charset=UTF-8".to_string()),
+            ],
+            body: Some(body.to_string().into_bytes()),
+        })?;
+        if !(200..300).contains(&create.status) {
+            return Err(format!("drive create folder HTTP {}", create.status));
+        }
+        let cv: serde_json::Value = serde_json::from_slice(&create.body).map_err(|e| e.to_string())?;
+        cv["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "drive create folder: missing id".to_string())
     }
 
     fn list_folder_recursive(
@@ -373,25 +394,24 @@ impl ReqwestDrive {
         let mut page_token: Option<String> = None;
         let mut subfolders: Vec<(String, String)> = Vec::new();
         loop {
-            let v: serde_json::Value = self.rt.block_on(async {
-                let mut req = self
-                    .client
-                    .get(DRIVE_FILES_URL)
-                    .bearer_auth(&self.token)
-                    .query(&[
-                        ("q", q.as_str()),
-                        ("pageSize", "200"),
-                        ("fields", "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"),
-                    ]);
-                if let Some(pt) = page_token.as_deref() {
-                    req = req.query(&[("pageToken", pt)]);
-                }
-                let resp = req.send().await.map_err(|e| format!("drive list: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("drive list HTTP {}", resp.status()));
-                }
-                resp.json().await.map_err(|e| e.to_string())
+            let mut params = vec![
+                ("q", q.as_str()),
+                ("pageSize", "200"),
+                ("fields", "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"),
+            ];
+            if let Some(pt) = page_token.as_deref() {
+                params.push(("pageToken", pt));
+            }
+            let resp = self.http.send(HttpRequest {
+                method: "GET".to_string(),
+                url: build_url(DRIVE_FILES_URL, &params),
+                headers: vec![self.auth_header()],
+                body: None,
             })?;
+            if !(200..300).contains(&resp.status) {
+                return Err(format!("drive list HTTP {}", resp.status));
+            }
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
             if let Some(arr) = v["files"].as_array() {
                 for item in arr {
                     let Some(id) = item["id"].as_str() else { continue };
@@ -432,7 +452,7 @@ impl ReqwestDrive {
     }
 }
 
-impl DriveApi for ReqwestDrive {
+impl DriveApi for HttpDrive {
     fn find_or_create_root_folder(&self, name: &str) -> Result<String, String> {
         self.find_or_create_child_folder("root", name)
     }
@@ -444,24 +464,17 @@ impl DriveApi for ReqwestDrive {
     }
 
     fn download_file(&self, file_id: &str) -> Result<Vec<u8>, String> {
-        let url = format!("{DRIVE_FILES_URL}/{file_id}");
-        self.rt.block_on(async {
-            let resp = self
-                .client
-                .get(&url)
-                .bearer_auth(&self.token)
-                .query(&[("alt", "media")])
-                .send()
-                .await
-                .map_err(|e| format!("drive download: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("drive download HTTP {}", resp.status()));
-            }
-            resp.bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| format!("drive download body: {e}"))
-        })
+        let url = build_url(&format!("{DRIVE_FILES_URL}/{file_id}"), &[("alt", "media")]);
+        let resp = self.http.send(HttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers: vec![self.auth_header()],
+            body: None,
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive download HTTP {}", resp.status));
+        }
+        Ok(resp.body)
     }
 
     fn upload_file(
@@ -486,99 +499,98 @@ impl DriveApi for ReqwestDrive {
             None => serde_json::json!({ "name": file_name }),
         };
         let mut body = Vec::with_capacity(bytes.len() + 512);
-        body.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes(),
+        );
         body.extend_from_slice(meta.to_string().as_bytes());
-        body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+        );
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let ct = format!("multipart/related; boundary={boundary}");
-        self.rt.block_on(async {
-            let req = match existing_id {
-                Some(id) => self.client.patch(format!("{DRIVE_UPLOAD_URL}/{id}")),
-                None => self.client.post(DRIVE_UPLOAD_URL),
-            };
-            let resp = req
-                .bearer_auth(&self.token)
-                .query(&[
-                    ("uploadType", "multipart"),
-                    ("fields", "id,md5Checksum,modifiedTime,size"),
-                ])
-                .header(reqwest::header::CONTENT_TYPE, ct)
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| format!("drive upload: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("drive upload HTTP {}", resp.status()));
-            }
-            let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            Ok(RemoteFile {
-                id: v["id"].as_str().unwrap_or("").to_string(),
-                rel_path: rel_path.to_string(),
-                md5: v["md5Checksum"].as_str().unwrap_or("").to_string(),
-                modified_time: v["modifiedTime"].as_str().unwrap_or("").to_string(),
-                size: v["size"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(bytes.len() as u64),
-            })
+        let (method, base_url) = match existing_id {
+            Some(id) => ("PATCH".to_string(), format!("{DRIVE_UPLOAD_URL}/{id}")),
+            None => ("POST".to_string(), DRIVE_UPLOAD_URL.to_string()),
+        };
+        let url = build_url(
+            &base_url,
+            &[("uploadType", "multipart"), ("fields", "id,md5Checksum,modifiedTime,size")],
+        );
+        let resp = self.http.send(HttpRequest {
+            method,
+            url,
+            headers: vec![
+                self.auth_header(),
+                ("Content-Type".to_string(), format!("multipart/related; boundary={boundary}")),
+            ],
+            body: Some(body),
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive upload HTTP {}", resp.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        Ok(RemoteFile {
+            id: v["id"].as_str().unwrap_or("").to_string(),
+            rel_path: rel_path.to_string(),
+            md5: v["md5Checksum"].as_str().unwrap_or("").to_string(),
+            modified_time: v["modifiedTime"].as_str().unwrap_or("").to_string(),
+            size: v["size"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(bytes.len() as u64),
         })
     }
 
     fn trash_file(&self, file_id: &str) -> Result<(), String> {
-        let url = format!("{DRIVE_FILES_URL}/{file_id}");
-        self.rt.block_on(async {
-            let resp = self
-                .client
-                .patch(&url)
-                .bearer_auth(&self.token)
-                .json(&serde_json::json!({ "trashed": true }))
-                .send()
-                .await
-                .map_err(|e| format!("drive trash: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("drive trash HTTP {}", resp.status()));
-            }
-            Ok(())
-        })
+        let resp = self.http.send(HttpRequest {
+            method: "PATCH".to_string(),
+            url: format!("{DRIVE_FILES_URL}/{file_id}"),
+            headers: vec![
+                self.auth_header(),
+                ("Content-Type".to_string(), "application/json; charset=UTF-8".to_string()),
+            ],
+            body: Some(serde_json::json!({ "trashed": true }).to_string().into_bytes()),
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive trash HTTP {}", resp.status));
+        }
+        Ok(())
     }
 
     fn check_changes(&self, change_token: Option<&str>) -> Result<(bool, Option<String>), String> {
-        self.rt.block_on(async {
-            let Some(tok) = change_token else {
-                let resp = self
-                    .client
-                    .get(DRIVE_START_PAGE_TOKEN_URL)
-                    .bearer_auth(&self.token)
-                    .send()
-                    .await
-                    .map_err(|e| format!("drive startPageToken: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("drive startPageToken HTTP {}", resp.status()));
-                }
-                let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                return Ok((true, v["startPageToken"].as_str().map(str::to_string)));
-            };
-            let resp = self
-                .client
-                .get(DRIVE_CHANGES_URL)
-                .bearer_auth(&self.token)
-                .query(&[
+        let Some(tok) = change_token else {
+            let resp = self.http.send(HttpRequest {
+                method: "GET".to_string(),
+                url: DRIVE_START_PAGE_TOKEN_URL.to_string(),
+                headers: vec![self.auth_header()],
+                body: None,
+            })?;
+            if !(200..300).contains(&resp.status) {
+                return Err(format!("drive startPageToken HTTP {}", resp.status));
+            }
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+            return Ok((true, v["startPageToken"].as_str().map(str::to_string)));
+        };
+        let resp = self.http.send(HttpRequest {
+            method: "GET".to_string(),
+            url: build_url(
+                DRIVE_CHANGES_URL,
+                &[
                     ("pageToken", tok),
                     ("pageSize", "1"),
                     ("fields", "newStartPageToken,changes(fileId)"),
-                ])
-                .send()
-                .await
-                .map_err(|e| format!("drive changes: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("drive changes HTTP {}", resp.status()));
-            }
-            let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            let has_changes = v["changes"].as_array().map(|a| !a.is_empty()).unwrap_or(true);
-            let next = v["newStartPageToken"].as_str().map(str::to_string);
-            Ok((has_changes, next))
-        })
+                ],
+            ),
+            headers: vec![self.auth_header()],
+            body: None,
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive changes HTTP {}", resp.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        let has_changes = v["changes"].as_array().map(|a| !a.is_empty()).unwrap_or(true);
+        let next = v["newStartPageToken"].as_str().map(str::to_string);
+        Ok((has_changes, next))
     }
 }

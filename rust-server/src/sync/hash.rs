@@ -1,7 +1,6 @@
 //! Pure-Rust MD5 (RFC 1321) for matching Google Drive `md5Checksum`, plus base64url and PKCE S256.
 //! Zero extra crates required.
 
-#[cfg(any(feature = "desktop", test))]
 use sha2::{Digest, Sha256};
 
 const S: [u32; 64] = [
@@ -75,11 +74,9 @@ pub fn md5_hex(data: &[u8]) -> String {
     out
 }
 
-#[cfg(any(feature = "desktop", test))]
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// RFC 4648 URL-safe base64 without padding (used for PKCE verifier and S256 challenge).
-#[cfg(any(feature = "desktop", test))]
 pub fn base64url_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity((data.len() * 4 + 2) / 3);
     for chunk in data.chunks(3) {
@@ -100,10 +97,35 @@ pub fn base64url_encode(data: &[u8]) -> String {
 }
 
 /// PKCE S256 challenge: `BASE64URL(SHA256(ASCII(verifier)))`.
-#[cfg(any(feature = "desktop", test))]
 pub fn pkce_challenge(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     base64url_encode(&digest)
+}
+
+/// Standard RFC 4648 base64 decoder (ignores ASCII whitespace, used for the Android JNI HTTP bridge).
+#[cfg(any(all(feature = "mobile", target_os = "android"), test))]
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(format!("invalid base64 byte: {b}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -127,5 +149,15 @@ mod tests {
         // RFC 7636 Appendix B test vector.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(pkce_challenge(verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn base64_decode_round_trips_rfc4648_vectors() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
+        assert!(base64_decode("bad!").is_err());
     }
 }
