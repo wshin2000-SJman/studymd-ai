@@ -1,4 +1,4 @@
-# 배포 전 손으로 확인할 것 (v1.0.8)
+# 배포 전 손으로 확인할 것 (v1.1.0)
 
 화면은 자동 시험으로 다 확인할 수 없어서, 아래는 실제 앱에서 눌러 봐야 합니다.
 맥·Windows 어느 쪽에서 해도 됩니다(Windows만 해당하는 항목은 [windows-checklist.md](windows-checklist.md)).
