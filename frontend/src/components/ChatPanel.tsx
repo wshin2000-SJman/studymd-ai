@@ -851,7 +851,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           onScroll={() => {
             if (selectionBtn) setSelectionBtn(null);
           }}
-          className="flex-1 space-y-4 overflow-y-auto p-3.5"
+          // No bottom padding: a sticky button row sticks above the padding, and text would show under it.
+          className="flex-1 space-y-4 overflow-y-auto px-3.5 pt-3.5"
         >
           {messages.length === 0 ? (
             <div className="mt-10 space-y-3 text-center">
@@ -883,6 +884,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           {statusLine && (
             <p className="text-[10px] text-slate-500">{statusLine}</p>
           )}
+          {/* The space under the last message (the list has no bottom padding, see above). */}
+          <div aria-hidden="true" className="h-px" />
         </div>
 
         {/* Floating partial-capture button */}
