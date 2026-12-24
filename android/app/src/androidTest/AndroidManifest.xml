@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The platform JUnit 3 runner lives in a shared system library. `useLibrary` in Gradle only puts it
+     on the compile path; the test app must also ask for it here, or the runner class is not found
+     on the device ("Unable to instantiate instrumentation"). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <uses-library android:name="android.test.runner" android:required="true" />
+        <uses-library android:name="android.test.base" android:required="true" />
+    </application>
+</manifest>
