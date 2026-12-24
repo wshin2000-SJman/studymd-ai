@@ -133,6 +133,12 @@ const SettingsModal = lazyWithRetry(() =>
 const GraphModal = lazyWithRetry(() => import('./components/GraphModal'));
 const HtmlViewer = lazyWithRetry(() => import('./components/HtmlViewer'));
 
+/** The workspace panel crashed: let both of its lazy parts (editor, HTML viewer) load again. */
+function retryWorkspaceLoad(): void {
+  retryEditorLoad();
+  HtmlViewer.retryAfterFailure();
+}
+
 /** Shown when settings can't be loaded, so the settings window still opens. */
 const FALLBACK_SETTINGS: AppSettings = {
   provider: 'gemini',
@@ -2282,7 +2288,7 @@ export default function App() {
             name="workspace"
             fallback={(reset, error) => panelFallback(reset, error, tr.panelTextKept)}
             resetKey={activeNotePath ?? `html:${htmlPath ?? ''}`}
-            onError={retryEditorLoad}
+            onError={retryWorkspaceLoad}
           >
             <TestCrash panel="workspace" />
             {htmlPath && !activeNotePath ? (
