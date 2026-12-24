@@ -369,12 +369,27 @@ export function placeDropSpotAtTopChanges(md: string): TextChange[] {
   return diffChange(md, `${DROP_SPOT_MARK}${eol(md)}${stripDropSpots(md)}`);
 }
 
-/** Non-blank characters before `end` in `md` (marker text in the counted part never reaches it). */
-function contentBefore(md: string, end: number): number {
+function nonBlank(text: string): number {
   let n = 0;
-  for (let i = 0; i < end; i++) {
-    const c = md.charCodeAt(i);
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
     if (c !== 32 && c !== 9 && c !== 10 && c !== 13) n++;
+  }
+  return n;
+}
+
+/**
+ * Non-blank characters before `end` in `md`, not counting the marker lines placing takes out
+ * (markerLineFlags' removal variant, so a stale marker inside `$$` is not counted either: it is
+ * gone after the move, and counting it could make a real move look like the same place).
+ */
+function contentBefore(md: string, end: number): number {
+  if (!md.includes('mtl-drop-spot')) return nonBlank(md.slice(0, end));
+  const segs = segments(md);
+  const flags = markerLineFlags(segs, true);
+  let n = 0;
+  for (let i = 0; i < segs.length && segs[i].start < end; i++) {
+    if (!flags[i]) n += nonBlank(segs[i].text.slice(0, end - segs[i].start));
   }
   return n;
 }

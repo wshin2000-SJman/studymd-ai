@@ -409,3 +409,15 @@ test('moveDropSpotChanges: a real move still moves', () => {
   const plain = 'a\n\nb\n';
   assert.equal(applyChanges(plain, moveDropSpotChanges(plain, 0)), `a\n${M}\n\nb\n`);
 });
+
+test('moveDropSpotChanges: a stale marker inside $$ is not counted as text before the pin', () => {
+  // The stale marker goes away with the move; counting it made this real move look like a no-op.
+  const md = `$$\n${M}\n$$\n\nq\n\n${M}\n\n12345678901234567890\n\nr\n`;
+  const moved = applyChanges(md, moveDropSpotChanges(md, md.indexOf('12345')));
+  assert.equal(moved, `$$\n$$\n\nq\n\n\n12345678901234567890\n${M}\n\nr\n`);
+  // No real marker (the only one is stale, inside $$): a wobble of the virtual pin writes nothing.
+  const stale = `a\n\n$$\n${M}\n$$\n\nb\n`;
+  assert.equal(findDropSpot(stale), null);
+  assert.deepEqual(moveDropSpotChanges(stale, stale.length), []);
+  assert.deepEqual(moveDropSpotChanges(stale, stale.indexOf('b')), []);
+});
