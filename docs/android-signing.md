@@ -15,7 +15,7 @@ GitHub Actions의 **Android** 작업(`.github/workflows/android.yml`)이 태그(
 
 ## 1. 열쇠 파일 만들기 (처음 한 번)
 
-`keytool`은 Java(JDK)에 들어 있는 도구입니다. 이 맥에는 지금 Java가 없으므로, 먼저 Java를 설치해야 합니다. 설치도 외부 프로그램이라 **설치 전에 Claude에게 보안 점검을 부탁**하세요.
+`keytool`은 Java(JDK)에 들어 있는 도구라서 Java(JDK)가 필요합니다.
 
 터미널에서:
 
@@ -44,17 +44,13 @@ keytool -genkeypair -v -keystore ~/.config/mtl-android-signing/release.jks -alia
 
 ## 3. 비밀값 4개 넣기 (처음 한 번)
 
-저장소가 개인 계정 것이라 **개인 계정으로 바꿨다가 끝나면 되돌립니다.** 값은 화면에 띄우지 않습니다.
+값은 화면에 띄우지 않습니다.
 
 ```
-gh auth switch          # 개인 계정으로
-
 base64 -i ~/.config/mtl-android-signing/release.jks | gh secret set ANDROID_KEYSTORE_B64 --repo wshin2000-SJman/studymd-ai
 gh secret set ANDROID_KEYSTORE_PASSWORD --repo wshin2000-SJman/studymd-ai
 gh secret set ANDROID_KEY_PASSWORD --repo wshin2000-SJman/studymd-ai
 gh secret set ANDROID_KEY_ALIAS --repo wshin2000-SJman/studymd-ai --body mtl
-
-gh auth switch          # 원래 계정으로
 ```
 
 - 두 번째·세 번째 줄은 값을 붙여 넣으라고 묻습니다(입력한 글자는 화면에 보이지 않음). 둘 다 1단계에서 정한 비밀번호입니다.

@@ -155,9 +155,12 @@ There is an Android app for **reading, editing and reviewing** your notes on a p
 1. On a phone with Android 10 or later, download **`MyTinyLibrary-*-android.apk`** from the [Releases page](https://github.com/wshin2000-SJman/studymd-ai/releases/latest). The APK appears there from the first release that includes Android.
 2. Open the downloaded file. Android asks you to allow "unknown apps" for the app you used (your browser or the Files app). Allow it, then install.
 3. On first start the app asks for "All files access". Allow it so notes are kept in `Documents/MyTinyLibrary`. If you tap "Later", the app uses its own private folder for now and shows a notice at the top.
+   - To allow it later: on the phone, open **Settings → Apps → My Tiny Library → All files access → Allow**, then swipe the app away in the recent apps screen to close it fully and open it again.
+   - Notes written in the app's own folder are not moved to `Documents/MyTinyLibrary` automatically. Copy their text over in the app if you need them there.
+   - Notes in the app's own folder are deleted when the app is uninstalled.
 
 ### Where are my notes?
-In the **`Documents/MyTinyLibrary`** folder on the phone, as ordinary files. To move notes between phone and computer, copy that folder over USB or with any sync app you already use. Pull down on the list to refresh and the new files show up.
+In the **`Documents/MyTinyLibrary`** folder on the phone, as ordinary files. To move notes between phone and computer, copy that folder over USB or with any sync app you already use. The list refreshes when you come back to the app or tap ↻ above the list, and the new files show up.
 
 ## Keyboard shortcuts
 

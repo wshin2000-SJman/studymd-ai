@@ -374,6 +374,8 @@ jobs:
             | **macOS (Apple Silicon M1–M4)** | `MyTinyLibrary-*-macos-apple-silicon.dmg` | Open the `.dmg` and drag the app into `Applications` |
             | **macOS (Intel Mac)** | `MyTinyLibrary-*-macos-intel.dmg` | Open the `.dmg` and drag the app into `Applications` |
 
+            **Android**: the APK (`MyTinyLibrary-<ver>-android.apk`) is attached a little later by the Android workflow.
+
             ### 🔒 Check your download (recommended)
             This app is not code-signed on Windows and not notarized by Apple. Before running it, check that your file's value matches the one in `SHA256SUMS.txt`.
             - Windows (PowerShell): `Get-FileHash .\MyTinyLibrary-Setup-*.exe -Algorithm SHA256`
@@ -394,6 +396,8 @@ jobs:
             | **Windows (포터블)** | `MyTinyLibrary.exe` | 무설치 단독 실행 파일 |
             | **macOS (Apple Silicon M1~M4)** | `MyTinyLibrary-*-macos-apple-silicon.dmg` | `.dmg`를 열어 `Applications` 폴더로 드래그하여 설치 |
             | **macOS (Intel Mac)** | `MyTinyLibrary-*-macos-intel.dmg` | `.dmg`를 열어 `Applications` 폴더로 드래그하여 설치 |
+
+            **Android**: 휴대폰용 APK(`MyTinyLibrary-<ver>-android.apk`)는 Android 작업이 조금 뒤에 이 릴리스에 붙입니다.
 
             ### 🔒 내려받은 파일 확인 (권장)
             이 앱은 Windows 코드 서명과 Apple 공증(Notarization)을 받지 않았습니다. 실행 전에 `SHA256SUMS.txt`의 값과 내려받은 파일의 값이 같은지 확인해 주세요.
