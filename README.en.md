@@ -140,6 +140,25 @@ As you accumulate knowledge by writing notes and adding footnotes (character `+1
 
 ---
 
+## Android reader
+
+There is an Android app for **reading, editing and reviewing** your notes on a phone.
+
+| What it does | What it doesn't do |
+| --- | --- |
+| Read, edit and create Markdown notes | AI chat, voice, plugins (the phone app has no AI features) |
+| View HTML files and PDFs (zoom, jump to a page) | Select or search text in a PDF |
+| Review the notes that are due | iPhone (iOS) |
+| Works offline | Play Store install (the app is not on the Play Store) |
+
+### Install (APK file)
+1. On a phone with Android 10 or later, download **`MyTinyLibrary-*-android.apk`** from the [Releases page](https://github.com/wshin2000-SJman/studymd-ai/releases/latest). The APK appears there from the first release that includes Android.
+2. Open the downloaded file. Android asks you to allow "unknown apps" for the app you used (your browser or the Files app). Allow it, then install.
+3. On first start the app asks for "All files access". Allow it so notes are kept in `Documents/MyTinyLibrary`. If you tap "Later", the app uses its own private folder for now and shows a notice at the top.
+
+### Where are my notes?
+In the **`Documents/MyTinyLibrary`** folder on the phone, as ordinary files. To move notes between phone and computer, copy that folder over USB or with any sync app you already use. Pull down on the list to refresh and the new files show up.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
