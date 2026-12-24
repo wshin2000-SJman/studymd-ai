@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::applog::{self, Admit, Level};
-use crate::AppState;
+use crate::server::AppState;
 
 /// Bigger bodies are refused before they are read (the message is capped at 4 KB anyway).
 pub const CLIENT_LOG_MAX_BODY: usize = 32 * 1024;
@@ -69,6 +69,7 @@ pub async fn client_log(Json(body): Json<ClientLog>) -> Response {
 pub fn diagnostic_text(state: &AppState) -> String {
     let settings = state.config.load();
     let log_dir = applog::log_dir(&state.config.data_dir);
+    #[cfg(feature = "desktop")]
     let plugins = crate::plugins::read_installed(&state.config.data_dir.join("plugins"));
     let mut out = String::new();
     out.push_str("My Tiny Library - diagnostic info\n");
@@ -81,15 +82,20 @@ pub fn diagnostic_text(state: &AppState) -> String {
     out.push_str(&format!("data folder: {}\n", state.config.data_dir.display()));
     out.push_str(&format!("notes folder: {}\n", settings.notes_dir));
     out.push_str(&format!("log folder: {}\n", log_dir.display()));
-    out.push_str(&format!("AI provider/model: {} / {}\n", settings.provider, settings.model));
-    if plugins.is_empty() {
-        out.push_str("plugins: none\n");
-    } else {
-        out.push_str("plugins:\n");
-        for p in &plugins {
-            out.push_str(&format!("  {} {} ({})\n", p.id, p.version, if p.enabled { "on" } else { "off" }));
+    #[cfg(feature = "desktop")]
+    {
+        out.push_str(&format!("AI provider/model: {} / {}\n", settings.provider, settings.model));
+        if plugins.is_empty() {
+            out.push_str("plugins: none\n");
+        } else {
+            out.push_str("plugins:\n");
+            for p in &plugins {
+                out.push_str(&format!("  {} {} ({})\n", p.id, p.version, if p.enabled { "on" } else { "off" }));
+            }
         }
     }
+    #[cfg(feature = "mobile")]
+    out.push_str("build: phone (no AI, no plugins)\n");
     let (panics, lines) = applog::tail_with_panics(&log_dir, DIAG_LOG_LINES, DIAG_EARLIER_PANICS);
     if !panics.is_empty() {
         out.push_str(&format!("\nearlier panics ({}):\n", panics.len()));
@@ -112,7 +118,11 @@ pub fn diagnostic_text(state: &AppState) -> String {
 /// registered.
 fn mask_run_secrets(state: &AppState, text: &str) -> String {
     let mut out = text.to_string();
-    for secret in [&state.session_token, &state.cookie_secret, &state.instance_secret] {
+    #[cfg(feature = "desktop")]
+    let secrets = [&state.session_token, &state.cookie_secret, &state.instance_secret];
+    #[cfg(feature = "mobile")]
+    let secrets = [&state.session_token, &state.cookie_secret];
+    for secret in secrets {
         if !secret.is_empty() {
             out = out.replace(secret.as_str(), "[hidden]");
         }

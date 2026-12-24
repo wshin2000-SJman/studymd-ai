@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::notes::{notes_root, scan_markdown_files, MAX_NOTE_BYTES};
-use crate::AppState;
+use crate::server::AppState;
 
 const SNIPPET_CHARS: usize = 140;
 /// Links kept per note: a generated index note with a link on every line must not make the

@@ -14,7 +14,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
 use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KEY_SLOTS, KNOWN_PROVIDERS, VOICE_ENGINES, WEB_SEARCH_PROVIDERS};
-use crate::AppState;
+use crate::server::err_resp;
+use crate::server::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Model list requests are short; the shared client has no total timeout (streams can be long).
@@ -120,10 +121,6 @@ pub struct FetchModelsRequest {
     pub provider: String,
     pub api_key: Option<String>,
     pub api_base: Option<String>,
-}
-
-pub(crate) fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "detail": msg.into() }))).into_response()
 }
 
 fn short_text(s: &str, max_chars: usize) -> String {

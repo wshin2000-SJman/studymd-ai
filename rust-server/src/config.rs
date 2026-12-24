@@ -109,11 +109,13 @@ const PROFILE_ROOT_DIRS: &[&str] = &["users", "home", "volumes", "media", "mnt"]
 /// Providers whose server address (Base URL) can be changed by the user.
 pub const BASE_URL_PROVIDERS: &[&str] = &["ollama", "custom"];
 
+#[cfg(feature = "desktop")]
 pub const KNOWN_PROVIDERS: &[&str] = &["gemini", "openai", "anthropic", "openrouter", "ollama", "custom"];
 
 /// Key slots in `api_keys` that are not providers (accepted by PUT /api/settings).
 pub const KEY_SLOTS: &[&str] = &["voice_local"];
 
+#[cfg(feature = "desktop")]
 pub const VOICE_ENGINES: &[&str] = &["openai", "gemini", "local"];
 
 /// Voice chat settings (engine, voice, speed, local server, models, barge-in).
@@ -228,6 +230,7 @@ impl AppSettings {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Deserialize)]
 pub struct SettingsUpdate {
     pub provider: Option<String>,
@@ -327,12 +330,14 @@ fn parse_settings_lenient(text: &str) -> Option<(AppSettings, Vec<String>)> {
 /// Providers that support the web search switch.
 pub const WEB_SEARCH_PROVIDERS: &[&str] = &["gemini", "anthropic", "openrouter"];
 
+#[cfg(feature = "desktop")]
 /// True when `provider` (already routed, see `llm::route_model`) is used with a free key/model.
 pub fn is_free(settings: &AppSettings, provider: &str, model_id: &str) -> bool {
     settings.free_keys.get(provider).copied().unwrap_or(false)
         || (provider == "openrouter" && model_id.to_lowercase().ends_with(":free"))
 }
 
+#[cfg(feature = "desktop")]
 /// Applies a free-key update: only known providers; true inserts, false removes.
 pub fn apply_free_keys(settings: &mut AppSettings, update: &HashMap<String, bool>) {
     for (k, v) in update {
@@ -435,6 +440,7 @@ pub fn mask_key(key: &str) -> String {
     format!("{MASK_PREFIX}{tail}")
 }
 
+#[cfg(feature = "desktop")]
 /// True when a submitted key is (or looks like) a masked placeholder rather than a real key.
 pub fn looks_masked(submitted: &str, saved: &str) -> bool {
     let s = submitted.trim();
@@ -942,6 +948,12 @@ pub struct ConfigManager {
     /// Set while the configured notes folder can't be used and the default folder is used
     /// instead: the configured value ("" if it was not even text).
     fallback_from: RwLock<Option<String>>,
+    /// The phone app could not use the notes folder the user picked, so `default_notes_dir` is a
+    /// stand-in: `notes_dir_fallback` keeps answering (with "" = unknown) however the settings file reads.
+    forced_fallback: bool,
+    /// Phone app: the folder the app passes in wins over the `notes_dir` stored in settings.json
+    /// on every start (there is no settings screen to change it).
+    app_owns_notes_dir: bool,
 }
 
 impl ConfigManager {
@@ -958,6 +970,41 @@ impl ConfigManager {
             cache: RwLock::new(None),
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
+            forced_fallback: false,
+            app_owns_notes_dir: false,
+        }
+    }
+
+    /// The phone app: the folders come from the app (no platform folders, never portable). The
+    /// welcome note is written only on the first run, as on the computer.
+    #[cfg(feature = "mobile")]
+    pub fn for_mobile(dirs: &crate::mobile::MobileDirs) -> ConfigManager {
+        let data_dir = dirs.data_dir.clone();
+        let default_notes_dir = dirs.notes_dir.clone();
+        let settings_file = data_dir.join("settings.json");
+        let _ = fs::create_dir_all(&data_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700));
+        }
+        let first_run = !settings_file.exists();
+        if first_run {
+            let _ = fs::create_dir_all(&default_notes_dir);
+        }
+        if first_run && !dir_has_entries(&default_notes_dir) {
+            let _ = atomic_write_bytes(&default_notes_dir.join("시작하기.md"), WELCOME_NOTE.as_bytes(), false);
+        }
+        ConfigManager {
+            data_dir,
+            portable: false,
+            settings_file,
+            default_notes_dir,
+            cache: RwLock::new(None),
+            reset_notice: std::sync::Mutex::new(None),
+            fallback_from: RwLock::new(None),
+            forced_fallback: dirs.notes_fallback,
+            app_owns_notes_dir: true,
         }
     }
 
@@ -1009,6 +1056,8 @@ impl ConfigManager {
             cache: RwLock::new(None),
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
+            forced_fallback: false,
+            app_owns_notes_dir: false,
         }
     }
 
@@ -1185,6 +1234,9 @@ impl ConfigManager {
             }
         }
         settings.migrate_legacy_base();
+        if self.app_owns_notes_dir {
+            settings.notes_dir = self.default_notes_dir.to_string_lossy().to_string();
+        }
 
         // A configured folder that can't be used falls back to the default folder; the UI is
         // told (see `notes_dir_fallback`). Only the default folder is ever created here, and
@@ -1317,7 +1369,13 @@ impl ConfigManager {
     /// The configured notes folder value while it can't be used and the default folder is
     /// used instead ("" when the setting was not valid text); None when nothing fell back.
     pub fn notes_dir_fallback(&self) -> Option<String> {
-        self.fallback_from.read().ok().and_then(|g| g.clone())
+        let found = self.fallback_from.read().ok().and_then(|g| g.clone());
+        // The phone app's stand-in folder stays reported whatever the settings file says
+        // (saving settings clears `fallback_from`).
+        if self.forced_fallback && found.is_none() {
+            return Some(String::new());
+        }
+        found
     }
 
     pub fn to_public(&self, settings: &AppSettings) -> PublicSettings {
@@ -1724,6 +1782,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn old_settings_without_free_keys_load() {
         let s: AppSettings =
@@ -1732,6 +1791,7 @@ mod tests {
         assert!(!is_free(&s, "gemini", "gemini-3.8-flash"));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn apply_free_keys_rules() {
         let mut s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
@@ -1750,6 +1810,7 @@ mod tests {
         assert!(s.free_keys.contains_key("openrouter"));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn is_free_rules() {
         let mut s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
@@ -1762,6 +1823,7 @@ mod tests {
         assert!(!is_free(&s, "gemini", "foo:free"));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn is_free_uses_routed_provider() {
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
@@ -1780,6 +1842,8 @@ mod tests {
             cache: RwLock::new(None),
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
+            forced_fallback: false,
+            app_owns_notes_dir: false,
         };
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         let v = serde_json::to_value(cm.to_public(&s)).unwrap();
@@ -1806,6 +1870,7 @@ mod tests {
         assert_eq!(mask_key("가나다라마바사아자차"), "••••사아자차");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn masked_input_detection() {
         let saved = "sk-abcdefghijkl1234";

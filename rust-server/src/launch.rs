@@ -13,7 +13,9 @@
 //!   out only for a launch code, never for the cookie.
 //! - **Dev mode:** `MTL_DEV=1` is honoured only in debug builds.
 
+#[cfg(feature = "desktop")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop")]
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,15 +24,19 @@ use std::time::{Duration, Instant};
 /// a slow browser start (profile picker, first-run wizard, a cold start on an old disk).
 pub const LAUNCH_CODE_TTL: Duration = Duration::from_secs(120);
 /// How long a server challenge stays valid: the second start answers within milliseconds.
+#[cfg(feature = "desktop")]
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(10);
 /// At most this many codes wait at once; the oldest is dropped first.
 const MAX_WAITING: usize = 16;
 /// Challenges handed out per second at most (`/api/instance/challenge`).
+#[cfg(feature = "desktop")]
 pub const CHALLENGES_PER_SECOND: u32 = 10;
 
 /// Domain labels, so a proof made for one direction can never be replayed as the other.
 /// v2: the port is part of the message (v1 copies never accept v2 proofs, nor the other way).
+#[cfg(feature = "desktop")]
 const CLIENT_LABEL: &str = "mtl-open-request-v2";
+#[cfg(feature = "desktop")]
 const SERVER_LABEL: &str = "mtl-instance-proof-v2";
 
 /// `n` random bytes from the operating system, as lowercase hex.
@@ -54,6 +60,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// HMAC-SHA256 (RFC 2104) over the `sha2` crate the app already uses.
+#[cfg(feature = "desktop")]
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut k = [0u8; BLOCK];
@@ -80,17 +87,20 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     out
 }
 
+#[cfg(feature = "desktop")]
 fn proof(secret: &str, label: &str, port: u16, server_challenge: &str, client_challenge: &str) -> String {
     let msg = format!("{label}\n{port}\n{server_challenge}\n{client_challenge}");
     hex(&hmac_sha256(secret.as_bytes(), msg.as_bytes()))
 }
 
 /// What the second start sends to show it knows the instance secret (bound to the port it asks).
+#[cfg(feature = "desktop")]
 pub fn client_proof(secret: &str, port: u16, server_challenge: &str, client_challenge: &str) -> String {
     proof(secret, CLIENT_LABEL, port, server_challenge, client_challenge)
 }
 
 /// What the running copy sends back to show it knows the instance secret too.
+#[cfg(feature = "desktop")]
 pub fn server_proof(secret: &str, port: u16, server_challenge: &str, client_challenge: &str) -> String {
     proof(secret, SERVER_LABEL, port, server_challenge, client_challenge)
 }
@@ -159,12 +169,14 @@ impl OneTimeCodes {
 }
 
 /// At most `max` events per `window` (a fixed window: simple, and enough against a loop).
+#[cfg(feature = "desktop")]
 pub struct RateLimit {
     max: u32,
     window: Duration,
     state: Mutex<Option<(Instant, u32)>>,
 }
 
+#[cfg(feature = "desktop")]
 impl RateLimit {
     pub fn new(max: u32, window: Duration) -> Self {
         RateLimit { max, window, state: Mutex::new(None) }
@@ -194,11 +206,13 @@ impl RateLimit {
 
 /// Counts an event and says when to write one log line about it: the first time, then at most
 /// once per `every`, with how many happened since the last line.
+#[cfg(feature = "desktop")]
 pub struct LogThrottle {
     every: Duration,
     state: Mutex<(Option<Instant>, u32)>,
 }
 
+#[cfg(feature = "desktop")]
 impl LogThrottle {
     pub fn new(every: Duration) -> Self {
         LogThrottle { every, state: Mutex::new((None, 0)) }
@@ -227,6 +241,7 @@ impl LogThrottle {
 
 /// `instance.json` in the data folder (written owner-only: 0600 on Unix, icacls on Windows).
 /// Files from v1.0.6 and older have `launch_secret` instead; they read as an empty secret.
+#[cfg(feature = "desktop")]
 #[derive(Serialize, Deserialize, Default)]
 pub struct InstanceInfo {
     pub port: u16,
@@ -238,6 +253,7 @@ pub struct InstanceInfo {
     pub home_port: Option<u16>,
 }
 
+#[cfg(feature = "desktop")]
 /// `MTL_DEV=1` turns off the cookie check for the Vite dev server. Release builds ignore it.
 pub fn dev_mode_from_env(value: Option<&str>, debug_build: bool) -> bool {
     debug_build && value.map(|v| v.trim() == "1").unwrap_or(false)
@@ -249,6 +265,7 @@ pub fn cookie_name(port: u16) -> String {
     format!("mtl_session_{port}")
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Serialize, Deserialize)]
 pub struct OpenRequest {
     pub challenge: String,
@@ -256,6 +273,7 @@ pub struct OpenRequest {
     pub proof: String,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Serialize, Deserialize)]
 pub struct OpenAnswer {
     pub proof: String,
@@ -263,6 +281,7 @@ pub struct OpenAnswer {
 }
 
 /// Why a second start did not use the copy recorded in `instance.json`.
+#[cfg(feature = "desktop")]
 #[derive(Debug, PartialEq)]
 pub enum CheckFailed {
     /// Nothing listens on the port (the usual case after a crash or a restart).
@@ -273,6 +292,7 @@ pub enum CheckFailed {
 
 /// Second start: asks the copy on `port` for a fresh launch code, after both sides proved they
 /// know `secret`. Returns the code.
+#[cfg(feature = "desktop")]
 pub async fn ask_running_instance(port: u16, secret: &str) -> Result<String, CheckFailed> {
     if secret.is_empty() {
         return Err(CheckFailed::NotProven("no instance secret in the run-info file".into()));
@@ -332,11 +352,13 @@ pub async fn ask_running_instance(port: u16, secret: &str) -> Result<String, Che
 mod tests {
     use super::*;
 
+    #[cfg(feature = "desktop")]
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
     /// RFC 4231 test cases 1, 2, 3, 4, 6 and 7 (HMAC-SHA-256).
+    #[cfg(feature = "desktop")]
     #[test]
     fn hmac_sha256_matches_rfc_4231() {
         let cases: Vec<(Vec<u8>, Vec<u8>, &str)> = vec![
@@ -364,6 +386,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn proofs_differ_by_direction_secret_port_and_challenge() {
         let a = client_proof("secret-one", 8000, "s1", "c1");
@@ -410,6 +433,7 @@ mod tests {
         assert!(!codes.take_at(&old, t0 + Duration::from_secs(121)), "expired");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn challenge_expires_after_10_seconds() {
         let codes = OneTimeCodes::new(CHALLENGE_TTL);
@@ -420,6 +444,7 @@ mod tests {
         assert!(!codes.take_at(&b, t0 + Duration::from_secs(11)));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn rate_limit_allows_max_per_window() {
         let r = RateLimit::new(10, Duration::from_secs(1));
@@ -429,6 +454,7 @@ mod tests {
         assert!(r.allow_at(t0 + Duration::from_millis(1001)), "a new window");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn log_throttle_writes_once_a_minute_with_a_count() {
         let l = LogThrottle::new(Duration::from_secs(60));
@@ -450,6 +476,7 @@ mod tests {
         assert!(rest.iter().all(|c| codes.take(c)));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn dev_mode_only_in_debug_builds() {
         assert!(dev_mode_from_env(Some("1"), true));
@@ -467,6 +494,7 @@ mod tests {
         assert_ne!(cookie_name(8000), cookie_name(8001));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn old_instance_file_reads_with_an_empty_secret() {
         let old: InstanceInfo = serde_json::from_str(r#"{"port":8000,"launch_secret":"abc"}"#).unwrap();

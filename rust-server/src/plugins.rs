@@ -589,7 +589,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::sync::Arc;
 
-use crate::AppState;
+use crate::server::AppState;
 
 fn plugins_root(state: &AppState) -> PathBuf {
     state.config.data_dir.join("plugins")
@@ -833,7 +833,7 @@ pub async fn serve_file(
     match found {
         Ok((bytes, rel)) => (
             [
-                (header::CONTENT_TYPE, crate::content_type_for(&rel)),
+                (header::CONTENT_TYPE, crate::server::content_type_for(&rel)),
                 (header::CACHE_CONTROL, "no-store"),
             ],
             bytes,

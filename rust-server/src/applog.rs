@@ -61,26 +61,40 @@ pub fn register_secret(s: &str) {
     }
 }
 
-/// One-time values (launch codes) registered last, oldest first. Only the last
-/// [`ONE_TIME_KEPT`] stay masked by value, so the list does not grow with every start; older
-/// codes are used up or expired anyway (and `launch=` values are masked by field name too).
+/// One-time values (launch codes, view tickets) registered last, oldest first. Only the last
+/// [`ONE_TIME_KEPT`] launch codes (or [`TICKETS_KEPT`] view tickets) stay masked by value, so the
+/// list does not grow with every start; older ones are used up or expired anyway (and `launch=`
+/// values are masked by field name too).
 static ONE_TIME: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static TICKETS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 const ONE_TIME_KEPT: usize = 16;
+/// As many as the html view keeps alive at once (`TicketStore`, 64).
+const TICKETS_KEPT: usize = 64;
 
 /// Like [`register_secret`], for values that stop working soon (launch codes).
 pub fn register_one_time_secret(s: &str) {
+    register_kept(s, &ONE_TIME, ONE_TIME_KEPT);
+}
+
+/// Like [`register_one_time_secret`] for html view tickets: up to 64 are alive at once, so the
+/// last 64 stay masked.
+pub fn register_view_ticket(s: &str) {
+    register_kept(s, &TICKETS, TICKETS_KEPT);
+}
+
+fn register_kept(s: &str, queue: &Mutex<VecDeque<String>>, kept: usize) {
     let s = s.trim();
     if s.chars().count() < 8 {
         return;
     }
-    let mut q = ONE_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
     let mut g = SECRETS.write().unwrap_or_else(|p| p.into_inner());
     if g.contains(s) {
         return; // already masked (maybe as a long-lived secret): leave it
     }
     g.insert(s.to_string());
     q.push_back(s.to_string());
-    while q.len() > ONE_TIME_KEPT {
+    while q.len() > kept {
         if let Some(old) = q.pop_front() {
             g.remove(&old);
         }
@@ -960,6 +974,26 @@ mod tests {
             register_one_time_secret(&format!("one-time-test-flush-{i:02}-zz"));
         }
         assert!(SECRETS.read().unwrap().contains("long-lived-test-secret-value"));
+    }
+
+    #[test]
+    fn view_tickets_keep_the_last_64() {
+        // A private queue: other tests register real tickets in `TICKETS` at the same time.
+        assert_eq!(TICKETS_KEPT, 64);
+        let queue = Mutex::new(VecDeque::new());
+        let tickets: Vec<String> = (0..65).map(|i| format!("view-ticket-test-{i:02}-zzzzzz")).collect();
+        for t in &tickets[..64] {
+            register_kept(t, &queue, TICKETS_KEPT);
+        }
+        for t in &tickets[..64] {
+            assert!(!redact(&format!("x {t} y")).contains(t.as_str()), "{t} masked");
+        }
+        register_kept(&tickets[64], &queue, TICKETS_KEPT);
+        assert!(!SECRETS.read().unwrap().contains(tickets[0].as_str()), "the 65th pushes the first out");
+        assert!(SECRETS.read().unwrap().contains(tickets[64].as_str()));
+        // The public entry point feeds the ticket queue.
+        register_view_ticket("view-ticket-public-test-zzzzzz");
+        assert!(!redact("a view-ticket-public-test-zzzzzz b").contains("view-ticket-public-test-zzzzzz"));
     }
 
     #[test]

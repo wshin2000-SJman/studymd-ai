@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
-use crate::AppState;
+use crate::server::AppState;
 
 /// At most this many presence connections at once (one per window; browsers share one per site).
 pub(crate) const MAX_PRESENCE: usize = 32;

@@ -18,12 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{atomic_write_bytes, file_error_text};
-use crate::llm::err_resp;
+use crate::server::err_resp;
 use crate::notes::{
     blocking, notes_root, notes_root_writable, rename_no_replace, resolve_existing_folder_path,
-    resolve_existing_note_path, TRASH_DIR,
+    resolve_existing_file_path, FileKind, TRASH_DIR,
 };
-use crate::AppState;
+use crate::server::AppState;
 
 const META_SUFFIX: &str = ".mtl-trash.json";
 
@@ -242,8 +242,14 @@ fn restored_name(path: &str, folder: bool, n: u32) -> String {
     let label = crate::tr!("복원됨", "restored");
     let suffix = if n <= 1 { format!(" ({label})") } else { format!(" ({label} {n})") };
     if !folder {
-        if let Some(stem) = path.strip_suffix(".md").or_else(|| path.strip_suffix(".MD")) {
-            return format!("{stem}{suffix}.md");
+        // `n.md` → `n (restored).md`; html and pdf files keep their own extension too.
+        let name_start = path.rfind('/').map_or(0, |i| i + 1);
+        if let Some(dot) = path[name_start..].rfind('.') {
+            let (stem, ext) = path.split_at(name_start + dot);
+            let known = [".md", ".markdown", ".html", ".htm", ".pdf"].iter().any(|k| ext.eq_ignore_ascii_case(k));
+            if known && !stem[name_start..].is_empty() {
+                return format!("{stem}{suffix}{ext}");
+            }
         }
     }
     format!("{path}{suffix}")
@@ -253,7 +259,8 @@ fn resolve(root: &Path, path: &str, folder: bool) -> Option<PathBuf> {
     if folder {
         resolve_existing_folder_path(path, root).ok()
     } else {
-        resolve_existing_note_path(path, root).ok()
+        // Html and pdf keep their extension; anything else is a note (`.md` appended).
+        resolve_existing_file_path(path, root).ok().map(|(p, _)| p)
     }
 }
 
@@ -270,7 +277,8 @@ fn restore_failed(e: &std::io::Error) -> Response {
     )
 }
 
-pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
+/// `data_dir`: where the phone build keeps the review schedule (see `notes::rename_note_at`).
+pub(crate) fn restore_at(root: &Path, data_dir: Option<&Path>, id: &str) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // Saves and renames move history too: never at the same time as this (lock order:
     // trash, then save).
@@ -289,6 +297,20 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
         );
     }
     let folder = kind == "folder";
+    // A pdf trashed on the phone can't come back as a note on a build that has no pdf files
+    // (it would become `d.pdf.md`): leave it in the trash.
+    if !folder {
+        let recorded_name = meta.as_ref().map(|m| m.path.as_str()).unwrap_or(id);
+        if recorded_name.to_lowercase().ends_with(".pdf") && FileKind::from_name(recorded_name).is_none() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                crate::tr!(
+                    "이 버전에서는 PDF 파일을 되살릴 수 없습니다. 휴대폰 앱에서 되살리거나 노트 폴더 안 .trash 폴더에서 직접 꺼내 주세요.",
+                    "This version can't restore PDF files. Restore it in the phone app or take it out of the .trash folder inside your notes folder yourself."
+                ),
+            );
+        }
+    }
     // The recorded path first; the top folder by name if that path can't be used (invalid,
     // or a parent folder is now a file).
     let recorded = meta.as_ref().map(|m| m.path.clone());
@@ -328,7 +350,8 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                     // note lives at the old path now (then they may be that note's). Copied
                     // instead of moved while another trash item still refers to the old path.
                     if let Some(old) = recorded.as_deref() {
-                        if !folder && old != path && !crate::history::note_lives(root, old) {
+                        let is_note = matches!(FileKind::from_name(old), None | Some(FileKind::Md));
+                        if !folder && is_note && old != path && !crate::history::note_lives(root, old) {
                             let moved = if references(root).refers_to(old) {
                                 crate::history::copy_history(root, old, &path)
                             } else {
@@ -339,10 +362,26 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                             }
                         }
                     }
+                    // A file (or folder) restored under another name takes its review entries along. The
+                    // schedule follows the restored file even if a different file now sits at the old
+                    // path (intended).
+                    #[cfg(feature = "mobile")]
+                    if let (Some(data_dir), Some(old)) = (data_dir, recorded.as_deref()) {
+                        if old != path {
+                            if folder {
+                                crate::review::on_move_prefix(data_dir, old, &path);
+                            } else {
+                                crate::review::on_move(data_dir, old, &path);
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "mobile"))]
+                    let _ = data_dir;
                     return Json(serde_json::json!({
                         "restored": true,
                         "path": path,
                         "kind": kind,
+                        "file_kind": if folder { "folder" } else { FileKind::from_name(&path).filter(|k| *k != FileKind::Md).map_or("md", FileKind::as_str) },
                         "renamed": n > 0 || (recorded.is_some() && Some(wanted) != recorded.as_ref()),
                     }))
                     .into_response();
@@ -463,7 +502,8 @@ pub async fn restore_item(State(state): State<Arc<AppState>>, Json(req): Json<Tr
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || restore_at(&root, &req.id)).await
+    let data_dir = state.config.data_dir.clone();
+    blocking(move || restore_at(&root, Some(&data_dir), &req.id)).await
 }
 
 pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<TrashIdRequest>) -> Response {
@@ -555,7 +595,7 @@ mod tests {
         let r = Root::new();
         let id = trash_note(r.p(), "sub/n.md", "first");
         assert!(!r.p().join("sub/n.md").exists());
-        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "sub/n.md");
         assert_eq!(fs::read_to_string(r.p().join("sub/n.md")).unwrap(), "first");
@@ -564,7 +604,7 @@ mod tests {
         // The original path is taken now: never replaced.
         let id2 = trash_note(r.p(), "sub/n.md", "second");
         fs::write(r.p().join("sub/n.md"), "new note here").unwrap();
-        let (st, body) = parts(restore_at(r.p(), &id2)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id2)).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["renamed"], true);
         let restored = body["path"].as_str().unwrap().to_string();
@@ -574,7 +614,7 @@ mod tests {
 
         let id3 = trash_note(r.p(), "sub/n.md", "third");
         fs::write(r.p().join("sub/n.md"), "again").unwrap();
-        let (_, body) = parts(restore_at(r.p(), &id3)).await;
+        let (_, body) = parts(restore_at(r.p(), None, &id3)).await;
         assert!(body["path"].as_str().unwrap().ends_with(" 2).md"), "{body}");
 
         // A deleted folder whose parent is gone comes back with its parents.
@@ -583,7 +623,7 @@ mod tests {
         crate::notes::move_to_trash(r.p(), &r.p().join("x/y")).unwrap();
         fs::remove_dir(r.p().join("x")).unwrap();
         let fid = list_items(r.p()).into_iter().find(|i| i.kind == "folder").unwrap().id;
-        let (st, body) = parts(restore_at(r.p(), &fid)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &fid)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(fs::read_to_string(r.p().join("x/y/z.md")).unwrap(), "z");
     }
@@ -593,14 +633,14 @@ mod tests {
         let r = Root::new();
         fs::create_dir_all(r.p().join(".trash")).unwrap();
         fs::write(r.p().join(".trash/20250101-090000-old.md"), "old").unwrap();
-        let (st, body) = parts(restore_at(r.p(), "20250101-090000-old.md")).await;
+        let (st, body) = parts(restore_at(r.p(), None, "20250101-090000-old.md")).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "old.md");
         assert_eq!(fs::read_to_string(r.p().join("old.md")).unwrap(), "old");
         // A record pointing somewhere invalid falls back the same way.
         fs::write(r.p().join(".trash/20250101-090000-bad.md"), "bad").unwrap();
         fs::write(meta_path(&r.p().join(".trash"), "20250101-090000-bad.md"), r#"{"path":"../../etc/bad.md","deleted_at":"x"}"#).unwrap();
-        let (st, body) = parts(restore_at(r.p(), "20250101-090000-bad.md")).await;
+        let (st, body) = parts(restore_at(r.p(), None, "20250101-090000-bad.md")).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "bad.md");
     }
@@ -611,7 +651,7 @@ mod tests {
         let id = trash_note(r.p(), "n.md", "x");
         fs::write(r.p().join("keep.md"), "keep").unwrap();
         for bad in ["", "..", "../keep.md", ".x", &format!(".{id}{META_SUFFIX}"), "missing.md"] {
-            assert_eq!(parts(restore_at(r.p(), bad)).await.0, StatusCode::NOT_FOUND, "{bad}");
+            assert_eq!(parts(restore_at(r.p(), None, bad)).await.0, StatusCode::NOT_FOUND, "{bad}");
             assert_eq!(parts(delete_at(r.p(), bad)).await.0, StatusCode::NOT_FOUND, "{bad}");
         }
         assert!(r.p().join("keep.md").exists());
@@ -646,6 +686,8 @@ mod tests {
         assert!(n == "a/b (restored).md" || n == "a/b (복원됨).md", "{n}");
         let n = restored_name("a/b.md", false, 3);
         assert!(n.ends_with(" 3).md"), "{n}");
+        let n = restored_name("a/b.markdown", false, 1);
+        assert!(n == "a/b (restored).markdown" || n == "a/b (복원됨).markdown", "{n}");
         let n = restored_name("dir", true, 2);
         assert!(n.starts_with("dir (") && n.ends_with(" 2)"), "{n}");
     }
@@ -743,7 +785,7 @@ mod tests {
         crate::history::snapshot(r.p(), "n.md", b"older").unwrap();
         let id = trash_note(r.p(), "n.md", "text");
         fs::create_dir_all(r.p().join("n.md")).unwrap(); // a folder took the name
-        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let new = body["path"].as_str().unwrap().to_string();
         assert!(history_of(r.p(), &new), "{new}");
@@ -752,7 +794,7 @@ mod tests {
         crate::history::snapshot(r.p(), "k.md", b"older").unwrap();
         let id = trash_note(r.p(), "k.md", "text");
         fs::write(r.p().join("k.md"), "live").unwrap();
-        let (_, body) = parts(restore_at(r.p(), &id)).await;
+        let (_, body) = parts(restore_at(r.p(), None, &id)).await;
         assert!(history_of(r.p(), "k.md"));
         assert!(!history_of(r.p(), body["path"].as_str().unwrap()));
     }
@@ -764,7 +806,7 @@ mod tests {
         let id = trash_note(r.p(), "sub/n.md", "text");
         fs::remove_dir(r.p().join("sub")).unwrap();
         fs::write(r.p().join("sub"), "now a file").unwrap();
-        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "n.md");
         assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "text");
@@ -778,7 +820,7 @@ mod tests {
         fs::write(r.p().join(".trash/photo.jpg"), "jpg").unwrap();
         let items = list_items(r.p());
         assert_eq!(items[0].kind, "file");
-        assert_eq!(parts(restore_at(r.p(), "photo.jpg")).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(parts(restore_at(r.p(), None, "photo.jpg")).await.0, StatusCode::BAD_REQUEST);
         assert!(r.p().join(".trash/photo.jpg").exists());
         assert!(!r.p().join("photo.jpg.md").exists());
     }
@@ -796,7 +838,7 @@ mod tests {
         let items = list_items(r.p());
         assert_eq!(items.len(), 2, "{items:?}");
         assert!(items.iter().all(|i| i.kind == "outside"), "{items:?}");
-        assert_eq!(parts(restore_at(r.p(), "a\nb.md")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(parts(restore_at(r.p(), None, "a\nb.md")).await.0, StatusCode::NOT_FOUND);
         assert_eq!(parts(delete_at(r.p(), "link.md")).await.0, StatusCode::NOT_FOUND);
         let ids: Vec<String> = items.into_iter().map(|i| i.id).collect();
         assert_eq!(parts(empty_at(r.p(), &ids)).await.1["removed"], 0);
@@ -813,7 +855,7 @@ mod tests {
         let first = trash_note(r.p(), "n.md", "first");
         let _second = trash_note(r.p(), "n.md", "second");
         fs::create_dir_all(r.p().join("n.md")).unwrap(); // a folder took the name
-        let (st, body) = parts(restore_at(r.p(), &first)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &first)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let new = body["path"].as_str().unwrap().to_string();
         assert!(!crate::history::list(r.p(), &new).unwrap().is_empty());

@@ -6,27 +6,52 @@ license = "MIT"
 rust-version = "1.100"
 publish = false
 
+[lib]
+name = "my_tiny_library"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
 [[bin]]
 name = "MyTinyLibrary"
 path = "src/main.rs"
+required-features = ["desktop"]
+
+# Host build of the phone server, for browser checks on a computer.
+[[bin]]
+name = "mtl-mobile-host"
+path = "src/bin/mtl-mobile-host.rs"
+required-features = ["mobile"]
+
+# Exactly one of the two must be on (`compile_error!` in lib.rs).
+[features]
+default = ["desktop"]
+# The computer app: AI chat, voice, plugins, window watching and the second-start check.
+desktop = ["dep:reqwest", "dep:ring", "dep:zip", "dep:flate2", "dep:tokio-stream"]
+# The Android build: notes only, no network client, no AI code.
+mobile = []
 
 [dependencies]
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio", "multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", optional = true }
 rand = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 url = "2"
 sha2 = "0.11"
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"], optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 # Already in the build through rustls (no new code): ed25519 check of the plugin index.
-ring = "=0.17.14"
+ring = { version = "=0.17.14", optional = true }
+
+# JNI entry point of the Android app (approved: docs/security/2026-12-24-android-reader-deps.md).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "=0.21.1", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
