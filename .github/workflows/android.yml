@@ -160,7 +160,8 @@ jobs:
           target: default
           disable-animations: true
           working-directory: android
-          script: ./gradlew connectedDebugAndroidTest "-Pmtl.abis=${TEST_ABIS}" || { adb logcat -d -t 5000 > ../emulator-logcat.txt; exit 1; }
+          # One line on purpose (the runner executes each script line separately); the log is kept on every run.
+          script: code=0; ./gradlew connectedDebugAndroidTest "-Pmtl.abis=${TEST_ABIS}" || code=$?; adb logcat -d -t 8000 > ../emulator-logcat.txt; exit $code
 
       # A runner that finds no tests still says BUILD SUCCESSFUL: insist the emulator ran some
       # and that none failed (JUnit XML written by connectedDebugAndroidTest).
