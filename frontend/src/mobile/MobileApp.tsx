@@ -6,11 +6,13 @@ import {
   getErrorStatus,
   getPositions,
   getReview,
+  getSyncStatus,
   listDrafts,
   localToday,
   rateReview,
   serverDraftStore,
   setHistoryWarningHandler,
+  triggerSyncNow,
   type ReviewRating,
 } from '../api/client.ts';
 import { scanDrafts } from '../utils/drafts.ts';
@@ -120,9 +122,51 @@ export default function MobileApp() {
   // Files added on the computer (USB cable, Files app) show up when the app comes back to the front,
   // or with the ↻ button in the library header (there is no pull-to-refresh).
   const refreshLists = useCallback(() => setLibTick((n) => n + 1), []);
+  const syncConnectedRef = useRef(false);
+  const lastBgSyncRef = useRef(0);
+  const runMobileBgSync = useCallback(
+    async (reason?: 'poll') => {
+      if (!syncConnectedRef.current || !navigator.onLine) return;
+      lastBgSyncRef.current = Date.now();
+      try {
+        const { summary } = await triggerSyncNow(reason);
+        if (summary.downloaded > 0 || summary.conflicts > 0 || summary.trashed_local > 0) {
+          refreshLists();
+        }
+      } catch {
+        // Offline or transient network error: stay quiet per spec.
+      }
+    },
+    [refreshLists]
+  );
+
+  // Google Drive auto-sync on mobile: once at startup + 3-minute incremental poll while visible.
+  useEffect(() => {
+    let alive = true;
+    let pollId: number | null = null;
+    void getSyncStatus()
+      .then((s) => {
+        if (!alive) return;
+        syncConnectedRef.current = s.connected;
+        if (s.connected) void runMobileBgSync();
+        pollId = window.setInterval(() => {
+          if (document.hidden || !syncConnectedRef.current) return;
+          void runMobileBgSync('poll');
+        }, 3 * 60 * 1000);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      if (pollId !== null) window.clearInterval(pollId);
+    };
+  }, [runMobileBgSync]);
+
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
+      if (syncConnectedRef.current && Date.now() - lastBgSyncRef.current > 30_000) {
+        void runMobileBgSync('poll');
+      }
       // Only when the library is on top with no sheet open: a remount would close an open sheet
       // and drop a name the user was typing. The ↻ button still refreshes on demand.
       const top = stackRef.current[stackRef.current.length - 1];
@@ -132,7 +176,7 @@ export default function MobileApp() {
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [refreshLists]);
+  }, [refreshLists, runMobileBgSync]);
   const [createSheet, setCreateSheet] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -389,7 +433,12 @@ export default function MobileApp() {
         ) : top.kind === 'search' ? (
           <SearchScreen go={go} />
         ) : top.kind === 'settings' ? (
-          <SettingsScreen />
+          <SettingsScreen
+            onSynced={() => {
+              syncConnectedRef.current = true;
+              refreshLists();
+            }}
+          />
         ) : top.kind === 'trash' ? (
           <TrashScreen key={libTick} go={go} notify={notify} />
         ) : top.kind === 'history' ? (
