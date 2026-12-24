@@ -273,7 +273,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         </div>
 
         {message.role === 'assistant' && message.content && !message.isError && clip && (
-          <div className="mt-1.5 flex w-full items-center gap-1.5">
+          <div className="sticky bottom-0 z-10 border-t border-slate-800/60 bg-slate-950/95 pt-1.5 mt-1.5 flex w-full items-center gap-1.5">
             <button
               type="button"
               onClick={putClip}
@@ -296,7 +296,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         )}
 
         {message.role === 'assistant' && message.content && !message.isError && !clip && (
-          <div className="mt-1.5 flex items-center gap-1.5">
+          <div className="sticky bottom-0 z-10 border-t border-slate-800/60 bg-slate-950/95 pt-1.5 mt-1.5 flex w-full items-center gap-1.5">
             <button
               type="button"
               onClick={() => onAddWhole(message.id, message.content)}

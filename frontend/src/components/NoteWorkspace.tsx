@@ -892,6 +892,22 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <div className="flex flex-wrap items-center gap-0.5 border-b border-slate-800 bg-slate-900/40 px-2.5 py-1 text-slate-400">
               <button
                 type="button"
+                onClick={() => editorRef.current?.placeDropSpot()}
+                title={tr.dropSpotPlaceTitle}
+                className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
+              >
+                <img
+                  src={logo}
+                  alt=""
+                  draggable={false}
+                  className="h-4 w-4 rounded-full object-cover"
+                  style={{ objectPosition: '50% 15%' }}
+                />
+                {tr.dropSpotPlace}
+              </button>
+              <span className="mx-1 h-3.5 w-px bg-slate-800" />
+              <button
+                type="button"
                 onClick={() => editorRef.current?.applyFormat('# ', '', tr.wsHeading1, true)}
                 title={tr.wsHeading1Title}
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
@@ -1013,22 +1029,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Sigma className="h-3.5 w-3.5" />
-              </button>
-              <span className="mx-1 h-3.5 w-px bg-slate-800" />
-              <button
-                type="button"
-                onClick={() => editorRef.current?.placeDropSpot()}
-                title={tr.dropSpotPlaceTitle}
-                className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
-              >
-                <img
-                  src={logo}
-                  alt=""
-                  draggable={false}
-                  className="h-4 w-4 rounded-full object-cover"
-                  style={{ objectPosition: '50% 15%' }}
-                />
-                {tr.dropSpotPlace}
               </button>
 
               {/* Visual Table Picker */}
