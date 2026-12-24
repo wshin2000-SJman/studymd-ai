@@ -53,13 +53,23 @@ function joinSegs(segs: Seg[], nl: string): string {
  * The one rule for which lines are marker lines, shared by insertion, the editor pin and the
  * preview pin (`remarkDropSpot`): the marker alone on its line, indented at most 3 spaces (4+ is
  * code or list content), and not inside a code fence or a `$$` math block.
+ *
+ * `forRemoval`: the lines placing, removing and stripping take out. Markers inside a `$$` block
+ * count there too (an unclosed `$$` hides every later marker from finding, and that stale marker
+ * must not stay in the note or reach the AI); fenced ones are code and are kept.
  */
-function markerLineFlags(segs: Seg[]): boolean[] {
+function markerLineFlags(segs: Seg[], forRemoval = false): boolean[] {
   const lines = segs.map((s) => s.text);
   if (!lines.some((l) => l.includes('mtl-drop-spot'))) return lines.map(() => false);
   const fenceIds = computeFenceIds(lines);
+  if (forRemoval) return lines.map((l, i) => fenceIds[i] === -1 && isMarkerLine(l));
   const mathIds = computeMathIds(lines, fenceIds);
   return lines.map((l, i) => fenceIds[i] === -1 && mathIds[i] === -1 && isMarkerLine(l));
+}
+
+/** remark-math's lone `$$` opener or closer line (not `$$x$$` on one line). */
+export function isMathDelimiterLine(line: string): boolean {
+  return MATH_OPEN_RE.test(line) || MATH_CLOSE_RE.test(line);
 }
 
 /** First marker line (see markerLineFlags): offsets of the line (without its line break). */
@@ -88,11 +98,11 @@ export function hasDropSpot(md: string): boolean {
 
 function withoutMarkers(md: string): Seg[] {
   const segs = segments(md);
-  const flags = markerLineFlags(segs);
+  const flags = markerLineFlags(segs, true);
   return segs.filter((_s, i) => !flags[i]);
 }
 
-/** Every marker line removed (see markerLineFlags; ones in code or math are kept). For text sent to the AI. */
+/** Every marker line removed, ones in `$$` too (see markerLineFlags; fenced ones are kept). For text sent to the AI. */
 export function stripDropSpots(md: string): string {
   if (!md.includes('mtl-drop-spot')) return md;
   return joinSegs(withoutMarkers(md), eol(md));
@@ -300,7 +310,7 @@ interface DropSpotPlan {
 
 function planDropSpot(md: string, cursor: number): DropSpotPlan {
   const segs = segments(md);
-  const flags = markerLineFlags(segs);
+  const flags = markerLineFlags(segs, true);
   let idx = 0;
   for (let i = 0; i < segs.length; i++) {
     idx = i;

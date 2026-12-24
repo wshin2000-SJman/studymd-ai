@@ -34,7 +34,7 @@ interface Pin {
 }
 function pins(state: EditorState): Pin[] {
   const out: Pin[] = [];
-  const set: DecorationSet = state.field(field);
+  const set: DecorationSet = state.field(field).deco;
   set.between(0, state.doc.length, (from, to, deco) => {
     out.push({ from, to, virtual: (deco.spec.widget as FakeWidget).virtual });
   });
@@ -103,4 +103,34 @@ test('dropSpotField: closing a $$ block around the marker turns the pin virtual'
   state = state.update({ changes: { from: 0, insert: '$$\n' } }).state;
   state = state.update({ changes: { from: state.doc.length, insert: '$$\n' } }).state;
   assert.equal(pins(state)[0].virtual, true);
+});
+
+test('dropSpotField: typing on a $$x$$ line or a $$ line does not rebuild (no whole-note scan)', () => {
+  let builds = 0;
+  const counted = dropSpotField((virtual) => {
+    builds++;
+    return new FakeWidget(virtual);
+  });
+  const mk = (doc: string) => EditorState.create({ doc, extensions: [markdown(), counted] });
+  // A marker note: typing inside one-line display math only maps the pin.
+  let state = mk(`a\n\n$$E=mc^2$$\n\n${M}\n`);
+  const after = builds;
+  const at = state.doc.toString().indexOf('mc^2');
+  state = state.update({ changes: { from: at, insert: 'x' } }).state;
+  state = state.update({ changes: { from: at, to: at + 1 } }).state;
+  assert.equal(builds, after);
+  assert.equal(state.field(counted).deco.size, 1);
+  // A note without marker text: even a lone $$ line never rebuilds.
+  state = mk('a\n\nb\n');
+  const before = builds;
+  state = state.update({ changes: { from: 0, insert: '$$\n' } }).state;
+  state = state.update({ changes: { from: state.doc.length, insert: '$$\n' } }).state;
+  assert.equal(builds, before);
+  const pin = state.field(counted).deco.iter();
+  assert.equal(pin.from, state.doc.length);
+  // With a marker, a lone $$ line does rebuild (it can change which marker counts).
+  state = mk(`${M}\n`);
+  const b2 = builds;
+  state = state.update({ changes: { from: 0, insert: '$$\n' } }).state;
+  assert.equal(builds, b2 + 1);
 });

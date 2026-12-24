@@ -4,6 +4,13 @@ export interface PreviewBlock {
   end: number;
   top: number;
   bottom: number;
+  /**
+   * When elements without offsets follow the block's own element (e.g. the footnotes section):
+   * that element's bottom and the next element's top. The marker renders between them, so the
+   * drop line is drawn there.
+   */
+  markBottom?: number;
+  markNextTop?: number;
 }
 
 export type PreviewDropTarget = { kind: 'top' } | { kind: 'after'; offset: number };
@@ -33,8 +40,10 @@ export function previewDropLineY(blocks: PreviewBlock[], target: PreviewDropTarg
   if (target.kind === 'top') return blocks[0].top - 4;
   const i = blocks.findIndex((b) => b.end === target.offset);
   if (i === -1) return null;
+  const b = blocks[i];
+  if (b.markBottom !== undefined && b.markNextTop !== undefined) return (b.markBottom + b.markNextTop) / 2;
   const next = blocks[i + 1];
-  return next ? (blocks[i].bottom + next.top) / 2 : blocks[i].bottom + 4;
+  return next ? (b.bottom + next.top) / 2 : b.bottom + 4;
 }
 
 /** A top-level preview element and its source offsets (missing when it has none). */
@@ -47,6 +56,8 @@ export interface BlockSource<T> {
 /** Top-level elements grouped into drop blocks: each with its source offsets and its elements. */
 export interface BlockGroup<T> {
   items: T[];
+  /** Index in `items` of the element the offsets belong to. */
+  anchor: number;
   start: number;
   end: number;
 }
@@ -54,8 +65,8 @@ export interface BlockGroup<T> {
 /**
  * Groups the preview's top-level elements (in document order, the pin itself left out) into
  * blocks. An element without offsets (e.g. the footnotes section) counts as part of the block
- * before it, or of the first block when it comes first, so the line drawn while dragging and the
- * place the marker lands always agree.
+ * before it, or of the first block when it comes first, for the half-split. The drop line is
+ * drawn right under the block's own element (`anchor`), where the marker renders.
  */
 export function groupPreviewBlocks<T>(list: BlockSource<T>[]): BlockGroup<T>[] {
   const groups: BlockGroup<T>[] = [];
@@ -63,7 +74,7 @@ export function groupPreviewBlocks<T>(list: BlockSource<T>[]): BlockGroup<T>[] {
   for (const b of list) {
     const positioned = typeof b.start === 'number' && typeof b.end === 'number' && Number.isFinite(b.start) && Number.isFinite(b.end);
     if (positioned) {
-      groups.push({ items: [...leading, b.item], start: b.start as number, end: b.end as number });
+      groups.push({ items: [...leading, b.item], anchor: leading.length, start: b.start as number, end: b.end as number });
       leading = [];
     } else if (groups.length) {
       groups[groups.length - 1].items.push(b.item);

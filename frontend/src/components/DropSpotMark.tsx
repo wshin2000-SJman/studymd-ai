@@ -67,10 +67,14 @@ function startDrag(pin: HTMLElement, down: React.PointerEvent, onMove: (target: 
   indicator.className = 'mtl-drop-spot-indicator';
 
   const blockAt = (i: number): PreviewBlock => {
-    const els = items[i].items;
+    const { items: els, anchor, start, end } = items[i];
     const top = els[0].getBoundingClientRect().top;
     const bottom = els[els.length - 1].getBoundingClientRect().bottom;
-    return { start: items[i].start, end: items[i].end, top, bottom };
+    if (anchor === els.length - 1) return { start, end, top, bottom };
+    // Elements without offsets follow (e.g. footnotes): the marker renders right under the anchor.
+    const markBottom = els[anchor].getBoundingClientRect().bottom;
+    const markNextTop = els[anchor + 1].getBoundingClientRect().top;
+    return { start, end, top, bottom, markBottom, markNextTop };
   };
   const inside = (x: number, y: number) => {
     const box = (scroller ?? root).getBoundingClientRect();

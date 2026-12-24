@@ -38,28 +38,30 @@ export function addTopSourcePositions(
 ): void {
   const kids = topElements(tree);
   const before = recorded && recorded.length === kids.length ? recorded : null;
+  const ranges = kids.map((node, i) => offsets(node) ?? before?.[i] ?? null);
+  // Fallback neighbours in two linear passes: the end of the nearest positioned element before,
+  // and the start of the nearest one after.
+  const prevEnd: number[] = new Array(kids.length);
+  for (let i = 0, last = 0; i < kids.length; i++) {
+    prevEnd[i] = last;
+    if (ranges[i]) last = ranges[i]!.end;
+  }
+  const nextStart: number[] = new Array(kids.length);
+  for (let i = kids.length - 1, next = source.length; i >= 0; i--) {
+    nextStart[i] = next;
+    if (ranges[i]) next = ranges[i]!.start;
+  }
   for (let i = 0; i < kids.length; i++) {
     const node = kids[i];
     if (isDropSpot(node)) continue;
-    let range = offsets(node) ?? before?.[i] ?? null;
+    let range = ranges[i];
     if (!range) {
-      let from = 0;
-      for (let j = i - 1; j >= 0; j--) {
-        const r = offsets(kids[j]);
-        if (r) {
-          from = r.end;
-          break;
-        }
-      }
-      let to = source.length;
-      for (let j = i + 1; j < kids.length; j++) {
-        const r = offsets(kids[j]);
-        if (r) {
-          to = r.start;
-          break;
-        }
-      }
-      const gap = source.slice(from, to);
+      // Only a lone element without a position can take the source between its neighbours; a run
+      // of them (which would all share one range) gets none and joins a neighbour when dropping.
+      const alone = !(i > 0 && !ranges[i - 1] && !isDropSpot(kids[i - 1])) && !(i + 1 < kids.length && !ranges[i + 1] && !isDropSpot(kids[i + 1]));
+      if (!alone) continue;
+      const from = prevEnd[i];
+      const gap = source.slice(from, nextStart[i]);
       const lead = gap.length - gap.trimStart().length;
       const body = gap.trim();
       // Nothing of its own between the neighbours (e.g. footnotes defined mid-note): no offsets.

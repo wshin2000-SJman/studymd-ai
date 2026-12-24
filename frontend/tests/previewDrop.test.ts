@@ -104,8 +104,8 @@ test('groupPreviewBlocks: elements without offsets join the block before (or the
     { item: 'footnotes' },
   ]);
   assert.deepEqual(g, [
-    { items: ['lead', 'p1', 'math'], start: 0, end: 4 },
-    { items: ['p2', 'footnotes'], start: 10, end: 14 },
+    { items: ['lead', 'p1', 'math'], anchor: 1, start: 0, end: 4 },
+    { items: ['p2', 'footnotes'], anchor: 0, start: 10, end: 14 },
   ]);
   assert.deepEqual(groupPreviewBlocks([{ item: 'x' }]), []);
 });
@@ -181,4 +181,37 @@ test('preview drop: KaTeX, hr and raw html blocks have offsets; footnotes join t
   assert.deepEqual(tags, ['p', 'span', 'hr', 'div', 'p+section']);
   assert.equal(dropOn(md, 1), md.replace('$$\n\n---', () => `$$\n${M}\n\n---`));
   assert.equal(dropOn(md, 2), md.replace('---\n', `---\n${M}\n`));
+});
+
+test('previewDropLineY: with footnotes folded into the last block, the line sits where the marker renders', () => {
+  const withNotes = [
+    { start: 0, end: 5, top: 0, bottom: 20 },
+    // p (30..50) followed by the footnotes section (60..200), one group.
+    { start: 7, end: 12, top: 30, bottom: 200, markBottom: 50, markNextTop: 60 },
+  ];
+  const t = previewDropOffset(withNotes, 180);
+  assert.deepEqual(t, { kind: 'after', offset: 12 });
+  assert.equal(previewDropLineY(withNotes, t), 55);
+});
+
+test('addTopSourcePositions fallback: a lone block takes the gap, a run of them gets none', async () => {
+  const { addTopSourcePositions } = await import('../src/utils/rehypeTopSourcePositions.ts');
+  const el = (start?: number, end?: number) => ({
+    type: 'element',
+    tagName: 'x',
+    properties: {} as Record<string, unknown>,
+    position: start === undefined ? undefined : { start: { offset: start }, end: { offset: end } },
+  });
+  const src = 'p\n\n$$\na\n$$\n\n$$\nb\n$$\n\nq\n';
+  const loneSrc = 'p\n\n$$\na\n$$\n\nq\n';
+  const lone2 = { type: 'root', children: [el(0, 1), el(), el(loneSrc.indexOf('q'), loneSrc.length - 1)] };
+  addTopSourcePositions(lone2, loneSrc);
+  assert.deepEqual(
+    [lone2.children[1].properties.dataSrcStart, lone2.children[1].properties.dataSrcEnd],
+    [3, loneSrc.indexOf('$$\n\nq') + 2]
+  );
+  const run = { type: 'root', children: [el(0, 1), el(), el(), el(src.indexOf('q'), src.length - 1)] };
+  addTopSourcePositions(run, src);
+  assert.equal(run.children[1].properties.dataSrcStart, undefined);
+  assert.equal(run.children[2].properties.dataSrcStart, undefined);
 });

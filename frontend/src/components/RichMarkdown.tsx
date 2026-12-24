@@ -339,6 +339,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
   }) => {
     // Once per shown text (not per keystroke: the preview only redraws when `content` changes).
     const contentHasMarker = useMemo(() => hasDropSpot(content), [content]);
+    const dropPinBlocks = sourcePositions && (showVirtualDropSpot || Boolean(onMoveDropSpot));
     const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
     // Bumped when an add-on finishes loading, so the note renders again with it.
     const [extrasLoaded, setExtrasLoaded] = useState(0);
@@ -370,15 +371,16 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
 
     const rehypePlugins = useMemo<RehypePlugins>(() => {
       const list = [...BASE_REHYPE_PLUGINS];
-      // Offsets on every top-level block (KaTeX ones too), for dropping the preview pin.
-      if (sourcePositions) list.push(rehypeRecordTopPositions);
+      // Offsets on every top-level block (KaTeX ones too), for dropping the preview pin. Only the
+      // note preview: chat answers keep their own blocks for "clip part".
+      if (dropPinBlocks) list.push(rehypeRecordTopPositions);
       if (needs.math && mathPlugin) list.push(mathPlugin);
       if (needs.code && codePlugin) list.push(codePlugin);
-      if (sourcePositions) list.push(rehypeTopSourcePositions);
+      if (dropPinBlocks) list.push(rehypeTopSourcePositions);
       return list;
       // extrasLoaded: re-read the module-level plugins after one finishes loading.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [needs.math, needs.code, extrasLoaded, sourcePositions]);
+    }, [needs.math, needs.code, extrasLoaded, dropPinBlocks]);
 
     // Heading ids come from the same TOC list the sidebar uses (looked up by
     // source line), so clicking a TOC entry always finds its heading.

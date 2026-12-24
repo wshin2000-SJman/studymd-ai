@@ -358,12 +358,20 @@ test('dropSpotLanding: an HTML block ending the note gets a blank line before th
   assert.equal(dropSpotLanding('a\n\nb\n', 0).blankBefore, false);
 });
 
-test('markers inside $$ are kept as text: not found, not stripped, not removed', () => {
+test('markers inside $$ are not found, but placing, removing and stripping take them out', () => {
   const md = `a\n\n$$\n${M}\n$$\n`;
   assert.equal(findDropSpot(md), null);
-  assert.equal(stripDropSpots(md), md);
-  assert.deepEqual(removeDropSpotChanges(md), []);
-  // Placing a pin adds a new marker and leaves the one in the math block alone.
-  const placed = applyChanges(md, placeDropSpotChanges(md, 1));
-  assert.equal(placed, `a\n${M}\n\n$$\n${M}\n$$\n`);
+  assert.equal(stripDropSpots(md), 'a\n\n$$\n$$\n');
+  assert.equal(applyChanges(md, removeDropSpotChanges(md)), 'a\n\n$$\n$$\n');
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 1)), `a\n${M}\n\n$$\n$$\n`);
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\na\n\n$$\n$$\n`);
+});
+
+test('an unclosed $$ hides a later marker from finding, but a new placement removes the stale one', () => {
+  const md = `$$ x\ny\n\n${M}\n`;
+  assert.equal(findDropSpot(md), null);
+  assert.equal(stripDropSpots(md), '$$ x\ny\n\n');
+  const placed = applyChanges(md, placeDropSpotAtTopChanges(md));
+  assert.equal(placed.split(M).length - 1, 1);
+  assert.ok(placed.startsWith(M));
 });
