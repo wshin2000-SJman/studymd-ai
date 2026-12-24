@@ -21,7 +21,7 @@ use crate::config::{atomic_write_bytes, file_error_text};
 use crate::server::err_resp;
 use crate::notes::{
     blocking, notes_root, notes_root_writable, rename_no_replace, resolve_existing_folder_path,
-    resolve_existing_note_path, TRASH_DIR,
+    resolve_existing_file_path, FileKind, TRASH_DIR,
 };
 use crate::AppState;
 
@@ -242,8 +242,14 @@ fn restored_name(path: &str, folder: bool, n: u32) -> String {
     let label = crate::tr!("복원됨", "restored");
     let suffix = if n <= 1 { format!(" ({label})") } else { format!(" ({label} {n})") };
     if !folder {
-        if let Some(stem) = path.strip_suffix(".md").or_else(|| path.strip_suffix(".MD")) {
-            return format!("{stem}{suffix}.md");
+        // `n.md` → `n (restored).md`; html and pdf files keep their own extension too.
+        let name_start = path.rfind('/').map_or(0, |i| i + 1);
+        if let Some(dot) = path[name_start..].rfind('.') {
+            let (stem, ext) = path.split_at(name_start + dot);
+            let known = [".md", ".html", ".htm", ".pdf"].iter().any(|k| ext.eq_ignore_ascii_case(k));
+            if known && !stem[name_start..].is_empty() {
+                return format!("{stem}{suffix}{ext}");
+            }
         }
     }
     format!("{path}{suffix}")
@@ -253,7 +259,8 @@ fn resolve(root: &Path, path: &str, folder: bool) -> Option<PathBuf> {
     if folder {
         resolve_existing_folder_path(path, root).ok()
     } else {
-        resolve_existing_note_path(path, root).ok()
+        // Html and pdf keep their extension; anything else is a note (`.md` appended).
+        resolve_existing_file_path(path, root).ok().map(|(p, _)| p)
     }
 }
 
@@ -328,7 +335,8 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                     // note lives at the old path now (then they may be that note's). Copied
                     // instead of moved while another trash item still refers to the old path.
                     if let Some(old) = recorded.as_deref() {
-                        if !folder && old != path && !crate::history::note_lives(root, old) {
+                        let is_note = matches!(FileKind::from_name(old), None | Some(FileKind::Md));
+                        if !folder && is_note && old != path && !crate::history::note_lives(root, old) {
                             let moved = if references(root).refers_to(old) {
                                 crate::history::copy_history(root, old, &path)
                             } else {

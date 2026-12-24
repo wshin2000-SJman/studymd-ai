@@ -3,6 +3,8 @@ export interface NoteSummary {
   name: string;
   updated_at: string;
   size: number;
+  /** Missing from older servers: a note. */
+  kind?: "md" | "html" | "pdf";
 }
 
 export interface NoteContent {
@@ -123,8 +125,10 @@ export interface TocItem {
 export interface SearchMatch {
   path: string;
   name: string;
+  /** 0 for an html page. */
   line: number;
   snippet: string;
+  kind?: "md" | "html" | "pdf";
 }
 
 /** One `[[...]]` found by the server (`GET /api/notes/links`). */

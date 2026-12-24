@@ -2325,6 +2325,49 @@ pub(crate) mod tests {
         body_json(resp).await
     }
 
+    async fn notes_dir_of(app: &Router, token: &str) -> std::path::PathBuf {
+        let caps = get_json(app, "/api/capabilities", token).await;
+        std::path::PathBuf::from(caps["notes_dir"].as_str().unwrap())
+    }
+
+    fn kinds(v: &serde_json::Value) -> Vec<(String, String)> {
+        let mut out: Vec<_> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["path"].as_str().unwrap().to_string(), n["kind"].as_str().unwrap().to_string()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn list_without_kinds_all_is_md_only() {
+        let (app, token) = test_app().await;
+        let dir = notes_dir_of(&app, &token).await;
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.md", "b.html", "c.pdf", "d.markdown"] {
+            std::fs::write(dir.join(n), "hello").unwrap();
+        }
+        let md = get_json(&app, "/api/notes", &token).await;
+        assert_eq!(kinds(&md), vec![("a.md".to_string(), "md".to_string())]);
+        let all = get_json(&app, "/api/notes?kinds=all", &token).await;
+        let mut want = vec![("a.md", "md"), ("b.html", "html"), ("d.markdown", "md")];
+        if cfg!(feature = "mobile") {
+            want.push(("c.pdf", "pdf"));
+        }
+        want.sort();
+        let want: Vec<_> = want.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(kinds(&all), want);
+        // Search: html is found only with kinds=all; pdf never.
+        let s = get_json(&app, "/api/notes/search?q=hello", &token).await;
+        assert_eq!(s.as_array().unwrap().len(), 1);
+        assert_eq!(s[0]["kind"], "md");
+        let s = get_json(&app, "/api/notes/search?q=hello&kinds=all", &token).await;
+        assert!(s.as_array().unwrap().iter().any(|m| m["kind"] == "html" && m["line"] == 0), "{s}");
+        assert!(s.as_array().unwrap().iter().all(|m| m["kind"] != "pdf"), "{s}");
+    }
+
     #[cfg(feature = "mobile")]
     async fn status_of(app: &Router, uri: &str, token: &str) -> u16 {
         get_with_token(app, uri, token).await.status().as_u16()

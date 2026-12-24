@@ -42,6 +42,8 @@ pub struct NoteSummary {
     pub name: String,
     pub updated_at: String,
     pub size: u64,
+    /// `"md"`, `"html"` or `"pdf"`.
+    pub kind: &'static str,
     /// Internal only (stats cache key); not part of the API.
     #[serde(skip)]
     pub mtime_ns: u128,
@@ -175,12 +177,60 @@ pub struct NotePathQuery {
 #[derive(Debug, Deserialize)]
 pub struct SearchQueryParams {
     pub q: String,
+    /// `all`: html (and pdf on the phone) files are included too.
+    #[serde(default)]
+    pub kinds: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListQueryParams {
+    #[serde(default)]
+    pub kinds: Option<String>,
+}
+
+fn wants_all_kinds(kinds: &Option<String>) -> bool {
+    kinds.as_deref() == Some("all")
+}
+
+/// What a file in the library is, by its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Md,
+    Html,
+    /// Only the phone build lists pdf files.
+    #[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+    Pdf,
+}
+
+impl FileKind {
+    /// `.md`/`.markdown` are notes, `.html`/`.htm` pages, `.pdf` (phone build only) PDFs.
+    pub fn from_name(name: &str) -> Option<FileKind> {
+        let lower = name.to_lowercase();
+        let ext = lower.rsplit_once('.')?.1;
+        match ext {
+            "md" | "markdown" => Some(FileKind::Md),
+            "html" | "htm" => Some(FileKind::Html),
+            #[cfg(feature = "mobile")]
+            "pdf" => Some(FileKind::Pdf),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileKind::Md => "md",
+            FileKind::Html => "html",
+            FileKind::Pdf => "pdf",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct SearchMatch {
     pub path: String,
     pub name: String,
+    pub kind: &'static str,
+    /// 1-based line in a note; 0 for an html page (its text has no lines).
     pub line: usize,
     pub snippet: String,
 }
@@ -570,8 +620,62 @@ fn resolve_note_path_as(note_path: &str, root: &Path, names: Names) -> Result<Pa
             last.push_str(".md");
         }
     }
+    probe_no_symlinks(&parts, root)
+}
+
+/// A file that is already on the disk and may be a note, an html page or a pdf: html and pdf
+/// names keep their extension, anything else is a note (`.md` is appended as for notes).
+pub(crate) fn resolve_existing_file_path(path: &str, root: &Path) -> Result<(PathBuf, FileKind), Response> {
+    resolve_file_path_as(path, root, Names::Existing)
+}
+
+fn resolve_file_path_as(path: &str, root: &Path, names: Names) -> Result<(PathBuf, FileKind), Response> {
+    let mut parts = validate_segments_as(path, names)?;
+    let last = parts.last_mut().expect("validate_segments never returns an empty path");
+    let kind = match FileKind::from_name(last) {
+        Some(k @ (FileKind::Html | FileKind::Pdf)) => k,
+        _ => {
+            if !last.to_lowercase().ends_with(".md") {
+                last.push_str(".md");
+            }
+            FileKind::Md
+        }
+    };
+    Ok((probe_no_symlinks(&parts, root)?, kind))
+}
+
+/// The rename target for a file of `kind`: html and pdf keep their kind (`.htm` and `.html`
+/// count as one), so the new name must end like one of its own; a note is as before.
+pub(crate) fn resolve_rename_file_target(new_name: &str, root: &Path, kind: FileKind) -> Result<PathBuf, Response> {
+    if kind == FileKind::Md {
+        return resolve_rename_target(new_name, root);
+    }
+    let last = new_name.rsplit(['/', '\\']).next().unwrap_or("");
+    if FileKind::from_name(last) != Some(kind) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            crate::tr!(
+                "이 파일은 같은 종류의 이름으로만 바꿀 수 있습니다.",
+                "This file can only be renamed to a name of the same kind."
+            ),
+        ));
+    }
+    let strict = resolve_file_path_as(new_name, root, Names::New).map(|(p, _)| p);
+    if strict.is_ok() {
+        return strict;
+    }
+    if let Some((parent, file)) = new_name.rsplit_once('/') {
+        if resolve_existing_folder_path(parent, root).is_ok_and(|d| d.is_dir()) {
+            validate_segments(file)?;
+            return resolve_file_path_as(new_name, root, Names::Existing).map(|(p, _)| p);
+        }
+    }
+    strict
+}
+
+fn probe_no_symlinks(parts: &[String], root: &Path) -> Result<PathBuf, Response> {
     let mut probe = root.to_path_buf();
-    for seg in &parts {
+    for seg in parts {
         probe.push(seg);
         if let Ok(meta) = fs::symlink_metadata(&probe) {
             if meta.file_type().is_symlink() {
@@ -633,7 +737,14 @@ fn resolve_folder_path_as(folder_path: &str, root: &Path, names: Names) -> Resul
 }
 
 /// Returns the notes and whether the scan stopped early (too many notes or folders too deep).
+/// Only `.md` notes: stats, links and history pruning walk this one.
 pub(crate) fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
+    scan_library_files(root, false)
+}
+
+/// One walk over the library. `all` false: the `.md` notes only (what the app always listed).
+/// `all` true: every file `FileKind::from_name` knows (`.markdown`, html, and pdf on the phone).
+pub(crate) fn scan_library_files(root: &Path, all: bool) -> (Vec<NoteSummary>, bool) {
     let mut notes = Vec::new();
     let mut truncated = false;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -649,6 +760,18 @@ pub(crate) fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
             if meta.file_type().is_symlink() {
                 continue;
             }
+            let kind = if meta.is_file() && !entry.file_name().to_string_lossy().starts_with('.') {
+                let n = entry.file_name().to_string_lossy().to_string();
+                if all {
+                    FileKind::from_name(&n)
+                } else if n.to_lowercase().ends_with(".md") {
+                    Some(FileKind::Md)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let name_os = entry.file_name();
             let name_str = name_os.to_string_lossy();
             if meta.is_dir() {
@@ -660,10 +783,7 @@ pub(crate) fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
                 } else {
                     truncated = true;
                 }
-            } else if meta.is_file()
-                && !name_str.starts_with('.')
-                && name_str.to_lowercase().ends_with(".md")
-            {
+            } else if kind.is_some() {
                 if notes.len() >= MAX_NOTES_COUNT {
                     truncated = true;
                     break 'outer;
@@ -679,6 +799,7 @@ pub(crate) fn scan_markdown_files(root: &Path) -> (Vec<NoteSummary>, bool) {
                         name: stem,
                         updated_at: format_mtime(&meta),
                         size: meta.len(),
+                        kind: kind.map_or("md", FileKind::as_str),
                         mtime_ns: mtime_ns(&meta),
                     });
                 }
@@ -734,7 +855,8 @@ fn count_footnotes(text: &str) -> usize {
         .count()
 }
 
-pub async fn list_notes(State(state): State<Arc<AppState>>) -> Response {
+pub async fn list_notes(State(state): State<Arc<AppState>>, Query(q): Query<ListQueryParams>) -> Response {
+    let all = wants_all_kinds(&q.kinds);
     blocking(move || {
         let root = get_notes_root(&state);
         // Never answer an empty list for a folder that isn't there or can't be read: that looks
@@ -743,7 +865,7 @@ pub async fn list_notes(State(state): State<Arc<AppState>>) -> Response {
             "ok" => {}
             status => return folder_problem_resp(&root, status),
         }
-        let (notes, truncated) = scan_markdown_files(&root);
+        let (notes, truncated) = scan_library_files(&root, all);
         let mut resp = Json(notes).into_response();
         if truncated {
             resp.headers_mut().insert("x-notes-truncated", header::HeaderValue::from_static("true"));
@@ -848,42 +970,171 @@ pub async fn search_notes(
     if q.is_empty() {
         return Json(Vec::<SearchMatch>::new()).into_response();
     }
+    let all = wants_all_kinds(&params.kinds);
     let root = notes_root(&state).await;
-    let matches = tokio::task::spawn_blocking(move || {
-        let q_lower = q.to_lowercase();
-        let (notes, _) = scan_markdown_files(&root);
-        let mut results = Vec::new();
-        for note in notes {
-            if results.len() >= 50 {
-                break;
+    let matches = tokio::task::spawn_blocking(move || search_at(&root, &q, all)).await.unwrap_or_default();
+    Json(matches).into_response()
+}
+
+/// Up to 50 matches: lines of notes, and (`all`) the visible text of html pages, one match per
+/// page. Pdfs are never searched.
+fn search_at(root: &Path, q: &str, all: bool) -> Vec<SearchMatch> {
+    let q_lower = q.to_lowercase();
+    let (notes, _) = scan_library_files(root, all);
+    let mut results = Vec::new();
+    for note in notes {
+        if results.len() >= 50 {
+            break;
+        }
+        if note.size as usize > MAX_NOTE_BYTES || note.kind == "pdf" {
+            continue;
+        }
+        let target = root.join(&note.path);
+        let Ok(raw) = fs::read_to_string(&target) else {
+            continue;
+        };
+        if note.kind == "html" {
+            let text = html_visible_text(&raw);
+            if let Some(snippet) = html_snippet(&text, &q_lower) {
+                results.push(SearchMatch { path: note.path.clone(), name: note.name.clone(), kind: "html", line: 0, snippet });
             }
-            if note.size as usize > MAX_NOTE_BYTES {
-                continue;
-            }
-            let target = root.join(&note.path);
-            let Ok(raw) = fs::read_to_string(&target) else {
-                continue;
-            };
-            for (idx, line) in raw.trim_start_matches('\u{feff}').lines().enumerate() {
-                if line.to_lowercase().contains(&q_lower) {
-                    let snippet: String = line.trim().chars().take(140).collect();
-                    results.push(SearchMatch {
-                        path: note.path.clone(),
-                        name: note.name.clone(),
-                        line: idx + 1,
-                        snippet,
-                    });
-                    if results.len() >= 50 {
-                        break;
-                    }
+            continue;
+        }
+        for (idx, line) in raw.trim_start_matches('\u{feff}').lines().enumerate() {
+            if line.to_lowercase().contains(&q_lower) {
+                let snippet: String = line.trim().chars().take(140).collect();
+                results.push(SearchMatch {
+                    path: note.path.clone(),
+                    name: note.name.clone(),
+                    kind: "md",
+                    line: idx + 1,
+                    snippet,
+                });
+                if results.len() >= 50 {
+                    break;
                 }
             }
         }
-        results
-    })
-    .await
-    .unwrap_or_default();
-    Json(matches).into_response()
+    }
+    results
+}
+
+/// Up to 140 characters of `text` around the first match of `q_lower`.
+fn html_snippet(text: &str, q_lower: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = text.to_lowercase().chars().collect();
+    let needle: Vec<char> = q_lower.chars().collect();
+    // `to_lowercase` can change a text's length (rare scripts): then show the start.
+    let pos = if lower.len() == chars.len() {
+        lower.windows(needle.len()).position(|w| w == needle.as_slice())?
+    } else {
+        text.to_lowercase().contains(q_lower).then_some(0)?
+    };
+    let start = pos.saturating_sub(40);
+    Some(chars[start..].iter().take(140).collect())
+}
+
+/// The text a reader sees in an html page: no `<script>`/`<style>`, comments or tags,
+/// entities decoded, white space collapsed.
+pub(crate) fn html_visible_text(html: &str) -> String {
+    const INLINE: &[&str] = &[
+        "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "font", "i", "ins", "kbd", "mark",
+        "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
+    ];
+    let lower = html.to_ascii_lowercase(); // same byte offsets as `html`
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0;
+    while i < html.len() {
+        let Some(off) = html[i..].find('<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        out.push_str(&html[i..i + off]);
+        i += off;
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            i = rest[4..].find("-->").map_or(html.len(), |e| i + 4 + e + 3);
+            continue;
+        }
+        if !rest[1..].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
+            out.push('<'); // a lone "<" in the text
+            i += 1;
+            continue;
+        }
+        // The end of the tag: the first ">" outside quotes.
+        let mut quote = None;
+        let mut end = None;
+        for (k, c) in rest.char_indices().skip(1) {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '>') => {
+                    end = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break }; // an unfinished tag: drop the rest
+        let closing = rest[1..].starts_with('/');
+        let name: String = rest[1..end].trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        i += end + 1;
+        if !closing && (name == "script" || name == "style") {
+            let close = format!("</{name}");
+            i = match lower[i..].find(&close) {
+                Some(e) => {
+                    let after = i + e;
+                    html[after..].find('>').map_or(html.len(), |g| after + g + 1)
+                }
+                None => html.len(),
+            };
+            out.push(' ');
+            continue;
+        }
+        if !INLINE.contains(&name.as_str()) {
+            out.push(' ');
+        }
+    }
+    decode_entities(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest[1..].find(';').filter(|&e| e <= 10).and_then(|e| {
+            let name = &rest[1..1 + e];
+            let ch = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
+                    Some(h) => u32::from_str_radix(h, 16).ok(),
+                    None => n.parse::<u32>().ok(),
+                })
+                .and_then(char::from_u32),
+            }?;
+            Some((ch, e + 2))
+        });
+        match decoded {
+            Some((ch, used)) => {
+                out.push(ch);
+                rest = &rest[used..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub async fn list_folders(State(state): State<Arc<AppState>>) -> Response {
@@ -1259,8 +1510,9 @@ pub async fn read_note(State(state): State<Arc<AppState>>, Query(q): Query<ReadN
 
 /// Time, hash and read-only flag of a note, without its text (re-checking an open note).
 fn read_note_meta_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_existing_note_path(&note_path, root) {
-        Ok(p) => p,
+    let target = match resolve_existing_file_path(&note_path, root) {
+        Ok((p, FileKind::Md)) => p,
+        Ok(_) => return not_a_note(),
         Err(r) => return r,
     };
     let meta = match fs::metadata(&target) {
@@ -1287,9 +1539,18 @@ fn read_note_meta_at(root: &Path, note_path: String) -> Response {
     .into_response()
 }
 
+/// An html page or pdf asked for as a note (the viewer routes serve those).
+fn not_a_note() -> Response {
+    err_resp(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        crate::tr!("노트가 아닌 파일이라 글로 열 수 없습니다.", "This file isn't a note, so it can't be opened as text."),
+    )
+}
+
 fn read_note_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_existing_note_path(&note_path, root) {
-        Ok(p) => p,
+    let target = match resolve_existing_file_path(&note_path, root) {
+        Ok((p, FileKind::Md)) => p,
+        Ok(_) => return not_a_note(),
         Err(r) => return r,
     };
     let Ok(meta) = fs::metadata(&target) else {
@@ -1773,14 +2034,14 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
     // A rename moves the note's history: never at the same time as a save or the trash's
     // history removal.
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let src = match resolve_existing_note_path(note_path, root) {
-        Ok(p) => p,
+    let (src, kind) = match resolve_existing_file_path(note_path, root) {
+        Ok(v) => v,
         Err(r) => return r,
     };
     if !src.is_file() {
         return err_resp(StatusCode::NOT_FOUND, crate::tr!("원본 노트를 찾을 수 없습니다.", "The original note wasn't found."));
     }
-    let dst = match resolve_rename_target(&new_name, root) {
+    let dst = match resolve_rename_file_target(&new_name, root, kind) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1795,7 +2056,9 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
         // Keep the text under its old name first (a rename never loses text, so a failure
         // here doesn't stop it; the window is told).
         let old_rel = rel_path(&src, root, note_path.to_string());
-        if let Ok(bytes) = fs::read(&src) {
+        // Html and pdf files have no earlier versions.
+        let bytes = if kind == FileKind::Md { fs::read(&src) } else { Err(std::io::Error::from(std::io::ErrorKind::Unsupported)) };
+        if let Ok(bytes) = bytes {
             if let Err(e) = crate::history::snapshot(root, &old_rel, &bytes) {
                 crate::applog::warn("history", &format!("couldn't keep an earlier version of {old_rel} before a rename: {e}"));
                 history_warning = true;
@@ -1821,10 +2084,24 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
             }
         }
         let new_rel = rel_path(&dst, root, new_name.clone());
-        if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
-            crate::applog::warn("history", &format!("couldn't move the earlier versions of {old_rel} to {new_rel}: {e}"));
-            history_warning = true;
+        if kind == FileKind::Md {
+            if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
+                crate::applog::warn("history", &format!("couldn't move the earlier versions of {old_rel} to {new_rel}: {e}"));
+                history_warning = true;
+            }
         }
+    }
+
+    if kind != FileKind::Md {
+        let meta = fs::metadata(&dst).ok();
+        return Json(serde_json::json!({
+            "path": rel_path(&dst, root, new_name),
+            "name": stem_of(&dst),
+            "kind": kind.as_str(),
+            "updated_at": meta.as_ref().map(format_mtime).unwrap_or_default(),
+            "size": meta.as_ref().map_or(0, |m| m.len()),
+        }))
+        .into_response();
     }
 
     let raw = fs::read(&dst).unwrap_or_default();
@@ -1913,8 +2190,8 @@ pub async fn delete_note(
 }
 
 fn delete_note_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_existing_note_path(&note_path, root) {
-        Ok(p) => p,
+    let (target, kind) = match resolve_existing_file_path(&note_path, root) {
+        Ok(v) => v,
         Err(r) => return r,
     };
     if !target.is_file() {
@@ -1923,7 +2200,8 @@ fn delete_note_at(root: &Path, note_path: String) -> Response {
     // The note goes to the trash whole; its history stays at its path for a restore.
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut history_warning = false;
-    if let Ok(bytes) = fs::read(&target) {
+    let bytes = if kind == FileKind::Md { fs::read(&target).ok() } else { None };
+    if let Some(bytes) = bytes {
         let rel = rel_path(&target, root, note_path.clone());
         if let Err(e) = crate::history::snapshot(root, &rel, &bytes) {
             crate::applog::warn("history", &format!("couldn't keep an earlier version of {rel} before a delete: {e}"));
@@ -2808,5 +3086,140 @@ mod tests {
         fs::write(r.p().join("b.md"), "b").unwrap();
         assert_eq!(parts(rename_note_at(r.p(), "a.md", "b".into())).await.0, StatusCode::CONFLICT);
         assert!(history_copies(r.p(), "a.md").is_empty());
+    }
+
+    // ---- html and pdf files in the library ----
+
+    fn kinds_of(root: &Path, all: bool) -> Vec<(String, &'static str)> {
+        let mut v: Vec<_> = scan_library_files(root, all).0.into_iter().map(|n| (n.path, n.kind)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn scan_lists_html_and_kinds() {
+        let r = Root::new();
+        for n in ["a.md", "b.html", "c.htm", "d.pdf", "e.txt", "f.markdown"] {
+            fs::write(r.p().join(n), "x").unwrap();
+        }
+        let mut want = vec![("a.md".to_string(), "md"), ("b.html".into(), "html"), ("c.htm".into(), "html"), ("f.markdown".into(), "md")];
+        if cfg!(feature = "mobile") {
+            want.push(("d.pdf".into(), "pdf"));
+        }
+        want.sort();
+        assert_eq!(kinds_of(r.p(), true), want);
+        // Without `kinds=all` the list is what it always was: `.md` notes only.
+        assert_eq!(kinds_of(r.p(), false), vec![("a.md".to_string(), "md")]);
+        assert_eq!(listed(r.p()), vec!["a.md"]);
+        // Stats never count html or pdf.
+        assert_eq!(library_stats(r.p(), &StatsCache::default()).total_notes, 1);
+    }
+
+    #[test]
+    fn file_kind_from_name() {
+        assert_eq!(FileKind::from_name("A.MD"), Some(FileKind::Md));
+        assert_eq!(FileKind::from_name("a.markdown"), Some(FileKind::Md));
+        assert_eq!(FileKind::from_name("a.HTM"), Some(FileKind::Html));
+        assert_eq!(FileKind::from_name("a.txt"), None);
+        assert_eq!(FileKind::from_name("a.pdf"), if cfg!(feature = "mobile") { Some(FileKind::Pdf) } else { None });
+    }
+
+    #[test]
+    fn html_visible_text_strips_scripts_and_tags() {
+        assert_eq!(html_visible_text("<p>A&amp;B</p><script>x()</script><style>p{}</style>"), "A&B");
+        assert_eq!(html_visible_text("<!-- hi --><div>one</div>\n<div> two&nbsp;&#65;&#x42; &lt;b&gt;</div>"), "one two AB <b>");
+        assert_eq!(html_visible_text("he<b>llo</b> a < b <SCRIPT type=x>if (a<b) 1</SCRIPT>end"), "hello a < b end");
+        assert_eq!(html_visible_text("<a href=\"x>y\">link</a>"), "link");
+    }
+
+    #[tokio::test]
+    async fn search_finds_html_text_not_markup() {
+        let r = Root::new();
+        fs::write(r.p().join("p.html"), "<div>hello <b>there</b></div><script>hidden()</script>").unwrap();
+        fs::write(r.p().join("n.md"), "hello md").unwrap();
+        let q = |q: &str, all: bool| search_at(r.p(), q, all);
+        assert!(q("div", true).is_empty());
+        assert!(q("hidden", true).is_empty());
+        let hits = q("hello", true);
+        assert_eq!(hits.len(), 2);
+        let h = hits.iter().find(|m| m.kind == "html").unwrap();
+        assert_eq!((h.path.as_str(), h.line), ("p.html", 0));
+        assert_eq!(h.snippet, "hello there");
+        // Without kinds=all only notes are searched.
+        let md_only = q("hello", false);
+        assert_eq!(md_only.len(), 1);
+        assert_eq!(md_only[0].kind, "md");
+    }
+
+    #[tokio::test]
+    async fn rename_html_keeps_kind_and_makes_no_history() {
+        let r = Root::new();
+        fs::write(r.p().join("b.html"), "<p>x</p>").unwrap();
+        let (st, body) = parts(rename_note_at(r.p(), "b.html", "sub/b2.html".into())).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], "sub/b2.html");
+        assert_eq!(body["kind"], "html");
+        assert!(r.p().join("sub/b2.html").is_file() && !r.p().join("b.html").exists());
+        assert!(!r.p().join(".history").exists(), "no history for html");
+        // htm and html are the same kind; another kind is refused and nothing moves.
+        assert_eq!(parts(rename_note_at(r.p(), "sub/b2.html", "sub/b3.htm".into())).await.0, StatusCode::OK);
+        assert_eq!(parts(rename_note_at(r.p(), "sub/b3.htm", "b.md".into())).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(parts(rename_note_at(r.p(), "sub/b3.htm", "b".into())).await.0, StatusCode::BAD_REQUEST);
+        assert!(r.p().join("sub/b3.htm").is_file());
+        assert!(!r.p().join(".history").exists());
+        // A note keeps working as before.
+        fs::write(r.p().join("n.md"), "n").unwrap();
+        assert_eq!(parts(rename_note_at(r.p(), "n", "m".into())).await.0, StatusCode::OK);
+        assert!(r.p().join("m.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn delete_html_goes_to_trash_and_restores_with_its_extension() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join("sub")).unwrap();
+        fs::write(r.p().join("sub/p.html"), "<p>x</p>").unwrap();
+        let (st, body) = parts(delete_note_at(r.p(), "sub/p.html".into())).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(!r.p().join("sub/p.html").exists());
+        assert!(!r.p().join(".history").exists(), "no history for html");
+        let items = crate::trash::list_items(r.p());
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].kind, items[0].original_path.as_str()), ("note", "sub/p.html"));
+        let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], "sub/p.html");
+        assert!(r.p().join("sub/p.html").is_file());
+        // A taken name gets "(restored)" before the extension.
+        let _ = delete_note_at(r.p(), "sub/p.html".into());
+        fs::write(r.p().join("sub/p.html"), "new").unwrap();
+        let items = crate::trash::list_items(r.p());
+        let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
+        assert_eq!(st, StatusCode::OK);
+        let p = body["path"].as_str().unwrap();
+        assert!(p.ends_with(").html") && p.starts_with("sub/p ("), "{p}");
+    }
+
+    #[cfg(feature = "mobile")]
+    #[tokio::test]
+    async fn delete_pdf_goes_to_trash_without_history() {
+        let r = Root::new();
+        fs::write(r.p().join("d.pdf"), b"%PDF-1.4").unwrap();
+        let (st, body) = parts(delete_note_at(r.p(), "d.pdf".into())).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(!r.p().join("d.pdf").exists());
+        assert!(!r.p().join(".history").exists());
+        let items = crate::trash::list_items(r.p());
+        assert_eq!(items[0].original_path, "d.pdf");
+        let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
+        assert_eq!((st, body["path"].as_str()), (StatusCode::OK, Some("d.pdf")));
+        assert!(r.p().join("d.pdf").is_file());
+    }
+
+    #[tokio::test]
+    async fn read_html_as_note_is_415() {
+        let r = Root::new();
+        fs::write(r.p().join("p.html"), "<p>x</p>").unwrap();
+        assert_eq!(parts(read_note_at(r.p(), "p.html".into())).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(parts(read_note_meta_at(r.p(), "p.html".into())).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }
