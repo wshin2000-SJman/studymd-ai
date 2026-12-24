@@ -19,6 +19,8 @@ interface SettingsModalProps {
   onBeforeNotesDirChange?: () => Promise<boolean>;
   /** True when the real settings could not be loaded: saving is blocked so defaults never overwrite them. */
   readOnly?: boolean;
+  /** Called after Google Drive sync updates local files. */
+  onSynced?: () => void;
 }
 
 /** Providers that can use their own server address (Base URL). */
@@ -62,6 +64,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaved,
   onBeforeNotesDirChange,
   readOnly = false,
+  onSynced,
 }) => {
   const initialThemeRef = useRef<ThemeId>(getSavedTheme());
   const [theme, setTheme] = useState<ThemeId>(initialThemeRef.current);
@@ -295,7 +298,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Plugins (applied at once, not on save) */}
           <PluginsSection />
           {/* Google Drive sync (applied at once, not on save) */}
-          <GoogleDriveSyncSection />
+          <GoogleDriveSyncSection onSynced={onSynced} />
           {/* Local notes directory */}
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-300">

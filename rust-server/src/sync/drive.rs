@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::applog;
 use crate::config::atomic_write_bytes;
 use crate::launch::{ct_eq, random_hex};
 use crate::sync::engine::{DriveApi, RemoteFile};
@@ -17,6 +18,8 @@ const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const DRIVE_CHANGES_URL: &str = "https://www.googleapis.com/drive/v3/changes";
+const DRIVE_START_PAGE_TOKEN_URL: &str = "https://www.googleapis.com/drive/v3/changes/startPageToken";
 const DRIVE_ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about";
 const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SYNC_AUTH_FILE: &str = "sync_auth.json";
@@ -43,9 +46,13 @@ impl OAuthConfig {
                     .map(str::to_string)
                     .filter(|s| !s.is_empty())
             });
+        let client_secret = client_secret.map(|s| s.trim().to_string());
+        if let Some(sec) = client_secret.as_deref() {
+            applog::register_secret(sec);
+        }
         Some(Self {
             client_id: client_id.trim().to_string(),
-            client_secret: client_secret.map(|s| s.trim().to_string()),
+            client_secret,
         })
     }
 }
@@ -59,12 +66,22 @@ pub struct SyncAuth {
     pub account_email: Option<String>,
 }
 
+fn register_auth_secrets(auth: &SyncAuth) {
+    applog::register_secret(&auth.refresh_token);
+    if let Some(tok) = auth.access_token.as_deref() {
+        applog::register_secret(tok);
+    }
+}
+
 pub fn load_auth(data_dir: &Path) -> Option<SyncAuth> {
     let text = fs::read_to_string(data_dir.join(SYNC_AUTH_FILE)).ok()?;
-    serde_json::from_str(&text).ok()
+    let auth: SyncAuth = serde_json::from_str(&text).ok()?;
+    register_auth_secrets(&auth);
+    Some(auth)
 }
 
 pub fn save_auth(data_dir: &Path, auth: &SyncAuth) -> Result<(), String> {
+    register_auth_secrets(auth);
     fs::create_dir_all(data_dir).map_err(|e| format!("create_dir_all: {e}"))?;
     let bytes = serde_json::to_vec_pretty(auth).map_err(|e| e.to_string())?;
     let path = data_dir.join(SYNC_AUTH_FILE);
@@ -101,6 +118,8 @@ impl OAuthFlows {
         let mut raw_verifier = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw_verifier);
         let verifier = base64url_encode(&raw_verifier);
+        applog::register_one_time_secret(&state);
+        applog::register_one_time_secret(&verifier);
         let challenge = pkce_challenge(&verifier);
         let redirect_uri = format!("http://127.0.0.1:{port}/oauth/google/callback");
 
@@ -177,6 +196,8 @@ pub async fn exchange_code(
     let refresh_token = tok
         .refresh_token
         .ok_or_else(|| "Google did not return a refresh_token (try reconnecting)".to_string())?;
+    applog::register_secret(&refresh_token);
+    applog::register_secret(&tok.access_token);
     let expires_at = tok.expires_in.map(|s| chrono::Utc::now().timestamp() + s - 60);
     let email = fetch_account_email(client, &tok.access_token).await.ok();
     Ok(SyncAuth {
@@ -520,6 +541,44 @@ impl DriveApi for ReqwestDrive {
                 return Err(format!("drive trash HTTP {}", resp.status()));
             }
             Ok(())
+        })
+    }
+
+    fn check_changes(&self, change_token: Option<&str>) -> Result<(bool, Option<String>), String> {
+        self.rt.block_on(async {
+            let Some(tok) = change_token else {
+                let resp = self
+                    .client
+                    .get(DRIVE_START_PAGE_TOKEN_URL)
+                    .bearer_auth(&self.token)
+                    .send()
+                    .await
+                    .map_err(|e| format!("drive startPageToken: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("drive startPageToken HTTP {}", resp.status()));
+                }
+                let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                return Ok((true, v["startPageToken"].as_str().map(str::to_string)));
+            };
+            let resp = self
+                .client
+                .get(DRIVE_CHANGES_URL)
+                .bearer_auth(&self.token)
+                .query(&[
+                    ("pageToken", tok),
+                    ("pageSize", "1"),
+                    ("fields", "newStartPageToken,changes(fileId)"),
+                ])
+                .send()
+                .await
+                .map_err(|e| format!("drive changes: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("drive changes HTTP {}", resp.status()));
+            }
+            let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let has_changes = v["changes"].as_array().map(|a| !a.is_empty()).unwrap_or(true);
+            let next = v["newStartPageToken"].as_str().map(str::to_string);
+            Ok((has_changes, next))
         })
     }
 }

@@ -204,7 +204,17 @@ pub async fn oauth_callback(
 }
 
 #[cfg(feature = "desktop")]
-pub async fn sync_now(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize, Default)]
+pub struct SyncNowQuery {
+    pub reason: Option<String>,
+}
+
+#[cfg(feature = "desktop")]
+pub async fn sync_now(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SyncNowQuery>,
+) -> Response {
+    let poll_only = q.reason.as_deref() == Some("poll");
     let _guard = state.sync.lock.lock().await;
     let Some(cfg) = drive::OAuthConfig::from_env() else {
         return err_resp(
@@ -235,7 +245,7 @@ pub async fn sync_now(State(state): State<Arc<AppState>>) -> Response {
     let rt = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(move || {
         let api = drive::ReqwestDrive::new(client, token, rt);
-        engine::sync_once(&notes_root, &data_dir, &api)
+        engine::sync_with_options(&notes_root, &data_dir, &api, poll_only)
     })
     .await
     .map_err(|e| format!("sync task failed: {e}"))
@@ -245,14 +255,16 @@ pub async fn sync_now(State(state): State<Arc<AppState>>) -> Response {
     match result {
         Ok(summary) => {
             *state.sync.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            *state.sync.last_summary.lock().unwrap_or_else(|p| p.into_inner()) = Some(summary.clone());
-            applog::info(
-                "sync",
-                &format!(
-                    "sync ok: +{} up, +{} down, {} conflicts",
-                    summary.uploaded, summary.downloaded, summary.conflicts
-                ),
-            );
+            if !summary.unchanged {
+                *state.sync.last_summary.lock().unwrap_or_else(|p| p.into_inner()) = Some(summary.clone());
+                applog::info(
+                    "sync",
+                    &format!(
+                        "sync ok: +{} up, +{} down, {} conflicts",
+                        summary.uploaded, summary.downloaded, summary.conflicts
+                    ),
+                );
+            }
             Json(serde_json::json!({ "ok": true, "summary": summary })).into_response()
         }
         Err(e) => {

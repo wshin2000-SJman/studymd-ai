@@ -22,6 +22,8 @@ import {
   deleteNote,
   getErrorBody,
   getErrorStatus,
+  getSyncStatus,
+  triggerSyncNow,
   getLibraryStats,
   getNote,
   getNoteMeta,
@@ -2052,6 +2054,67 @@ export default function App() {
     });
   }, [refreshNotes, showFolderProblemFrom, showToast]);
 
+  const syncConnectedRef = useRef(false);
+  const syncDebounceTimerRef = useRef<number | null>(null);
+  const handleSynced = useCallback(() => {
+    void refreshNotes(false).catch(() => {});
+    void recheckOpenNote();
+  }, [recheckOpenNote, refreshNotes]);
+
+  const runBackgroundSync = useCallback(
+    async (reason?: 'poll') => {
+      if (!syncConnectedRef.current || !navigator.onLine) return;
+      try {
+        const { summary } = await triggerSyncNow(reason);
+        if (summary.downloaded > 0 || summary.conflicts > 0 || summary.trashed_local > 0) {
+          handleSynced();
+        }
+      } catch {
+        // Offline or transient network error: stay quiet per spec and retry on next trigger.
+      }
+    },
+    [handleSynced]
+  );
+
+  // Google Drive auto-sync: once at startup + incremental 3-minute poll while visible.
+  useEffect(() => {
+    let alive = true;
+    let pollId: number | null = null;
+    void getSyncStatus()
+      .then((s) => {
+        if (!alive) return;
+        syncConnectedRef.current = s.connected;
+        if (s.connected) {
+          void runBackgroundSync();
+        }
+        pollId = window.setInterval(() => {
+          if (document.hidden || !syncConnectedRef.current) return;
+          void runBackgroundSync('poll');
+        }, 3 * 60 * 1000);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      if (pollId !== null) window.clearInterval(pollId);
+    };
+  }, [runBackgroundSync]);
+
+  // Debounced auto-sync 5 s after a note save when connected to Google Drive.
+  useEffect(() => {
+    if (savedTick === 0 || !syncConnectedRef.current) return;
+    if (syncDebounceTimerRef.current !== null) window.clearTimeout(syncDebounceTimerRef.current);
+    syncDebounceTimerRef.current = window.setTimeout(() => {
+      syncDebounceTimerRef.current = null;
+      void runBackgroundSync();
+    }, 5000);
+    return () => {
+      if (syncDebounceTimerRef.current !== null) {
+        window.clearTimeout(syncDebounceTimerRef.current);
+        syncDebounceTimerRef.current = null;
+      }
+    };
+  }, [savedTick, runBackgroundSync]);
+
   const handleJumpToHeading = useCallback((item: TocItem) => {
     setJumpTarget({ ...item });
     setMobileTab('note');
@@ -2497,7 +2560,11 @@ export default function App() {
           <SettingsModal
             settings={settings ?? FALLBACK_SETTINGS}
             readOnly={!settings}
-            onClose={() => setShowSettings(false)}
+            onClose={() => {
+              setShowSettings(false);
+              void getSyncStatus().then((s) => { syncConnectedRef.current = s.connected; }).catch(() => {});
+            }}
+            onSynced={handleSynced}
             onBeforeNotesDirChange={ensureSavedBeforeLeave}
             onSaved={async (updated) => {
               const dirChanged = (settings?.notes_dir ?? '') !== updated.notes_dir;

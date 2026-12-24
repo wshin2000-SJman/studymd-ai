@@ -9,8 +9,13 @@ import {
 } from '../api/client';
 import { useT } from '../i18n/useT';
 
+interface GoogleDriveSyncSectionProps {
+  /** Called after a sync modifies local files (downloads, conflicts, local trash). */
+  onSynced?: () => void;
+}
+
 /** Google Drive sync controls inside Desktop Settings (applied immediately, not on Save). */
-export const GoogleDriveSyncSection: React.FC = () => {
+export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ onSynced }) => {
   const tr = useT();
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -50,8 +55,11 @@ export const GoogleDriveSyncSection: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      await triggerSyncNow();
+      const { summary } = await triggerSyncNow();
       await load();
+      if (summary.downloaded > 0 || summary.conflicts > 0 || summary.trashed_local > 0) {
+        onSynced?.();
+      }
     } catch (err) {
       setError((err as Error).message || String(err));
       await load();

@@ -1011,6 +1011,7 @@ export interface SyncSummary {
   trashed_local: number;
   trashed_remote: number;
   skipped: number;
+  unchanged?: boolean;
   last_sync_at: string;
 }
 
@@ -1033,8 +1034,9 @@ export async function startGoogleDriveOAuth(): Promise<{ auth_url: string }> {
   return apiJson<{ auth_url: string }>('/api/sync/oauth/start', { method: 'POST' });
 }
 
-export async function triggerSyncNow(): Promise<{ ok: boolean; summary: SyncSummary }> {
-  return apiJson<{ ok: boolean; summary: SyncSummary }>('/api/sync/now', { method: 'POST' }, 120_000);
+export async function triggerSyncNow(reason?: 'poll'): Promise<{ ok: boolean; summary: SyncSummary }> {
+  const path = reason ? `/api/sync/now?reason=${encodeURIComponent(reason)}` : '/api/sync/now';
+  return apiJson<{ ok: boolean; summary: SyncSummary }>(path, { method: 'POST' }, 120_000);
 }
 
 export async function disconnectGoogleDrive(): Promise<void> {

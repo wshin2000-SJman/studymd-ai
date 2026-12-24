@@ -38,6 +38,7 @@ pub struct SyncEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncState {
     pub root_folder_id: Option<String>,
+    pub change_token: Option<String>,
     pub last_sync_at: Option<String>,
     #[serde(default)]
     pub entries: BTreeMap<String, SyncEntry>,
@@ -51,6 +52,7 @@ pub struct SyncSummary {
     pub trashed_local: usize,
     pub trashed_remote: usize,
     pub skipped: usize,
+    pub unchanged: bool,
     pub last_sync_at: String,
 }
 
@@ -67,14 +69,39 @@ pub trait DriveApi {
         bytes: &[u8],
     ) -> Result<RemoteFile, String>;
     fn trash_file(&self, file_id: &str) -> Result<(), String>;
+    /// Cheap incremental check (`changes.list`). Returns `(has_remote_changes, next_change_token)`.
+    fn check_changes(&self, _change_token: Option<&str>) -> Result<(bool, Option<String>), String> {
+        Ok((true, None))
+    }
 }
 
 const SYNC_EXTENSIONS: &[&str] = &[
     "md", "markdown", "html", "htm", "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "avif",
 ];
 
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_valid_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg.starts_with('.') || seg == ".." {
+        return false;
+    }
+    if seg.ends_with([' ', '.']) {
+        return false;
+    }
+    if seg.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()) {
+        return false;
+    }
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    !WINDOWS_RESERVED.contains(&stem.as_str())
+}
+
 /// Whether a relative path (`/`-separated) is eligible for sync: no hidden segments (`.history`,
-/// `.trash`, dotfiles), no traversal, and an allowed study-material/asset extension.
+/// `.trash`, dotfiles), no traversal, cross-platform safe (including Windows), and an allowed
+/// study-material/asset extension.
 pub fn is_syncable_rel(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
         return false;
@@ -84,7 +111,7 @@ pub fn is_syncable_rel(rel: &str) -> bool {
         return false;
     }
     for seg in &parts {
-        if seg.is_empty() || seg.starts_with('.') || *seg == ".." {
+        if !is_valid_segment(seg) {
             return false;
         }
     }
@@ -221,9 +248,48 @@ pub fn save_state(data_dir: &Path, state: &SyncState) -> Result<(), String> {
     atomic_write_bytes(&data_dir.join(SYNC_STATE_FILE), &bytes, false).map_err(|e| e.to_string())
 }
 
-/// Runs one full 3-way sync pass between `notes_root` and Google Drive.
+/// Runs one 3-way sync pass between `notes_root` and Google Drive.
+/// When `poll_only` is true (periodic background check), uses `api.check_changes` first and skips
+/// the full remote tree listing when neither remote nor local files changed.
 pub fn sync_once(notes_root: &Path, data_dir: &Path, api: &dyn DriveApi) -> Result<SyncSummary, String> {
+    sync_with_options(notes_root, data_dir, api, false)
+}
+
+pub fn sync_with_options(
+    notes_root: &Path,
+    data_dir: &Path,
+    api: &dyn DriveApi,
+    poll_only: bool,
+) -> Result<SyncSummary, String> {
     let mut state = load_state(data_dir);
+    let (local_map, mut skipped) = scan_local(notes_root)?;
+
+    let mut next_change_token = state.change_token.clone();
+    if poll_only && state.root_folder_id.is_some() && state.change_token.is_some() {
+        let local_unchanged = local_map.len() == state.entries.len()
+            && local_map
+                .iter()
+                .all(|(k, l)| state.entries.get(k).is_some_and(|e| e.md5 == l.md5));
+        if local_unchanged {
+            let (has_remote, new_tok) = api.check_changes(state.change_token.as_deref())?;
+            if let Some(t) = new_tok {
+                next_change_token = Some(t);
+            }
+            if !has_remote {
+                let now_iso = chrono::Utc::now().to_rfc3339();
+                state.change_token = next_change_token;
+                state.last_sync_at = Some(now_iso.clone());
+                save_state(data_dir, &state)?;
+                return Ok(SyncSummary {
+                    skipped,
+                    unchanged: true,
+                    last_sync_at: now_iso,
+                    ..SyncSummary::default()
+                });
+            }
+        }
+    }
+
     let root_id = match state.root_folder_id.clone() {
         Some(id) => id,
         None => {
@@ -233,7 +299,10 @@ pub fn sync_once(notes_root: &Path, data_dir: &Path, api: &dyn DriveApi) -> Resu
         }
     };
 
-    let (local_map, mut skipped) = scan_local(notes_root)?;
+    if let Ok((_, Some(tok))) = api.check_changes(None) {
+        next_change_token = Some(tok);
+    }
+
     let remote_list = api.list_tree(&root_id)?;
     let mut remote_map: BTreeMap<String, RemoteFile> = BTreeMap::new();
     for rf in remote_list {
@@ -378,6 +447,7 @@ pub fn sync_once(notes_root: &Path, data_dir: &Path, api: &dyn DriveApi) -> Resu
 
     let now_iso = chrono::Utc::now().to_rfc3339();
     state.entries = next_entries;
+    state.change_token = next_change_token;
     state.last_sync_at = Some(now_iso.clone());
     save_state(data_dir, &state)?;
     summary.last_sync_at = now_iso;
@@ -517,6 +587,14 @@ mod tests {
         assert!(!is_syncable_rel(".trash/a.md"));
         assert!(!is_syncable_rel("../escape.md"));
         assert!(!is_syncable_rel("notes.exe"));
+        // Windows-illegal characters, trailing dot/space, and reserved device names
+        assert!(!is_syncable_rel("bad:name.md"));
+        assert!(!is_syncable_rel("dir/a?b.md"));
+        assert!(!is_syncable_rel("dir/trail.md "));
+        assert!(!is_syncable_rel("dir/trail.md."));
+        assert!(!is_syncable_rel("dir /a.md"));
+        assert!(!is_syncable_rel("CON.md"));
+        assert!(!is_syncable_rel("sub/nul.html"));
     }
 
     #[test]
