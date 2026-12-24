@@ -58,6 +58,19 @@ def drag(page, face, to_x, to_y, mid_shot=None):
     assert page.locator(".mtl-drop-spot-indicator").count() == 0, "drop line left behind"
 
 
+def wobble(page, face, dx=3, dy=10):
+    """Press the pin, move it a few pixels (past the drag threshold) and let go near the same place."""
+    x, y = center(face.bounding_box())
+    page.mouse.move(x, y)
+    page.mouse.down()
+    for i in range(1, 5):
+        page.mouse.move(x + dx * i / 4, y + dy * i / 4)
+        page.wait_for_timeout(30)
+    page.mouse.up()
+    page.wait_for_timeout(200)
+    assert page.locator(".mtl-drop-spot-indicator").count() == 0, "drop line left behind"
+
+
 def pins_virtual(page):
     ed, pv = page.locator(EDITOR_PIN), page.locator(PREVIEW_PIN)
     return (
@@ -91,6 +104,12 @@ def check_pins(page):
     wait_for(lambda: pins_virtual(page), 10, "split again")
     untouched(page, 1, "back to split")
     print("ok: (a) virtual pin in the editor and the preview, file untouched")
+    # A small wobble of either virtual pin is a drop on its own place: nothing is written.
+    wobble(page, page.locator(EDITOR_PIN).locator(".mtl-drop-spot__face"))
+    wobble(page, page.locator(PREVIEW_PIN).locator(".mtl-drop-spot__face"))
+    untouched(page, 2, "virtual pin wobble")
+    assert pins_virtual(page)
+    print("ok: (a) a small wobble of the virtual pins writes nothing")
 
     # (b) the preview pin onto the lower half of the first paragraph.
     p = page.locator(FIRST_P).bounding_box()
@@ -102,6 +121,13 @@ def check_pins(page):
              and "virtual" not in (page.locator(EDITOR_PIN).get_attribute("class") or ""), 10, "real pin in the editor")
     assert "virtual" not in (page.locator(PREVIEW_PIN).get_attribute("class") or "")
     print("ok: (b) preview drop wrote the marker after the first paragraph")
+    # A small wobble of the real pins leaves the marker where it is.
+    wobble(page, page.locator(EDITOR_PIN).locator(".mtl-drop-spot__face"))
+    wobble(page, page.locator(PREVIEW_PIN).locator(".mtl-drop-spot__face"), dy=-10)
+    page.wait_for_timeout(1500)
+    assert read("dp.md") == AFTER_FIRST, f"wobble moved the marker: {read('dp.md')!r}"
+    assert page.get_by_text(MODIFIED).count() == 0, "wobble marked the note modified"
+    print("ok: (b) a small wobble of the real pins writes nothing")
 
     # (c) the editor pin to the top line, then undo.
     line1 = page.locator(".cm-content .cm-line").first.bounding_box()

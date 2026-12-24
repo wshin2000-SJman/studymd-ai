@@ -4,9 +4,10 @@ import { findDropSpot, isMathDelimiterLine } from '../utils/dropSpot.ts';
 
 /**
  * The editor's drop pin as a state field, without any DOM (so node tests can run it). The widget
- * itself comes from `makeWidget`: `virtual` is true when the note has no marker line.
+ * itself comes from `makeWidget`: `virtual` is true when the note has no marker line; `readOnly`
+ * when the note can't be changed (the pin is shown but can't be dragged or removed).
  */
-export type DropSpotWidgetFactory = (virtual: boolean) => WidgetType;
+export type DropSpotWidgetFactory = (virtual: boolean, readOnly: boolean) => WidgetType;
 
 const FENCE_LINE_RE = /^\s*(```|~~~)/;
 const MARK_TEXT = 'mtl-drop-spot';
@@ -22,16 +23,17 @@ function docHasMarkText(doc: Text): boolean {
  * Whole-document scan; runs only when the cheap checks in `update` say it matters. The marker line
  * is the one `findDropSpot` picks (the same rule as insertion and the preview). With none, a virtual
  * pin is drawn after the last line (a widget, not a replace: the text is untouched). A read-only
- * note shows no pin.
+ * note shows its marker line as a pin that can't be moved, and no virtual pin.
  */
 function build(state: EditorState, makeWidget: DropSpotWidgetFactory, markText: boolean): DecorationSet {
-  if (state.readOnly) return Decoration.none;
   const doc = state.doc;
+  const readOnly = state.readOnly;
   const spot = markText ? findDropSpot(doc.toString()) : null;
   if (spot) {
-    return Decoration.set([Decoration.replace({ widget: makeWidget(false), block: true }).range(spot.from, spot.to)]);
+    return Decoration.set([Decoration.replace({ widget: makeWidget(false, readOnly), block: true }).range(spot.from, spot.to)]);
   }
-  return Decoration.set([Decoration.widget({ widget: makeWidget(true), block: true, side: 1 }).range(doc.length)]);
+  if (readOnly) return Decoration.none;
+  return Decoration.set([Decoration.widget({ widget: makeWidget(true, false), block: true, side: 1 }).range(doc.length)]);
 }
 
 /** Whole lines touched by `tr` (old and new side), passed to `check` until it says yes. */
@@ -66,7 +68,11 @@ export function dropSpotField(makeWidget: DropSpotWidgetFactory): StateField<Dro
       return { deco: build(state, makeWidget, markText), markText };
     },
     update(value, tr) {
-      if (tr.startState.readOnly !== tr.state.readOnly) return { ...value, deco: build(tr.state, makeWidget, value.markText) };
+      if (tr.startState.readOnly !== tr.state.readOnly) {
+        // The same transaction may also change the text: look for marker text again then.
+        const markText = tr.docChanged ? docHasMarkText(tr.state.doc) : value.markText;
+        return { deco: build(tr.state, makeWidget, markText), markText };
+      }
       if (!tr.docChanged) return value;
       // Ordinary typing just maps the decoration, so a big note is not rescanned. Only an edit to
       // marker text checks the whole note for marker text again.

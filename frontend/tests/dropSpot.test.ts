@@ -7,6 +7,7 @@ import {
   findDropSpot,
   hasDropSpot,
   insertAtDropSpot,
+  moveDropSpotChanges,
   placeDropSpotAtTopChanges,
   placeDropSpotChanges,
   removeDropSpotChanges,
@@ -374,4 +375,37 @@ test('an unclosed $$ hides a later marker from finding, but a new placement remo
   const placed = applyChanges(md, placeDropSpotAtTopChanges(md));
   assert.equal(placed.split(M).length - 1, 1);
   assert.ok(placed.startsWith(M));
+});
+
+// ---- Dragging the pin onto its own place changes nothing (final review I1) ------------------
+
+test('moveDropSpotChanges: a drop onto the marker line itself is a no-op', () => {
+  for (const md of [`# H\n${M}\n- a\n- b\n\nZ`, `X\n${M}\nY\n\nZ`, `X\n\nY\n${M}\n`]) {
+    const at = md.indexOf(M);
+    assert.deepEqual(moveDropSpotChanges(md, at), [], md);
+    assert.deepEqual(moveDropSpotChanges(md, at + 5), [], md);
+    assert.deepEqual(moveDropSpotChanges(md, at + M.length), [], md);
+  }
+});
+
+test('moveDropSpotChanges: a landing that only swaps blank lines is a no-op', () => {
+  const md = `a\n\n${M}\n\nb`;
+  // Right below "a" is the same place on screen (only blank lines between).
+  assert.deepEqual(moveDropSpotChanges(md, 0), []);
+  assert.deepEqual(moveDropSpotChanges(`${M}\n\na`, 'top'), []);
+});
+
+test('moveDropSpotChanges: the virtual pin dropped at the end writes nothing', () => {
+  const md = 'a\n\nb\n';
+  assert.deepEqual(moveDropSpotChanges(md, md.length), []);
+  assert.deepEqual(moveDropSpotChanges(md, md.indexOf('b')), []);
+  assert.deepEqual(moveDropSpotChanges('', 0), []);
+});
+
+test('moveDropSpotChanges: a real move still moves', () => {
+  const md = `a\n\n${M}\n\nb\n`;
+  assert.equal(applyChanges(md, moveDropSpotChanges(md, md.indexOf('b'))), `a\n\n\nb\n${M}\n`);
+  assert.equal(applyChanges(md, moveDropSpotChanges(md, 'top')), `${M}\na\n\n\nb\n`);
+  const plain = 'a\n\nb\n';
+  assert.equal(applyChanges(plain, moveDropSpotChanges(plain, 0)), `a\n${M}\n\nb\n`);
 });

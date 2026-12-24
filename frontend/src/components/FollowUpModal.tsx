@@ -23,8 +23,11 @@ interface FollowUpModalProps {
   activeModel: string;
   settings: AppSettings;
   settingsLoaded: boolean;
-  /** Whether the note has a drop spot; decides the starting insert mode when the dialog opens. */
-  hasDropSpot: boolean;
+  /** Whether "put it at the drop spot" is offered (without a marker it means the end of the note). */
+  offerDropSpot: boolean;
+  /** Whether the note has a real marker line when the dialog opens: only then is the drop spot
+   *  the starting insert mode (otherwise "below the passage", as before the drop pin). */
+  hasRealDropSpot: boolean;
   onToast: (msg: string) => void;
   onClose: () => void;
   onApply: (question: string, answer: string, mode: InsertMode) => void;
@@ -56,7 +59,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   activeModel,
   settings,
   settingsLoaded,
-  hasDropSpot,
+  offerDropSpot,
+  hasRealDropSpot,
   onToast,
   onClose,
   onApply,
@@ -65,9 +69,11 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
   const tr = useT();
   const quickPrompts = [tr.followUpQuick1, tr.followUpQuick2, tr.followUpQuick3, tr.followUpQuick4];
   const [question, setQuestion] = useState(() => t().followUpDefaultQuestion);
-  const [chosenMode, setInsertMode] = useState<InsertMode>(() => (hasDropSpot ? 'drop_spot' : 'below_details'));
-  // The spot may be removed while the dialog is open: then fall back to the normal default.
-  const insertMode: InsertMode = chosenMode === 'drop_spot' && !hasDropSpot ? 'below_details' : chosenMode;
+  const [chosenMode, setInsertMode] = useState<InsertMode>(() =>
+    offerDropSpot && hasRealDropSpot ? 'drop_spot' : 'below_details'
+  );
+  // When the option is not offered, fall back to the normal default.
+  const insertMode: InsertMode = chosenMode === 'drop_spot' && !offerDropSpot ? 'below_details' : chosenMode;
   const [answer, setAnswer] = useState('');
   /** The question the current answer belongs to (the input may have been edited since). */
   const [askedQuestion, setAskedQuestion] = useState('');
@@ -229,8 +235,8 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             <label className="mb-2 block text-xs font-medium text-slate-300">
               {tr.followUpInsertHow}
             </label>
-            <div className={`grid grid-cols-1 gap-2 ${hasDropSpot ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}`}>
-              {hasDropSpot && (
+            <div className={`grid grid-cols-1 gap-2 ${offerDropSpot ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}`}>
+              {offerDropSpot && (
                 <button
                   type="button"
                   onClick={() => setInsertMode('drop_spot')}

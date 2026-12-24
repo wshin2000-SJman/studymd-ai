@@ -17,7 +17,7 @@
 - 미리보기 `RichMarkdown`은 props가 같으면 다시 그리지 않는다(`sameRender`). 여기에 넘기는 콜백이 글자마다 새로 만들어지면 큰 노트 분할 보기에서 키마다 전체를 다시 그린다(547 KB에서 0.12초). 콜백 안에서 바뀌는 값은 ref로 읽는다.
 - 넣을 자리 표시 줄은 `<!-- mtl-drop-spot -->` 이고, 넣기는 모두 `utils/dropSpot.ts`의 `insertAtDropSpot`/`applyDropSpotAnswer`로 한다. AI에게 보낼 노트 글은 `stripDropSpots`를 거친다. 노트 전체를 훑는 검사를 키 입력마다 돌리지 않는다(550 KB 노트).
 - 어느 줄이 넣을 자리 표시 줄인지는 `utils/dropSpot.ts`의 `markerLineFlags` 한 곳에서 정한다(혼자 있는 줄, 들여쓰기 3칸까지, 코드 펜스·`$$` 수식 블록 밖). 넣기·편집기 핀(`dropSpotField`)·미리보기 핀(`remarkDropSpot`)이 모두 이 규칙을 따른다. 다만 옮기기·지우기·`stripDropSpots`는 `$$` 안의 표시 줄도 지운다: 닫히지 않은 `$$`가 있으면 그 뒤의 표시 줄은 안 보이게 되는데, 그 줄이 노트에 남거나 AI에게 가면 안 된다.
-- 넣을 자리 핀은 노트에 표시 줄이 없으면 맨 끝의 가상 핀(`mtl-drop-spot--virtual`)이고 아무것도 쓰지 않는다(열기만 해서 노트가 바뀌면 안 된다). 핀을 놓는 일은 편집기·미리보기·도구 막대 모두 `placeDropSpotChanges`/`placeDropSpotAtTopChanges`로만 한다. 브라우저 확인은 `e2e/drop-pin/run.sh`.
+- 넣을 자리 핀은 노트에 표시 줄이 없으면 맨 끝의 가상 핀(`mtl-drop-spot--virtual`)이고 아무것도 쓰지 않는다(열기만 해서 노트가 바뀌면 안 된다). 핀을 놓는 일은 편집기·미리보기·도구 막대 모두 `placeDropSpotChanges`/`placeDropSpotAtTopChanges`로만 한다. 끌어 놓기는 `moveDropSpotChanges`를 거친다: 핀 제자리(표시 줄 위, 빈 줄만 다른 자리, 가상 핀을 맨 끝에)에 놓으면 아무것도 바꾸지 않는다(살짝 흔들기만 해도 노트가 "수정됨"이 되면 안 된다). 미리보기 가상 핀은 rehype(`rehypeVirtualDropSpot`)로 각주 칸 위에 넣는다(덧붙인 글이 나타나는 자리). 브라우저 확인은 `e2e/drop-pin/run.sh`.
 - 채팅 답 아래 단추 줄은 `sticky bottom-0`이다. 스크롤 칸에 아래쪽 padding을 주면 줄이 그만큼 위에 붙어 그 밑으로 글자가 비친다(목록 끝 여백은 마지막 메시지 뒤의 빈 div로 둔다).
 - 새 화면 문구는 frontend/src/i18n/ko.ts·en.ts 에, 새 서버 사용자용 문구는 i18n::tr / tr! 로 넣는다. 한국어 문구를 비교하거나 고쳐 쓰지 않는다.
 - 위키링크(`[[...]]`) 해석 규칙(대소문자·NFC·`.md`·`#`·같은 폴더 우선·`/이름`=맨 위 폴더)은 `frontend/src/utils/wikiLink.ts` 한 곳에만 있다. 서버 `links.rs`는 원본 대상 글자만 모아 준다. 링크·백링크·그래프는 설정의 "추가 기능" 스위치(localStorage `studymd_links_feature`)가 켜졌을 때만 불러온다.

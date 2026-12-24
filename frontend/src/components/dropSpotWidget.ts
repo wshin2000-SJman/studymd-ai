@@ -4,14 +4,13 @@ import logo from '../assets/logo-192.png';
 import { getLang, t, type Lang } from '../i18n/index.ts';
 import {
   dropSpotLanding,
-  placeDropSpotAtTopChanges,
-  placeDropSpotChanges,
+  moveDropSpotChanges,
   removeDropSpotChanges,
 } from '../utils/dropSpot.ts';
 import { dropSpotField } from './dropSpotField.ts';
 
 /** Pointer moves under this many pixels are a click, not a drag. */
-const DRAG_THRESHOLD = 4;
+const DRAG_THRESHOLD = 6;
 /** Near the editor's top or bottom edge (px), a drag scrolls the editor. */
 const AUTOSCROLL_EDGE = 32;
 const AUTOSCROLL_MAX_STEP = 18;
@@ -33,11 +32,14 @@ interface Landing {
   offset: number;
   blankBefore: boolean;
   top: boolean;
+  /** Dropping here leaves the pin where it is (moveDropSpotChanges gives no changes). */
+  same: boolean;
 }
 
 function landingFor(doc: string, target: DropTarget): Landing {
-  if (target === 'top') return { offset: 0, blankBefore: false, top: true };
-  return { ...dropSpotLanding(doc, target), top: false };
+  const same = moveDropSpotChanges(doc, target).length === 0;
+  if (target === 'top') return { offset: 0, blankBefore: false, top: true, same };
+  return { ...dropSpotLanding(doc, target), top: false, same };
 }
 
 /** Screen y of the drop line for `landing`; cheap, so it is redrawn on every move and scroll
@@ -85,6 +87,11 @@ function startDrag(view: EditorView, down: PointerEvent): void {
       landingKey = key;
       landingDoc = view.state.doc;
       landing = landingFor(view.state.doc.toString(), target);
+    }
+    if (landing.same) {
+      // Over the pin's own place: nothing would change, so no drop line.
+      indicator.style.display = 'none';
+      return;
     }
     const content = view.contentDOM.getBoundingClientRect();
     indicator.style.display = 'block';
@@ -142,8 +149,8 @@ function startDrag(view: EditorView, down: PointerEvent): void {
     if (!wasDragging || !view.dom.isConnected || view.state.readOnly) return;
     const at = dropTargetAt(view, e.clientX, e.clientY);
     if (at === null) return;
-    const doc = view.state.doc.toString();
-    const changes = at === 'top' ? placeDropSpotAtTopChanges(doc) : placeDropSpotChanges(doc, at);
+    // A drop onto the pin's own place changes nothing (see moveDropSpotChanges).
+    const changes = moveDropSpotChanges(view.state.doc.toString(), at);
     if (changes.length) view.dispatch({ changes, userEvent: 'move.dropspot' });
   };
   const onKey = (e: KeyboardEvent) => {
@@ -162,14 +169,16 @@ function startDrag(view: EditorView, down: PointerEvent): void {
 
 class DropSpotWidget extends WidgetType {
   /** `virtual`: no marker line in the note; the pin is drawn at the end and writes nothing. */
+  /** `readOnly`: a read-only note; the pin is shown but can't be dragged or removed. */
   constructor(
     readonly lang: Lang,
     readonly virtual: boolean,
+    readonly readOnly: boolean,
   ) {
     super();
   }
   eq(other: DropSpotWidget): boolean {
-    return other.lang === this.lang && other.virtual === this.virtual;
+    return other.lang === this.lang && other.virtual === this.virtual && other.readOnly === this.readOnly;
   }
   toDOM(view: EditorView): HTMLElement {
     const tr = t();
@@ -177,8 +186,12 @@ class DropSpotWidget extends WidgetType {
     root.className = this.virtual ? 'mtl-drop-spot mtl-drop-spot--virtual' : 'mtl-drop-spot';
     const face = document.createElement('span');
     face.className = 'mtl-drop-spot__face';
-    face.title = tr.dropSpotDragHint;
-    face.addEventListener('pointerdown', (e) => startDrag(view, e));
+    if (this.readOnly) {
+      face.style.cursor = 'default';
+    } else {
+      face.title = tr.dropSpotDragHint;
+      face.addEventListener('pointerdown', (e) => startDrag(view, e));
+    }
     const img = document.createElement('img');
     img.src = logo;
     img.alt = '';
@@ -190,7 +203,7 @@ class DropSpotWidget extends WidgetType {
     const line = document.createElement('span');
     line.className = 'mtl-drop-spot__line';
     root.append(face, bubble, line);
-    if (!this.virtual) {
+    if (!this.virtual && !this.readOnly) {
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'mtl-drop-spot__remove';
@@ -214,5 +227,5 @@ class DropSpotWidget extends WidgetType {
 /** A fresh field per call, so a language switch (reconfigure) rebuilds the widget text. */
 export function dropSpotExtension(): Extension {
   const lang = getLang();
-  return dropSpotField((virtual) => new DropSpotWidget(lang, virtual));
+  return dropSpotField((virtual, readOnly) => new DropSpotWidget(lang, virtual, readOnly));
 }

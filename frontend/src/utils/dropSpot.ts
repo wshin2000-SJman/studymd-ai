@@ -369,6 +369,35 @@ export function placeDropSpotAtTopChanges(md: string): TextChange[] {
   return diffChange(md, `${DROP_SPOT_MARK}${eol(md)}${stripDropSpots(md)}`);
 }
 
+/** Non-blank characters before `end` in `md` (marker text in the counted part never reaches it). */
+function contentBefore(md: string, end: number): number {
+  let n = 0;
+  for (let i = 0; i < end; i++) {
+    const c = md.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) n++;
+  }
+  return n;
+}
+
+/**
+ * Changes for dragging the pin to `target` (a document offset, or 'top'), or none when that is
+ * where the pin already is: a drop onto the marker line itself, or one whose marker would only
+ * swap blank lines with the current one (the same place on screen). Without a marker the pin
+ * waits at the end of the note, so a drop that would put the marker after all the text is none
+ * too: a tiny wobble while pressing the pin never edits the note.
+ */
+export function moveDropSpotChanges(md: string, target: number | 'top'): TextChange[] {
+  const spot = findDropSpot(md);
+  if (spot && target !== 'top' && target >= spot.from && target <= spot.to) return [];
+  const changes = target === 'top' ? placeDropSpotAtTopChanges(md) : placeDropSpotChanges(md, target);
+  if (!changes.length) return changes;
+  const next = applyChanges(md, changes);
+  const nextSpot = findDropSpot(next);
+  if (!nextSpot) return changes;
+  const before = spot ? contentBefore(md, spot.from) : contentBefore(md, md.length);
+  return contentBefore(next, nextSpot.from) === before ? [] : changes;
+}
+
 /** Changes that remove every marker line (see markerLineFlags). */
 export function removeDropSpotChanges(md: string): TextChange[] {
   return diffChange(md, stripDropSpots(md));

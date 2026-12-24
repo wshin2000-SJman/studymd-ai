@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
 import { WidgetType, type DecorationSet } from '@codemirror/view';
 import { markdown } from '@codemirror/lang-markdown';
 import { dropSpotField } from '../src/components/dropSpotField.ts';
@@ -9,19 +9,21 @@ const M = '<!-- mtl-drop-spot -->';
 
 class FakeWidget extends WidgetType {
   readonly virtual: boolean;
-  constructor(virtual: boolean) {
+  readonly readOnly: boolean;
+  constructor(virtual: boolean, readOnly = false) {
     super();
     this.virtual = virtual;
+    this.readOnly = readOnly;
   }
   eq(other: FakeWidget): boolean {
-    return other.virtual === this.virtual;
+    return other.virtual === this.virtual && other.readOnly === this.readOnly;
   }
   toDOM(): HTMLElement {
     throw new Error('no DOM in node tests');
   }
 }
 
-const field = dropSpotField((virtual) => new FakeWidget(virtual));
+const field = dropSpotField((virtual, readOnly) => new FakeWidget(virtual, readOnly));
 
 function make(doc: string, readOnly = false): EditorState {
   return EditorState.create({ doc, extensions: [markdown(), field, EditorState.readOnly.of(readOnly)] });
@@ -64,10 +66,35 @@ test('dropSpotField: a marker inside a code fence does not count', () => {
   assert.deepEqual(pins(make(doc)), [{ from: doc.length, to: doc.length, virtual: true }]);
 });
 
-test('dropSpotField: read-only -> no pin', () => {
+test('dropSpotField: read-only -> no virtual pin; a real marker shows as a fixed pin', () => {
   assert.deepEqual(pins(make('a\n')), [{ from: 2, to: 2, virtual: true }]);
   assert.deepEqual(pins(make('a\n', true)), []);
-  assert.deepEqual(pins(make(`a\n${M}\n`, true)), []);
+  const ro = make(`a\n${M}\n`, true);
+  assert.deepEqual(pins(ro), [{ from: 2, to: 2 + M.length, virtual: false }]);
+  const widgets: FakeWidget[] = [];
+  ro.field(field).deco.between(0, ro.doc.length, (_f, _t, deco) => {
+    widgets.push(deco.spec.widget as FakeWidget);
+  });
+  assert.equal(widgets[0].readOnly, true);
+  const rw = make(`a\n${M}\n`);
+  rw.field(field).deco.between(0, rw.doc.length, (_f, _t, deco) => {
+    assert.equal((deco.spec.widget as FakeWidget).readOnly, false);
+  });
+});
+
+test('dropSpotField: read-only flip and a text change in one transaction looks for the marker again', () => {
+  const ro = new Compartment();
+  const mk = (doc: string, readOnly: boolean) =>
+    EditorState.create({ doc, extensions: [markdown(), field, ro.of(EditorState.readOnly.of(readOnly))] });
+  // Marker added in the same transaction that makes the note editable.
+  let state = mk('a\nb', true);
+  state = state.update({ changes: { from: 1, insert: `\n${M}` }, effects: ro.reconfigure(EditorState.readOnly.of(false)) }).state;
+  assert.deepEqual(pins(state), [{ from: 2, to: 2 + M.length, virtual: false }]);
+  // Marker removed in the same transaction that makes the note editable again.
+  state = mk(`a\n${M}\nb`, true);
+  state = state.update({ changes: { from: 1, to: 2 + M.length }, effects: ro.reconfigure(EditorState.readOnly.of(false)) }).state;
+  assert.equal(state.doc.toString(), 'a\nb');
+  assert.deepEqual(pins(state), [{ from: 3, to: 3, virtual: true }]);
 });
 
 test('dropSpotField: adding and removing the marker switches real <-> virtual', () => {

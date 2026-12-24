@@ -44,8 +44,7 @@ import { uploadNoteAsset } from '../api/client';
 import { countTextStats, extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
 import {
   applyChanges,
-  placeDropSpotAtTopChanges,
-  placeDropSpotChanges,
+  moveDropSpotChanges,
   removeDropSpotChanges,
   type TextChange,
 } from '../utils/dropSpot';
@@ -611,10 +610,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
   );
   const moveDropSpot = useCallback(
     (target: PreviewDropTarget) => {
+      // A drop onto the pin's own place changes nothing (moveDropSpotChanges).
       applyDropSpotEdit((md) =>
-        target.kind === 'top'
-          ? placeDropSpotAtTopChanges(md)
-          : placeDropSpotChanges(md, mapOffset(previewContentRef.current, md, target.offset))
+        moveDropSpotChanges(md, target.kind === 'top' ? 'top' : mapOffset(previewContentRef.current, md, target.offset))
       );
     },
     [applyDropSpotEdit]

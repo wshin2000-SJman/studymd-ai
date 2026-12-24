@@ -8,7 +8,7 @@ import {
   type PreviewBlock,
   type PreviewDropTarget,
 } from '../src/utils/previewDrop.ts';
-import { applyChanges, placeDropSpotAtTopChanges, placeDropSpotChanges } from '../src/utils/dropSpot.ts';
+import { applyChanges, moveDropSpotChanges, placeDropSpotAtTopChanges, placeDropSpotChanges } from '../src/utils/dropSpot.ts';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkRehype from 'remark-rehype';
@@ -214,4 +214,47 @@ test('addTopSourcePositions fallback: a lone block takes the gap, a run of them 
   addTopSourcePositions(run, src);
   assert.equal(run.children[1].properties.dataSrcStart, undefined);
   assert.equal(run.children[2].properties.dataSrcStart, undefined);
+});
+
+test('preview drop onto the pin\'s own place changes nothing (real and virtual pin)', () => {
+  // Real marker after "a": dropping on the lower half of "a" (block 0) is where it already is.
+  const md = `a\n\n${M}\n\nb\n`;
+  const { blocks } = previewBlocks(md);
+  const target = previewDropOffset(blocks, 60);
+  assert.equal(target.kind, 'after');
+  assert.deepEqual(moveDropSpotChanges(md, (target as { offset: number }).offset), []);
+  // Marker at the very top: dropping above the first block is a no-op too.
+  const top = `${M}\n\na\n\nb\n`;
+  assert.deepEqual(previewDropOffset(previewBlocks(top).blocks, -10), { kind: 'top' });
+  assert.deepEqual(moveDropSpotChanges(top, 'top'), []);
+  // No marker: the virtual pin dropped after the last block writes nothing.
+  const plain = 'a\n\nb\n';
+  const pb = previewBlocks(plain).blocks;
+  const end = previewDropOffset(pb, (pb.length - 1) * 100 + 60);
+  assert.deepEqual(moveDropSpotChanges(plain, (end as { offset: number }).offset), []);
+  // A real move from the preview still moves (the last block; this test's sanitize drops the pin's
+  // class, so the pin's div is a block of its own here).
+  const last = previewDropOffset(blocks, (blocks.length - 1) * 100 + 60);
+  assert.notDeepEqual(moveDropSpotChanges(md, (last as { offset: number }).offset), []);
+});
+
+test('virtual preview pin sits above the footnotes section, where appended text shows', async () => {
+  const { default: rehypeVirtualDropSpot } = await import('../src/utils/rehypeVirtualDropSpot.ts');
+  const run = (md: string) => {
+    const p = unified()
+      .use(remarkParse)
+      .use(REMARK_PLUGINS)
+      .use(remarkRehype, { allowDangerousHtml: true })
+      .use(rehypeRaw)
+      .use(rehypeSanitize)
+      .use(rehypeVirtualDropSpot);
+    const tree = p.runSync(p.parse(md), { value: md, data: {} } as never) as unknown as {
+      children: { type: string; tagName?: string; properties?: Record<string, unknown> }[];
+    };
+    return tree.children
+      .filter((c) => c.type === 'element')
+      .map((c) => ((c.properties?.className as string[] | undefined)?.includes('mtl-drop-spot--virtual') ? 'pin' : c.tagName));
+  };
+  assert.deepEqual(run('a\n\nb\n'), ['p', 'p', 'pin']);
+  assert.deepEqual(run('a[^1]\n\n[^1]: note\n\nb\n'), ['p', 'p', 'pin', 'section']);
 });

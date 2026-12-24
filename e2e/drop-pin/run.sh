@@ -19,7 +19,7 @@ echo "work dir: $WORK"
 
 # 1. Frontend (node runs in Docker; there is no node on the Mac), then the debug server.
 docker run --rm -v "$REPO/frontend":/app -v "$NM_VOLUME":/app/node_modules -w /app node:22-alpine \
-  sh -c 'npm ci --ignore-scripts >/dev/null 2>&1; npm run build >/dev/null'
+  sh -c 'npm ci --ignore-scripts >/dev/null 2>&1 && npm run build >/dev/null'
 "$CARGO" build --manifest-path "$REPO/rust-server/Cargo.toml" >/dev/null
 cp "$REPO/rust-server/target/debug/MyTinyLibrary" "$WORK/app/"
 

@@ -12,7 +12,7 @@ import {
 } from '../utils/previewDrop.ts';
 
 /** Pointer moves under this many pixels are a click, not a drag (same as the editor pin). */
-const DRAG_THRESHOLD = 4;
+const DRAG_THRESHOLD = 6;
 /** Near the preview's top or bottom edge (px), a drag scrolls the preview. */
 const AUTOSCROLL_EDGE = 32;
 const AUTOSCROLL_MAX_STEP = 18;
