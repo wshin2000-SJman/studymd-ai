@@ -12,8 +12,10 @@ import {
   Pencil,
   Search,
   RefreshCw,
+  Globe,
 } from 'lucide-react';
 import { searchNotes } from '../api/client';
+import { htmlRenameTarget } from '../utils/htmlView';
 import type { NoteSummary, SearchMatch, TocItem } from '../types';
 import { t } from '../i18n/index.ts';
 import { useT } from '../i18n/useT.ts';
@@ -147,7 +149,11 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
       } ${isDragging ? 'opacity-50' : ''}`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
-        <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        {note.kind === 'html' ? (
+          <Globe className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        ) : (
+          <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        )}
         {isRenaming ? (
           <input
             type="text"
@@ -254,8 +260,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     const timer = setTimeout(async () => {
       setIsSearchingContent(true);
       try {
-        const res = await searchNotes(q);
-        if (!cancelled) setContentMatches(res);
+        // html pages too (line 0); the desktop server never sends pdf, but keep it out anyway.
+        const res = await searchNotes(q, { kinds: 'all' });
+        if (!cancelled) setContentMatches(res.filter((m) => m.kind !== 'pdf'));
       } catch {
         if (!cancelled) setContentMatches([]);
       } finally {
@@ -344,7 +351,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     const parent = note.path.includes('/')
       ? note.path.slice(0, note.path.lastIndexOf('/'))
       : '';
-    const newFullName = parent ? `${parent}/${trimmed}` : trimmed;
+    const newName = parent ? `${parent}/${trimmed}` : trimmed;
+    // The list shows html names without the extension; the server renames html only to html.
+    const newFullName = note.kind === 'html' ? htmlRenameTarget(newName, note.path) : newName;
     await onRenameNote(note.path, newFullName);
   };
 
@@ -682,9 +691,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                       >
                         <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-indigo-300">
                           <span className="truncate">{m.name}</span>
-                          <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                            Ln {m.line}
-                          </span>
+                          {m.line > 0 ? (
+                            <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                              Ln {m.line}
+                            </span>
+                          ) : null}
                         </div>
                         <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">
                           {m.snippet}

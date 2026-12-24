@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileText, Folder, RotateCcw, Trash2, X } from 'lucide-react';
+import { FileText, Folder, Globe, RotateCcw, Trash2, X } from 'lucide-react';
+import { isHtmlPath } from '../utils/htmlView';
 import { deleteTrashItem, emptyTrash, listTrash, restoreTrashItem } from '../api/client';
 import type { TrashItem } from '../types';
 import { useT } from '../i18n/useT.ts';
@@ -9,7 +10,8 @@ import { canDelete, canRestore, emptyableIds } from '../utils/trashItems';
 
 interface TrashModalProps {
   /** After a restore: refresh the library and (for a note) open it. */
-  onRestored: (path: string, kind: 'note' | 'folder') => void;
+  /** `fileKind` is the server's `file_kind` (md, html, pdf or folder); route by it. */
+  onRestored: (path: string, kind: 'note' | 'folder', fileKind?: 'md' | 'html' | 'pdf' | 'folder') => void;
   onNotify: (message: string) => void;
   onClose: () => void;
 }
@@ -61,7 +63,7 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
     run(async () => {
       const res = await restoreTrashItem(item.id);
       onNotify(res.renamed ? t().trashRestoredRenamed(res.path) : t().trashRestored(res.path));
-      onRestored(res.path, res.kind);
+      onRestored(res.path, res.kind, res.file_kind);
     });
 
   const handleDelete = (item: TrashItem) => {
@@ -132,6 +134,8 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
             >
               {item.kind === 'folder' ? (
                 <Folder className="h-4 w-4 shrink-0 text-amber-300" />
+              ) : isHtmlPath(item.original_path) ? (
+                <Globe className="h-4 w-4 shrink-0 text-slate-400" />
               ) : (
                 <FileText className="h-4 w-4 shrink-0 text-slate-400" />
               )}

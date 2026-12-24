@@ -108,6 +108,7 @@ import { useNoteLinks } from './utils/useNoteLinks';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { voiceSettingsOrDefault } from './utils/voiceSettings';
 import { forgetLastNote, setLastNote } from './utils/lastNote';
+import { isHtmlPath } from './utils/htmlView';
 import { useT, useLang } from './i18n/useT';
 import { getLang, setLang, t } from './i18n/index';
 import logo192 from './assets/logo-192.png';
@@ -130,6 +131,13 @@ const SettingsModal = lazyWithRetry(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 );
 const GraphModal = lazyWithRetry(() => import('./components/GraphModal'));
+const HtmlViewer = lazyWithRetry(() => import('./components/HtmlViewer'));
+
+/** The workspace panel crashed: let both of its lazy parts (editor, HTML viewer) load again. */
+function retryWorkspaceLoad(): void {
+  retryEditorLoad();
+  HtmlViewer.retryAfterFailure();
+}
 
 /** Shown when settings can't be loaded, so the settings window still opens. */
 const FALLBACK_SETTINGS: AppSettings = {
@@ -157,7 +165,13 @@ export default function App() {
   const lang = useLang();
   const tr = useT();
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  // Markdown notes only: every note code path (editor, saving, drafts, links, stats) uses this.
   const [notes, setNotes] = useState<NoteSummary[]>([]);
+  // HTML files: listed in the sidebar and shown read-only in HtmlViewer, never as a note.
+  const [htmlFiles, setHtmlFiles] = useState<NoteSummary[]>([]);
+  const [htmlPath, setHtmlPath] = useState<string | null>(null);
+  const htmlPathRef = useRef<string | null>(null);
+  htmlPathRef.current = htmlPath;
   const [notesTruncated, setNotesTruncated] = useState(false);
   const linksOn = useLinksFeature();
   const [folders, setFolders] = useState<string[]>([]);
@@ -554,6 +568,8 @@ export default function App() {
   const showLoadedNote = useCallback(
     (data: NoteContent) => {
       askAgainWhenOpened(data.path);
+      htmlPathRef.current = null;
+      setHtmlPath(null);
       sessionRef.current += 1;
       // The editor works with plain \n lines; the server puts the file's own back on save.
       const text = toEditorText(data.content);
@@ -656,14 +672,22 @@ export default function App() {
   useEffect(() => () => statsAfterSave.current.cancel(), []);
 
   const fetchNoteList = useCallback(async () => {
-    const info = await listNotesInfo();
-    setNotes(info.notes);
+    const info = await listNotesInfo({ kinds: 'all' });
+    const md: NoteSummary[] = [];
+    const html: NoteSummary[] = [];
+    for (const n of info.notes) {
+      if (n.kind === 'html') html.push(n);
+      else if (n.kind === undefined || n.kind === 'md') md.push(n);
+      // pdf: the desktop server never lists it; skip it if it ever does.
+    }
+    setNotes(md);
+    setHtmlFiles(html);
     setNotesTruncated(info.truncated);
     if (info.truncated && !notesTruncatedRef.current) {
       showToast(t().tooManyNotes);
     }
     notesTruncatedRef.current = info.truncated;
-    return info.notes;
+    return md;
   }, [showToast]);
 
   const refreshNotes = useCallback(
@@ -804,6 +828,7 @@ export default function App() {
    * choice throws away is kept first ("Overwrite": the server keeps the disk version;
    * "Reload": the editor text goes to the note's history; "Keep both": a new note).
    */
+  // Phone copy in mobile/EditScreen.tsx (handleConflict, save): change both together.
   const handleConflict = useCallback(
     async (failedPath: string, session: number): Promise<SaveResult> => {
       setBlocked(failedPath);
@@ -853,6 +878,7 @@ export default function App() {
    * 'saved': the note on disk now matches what was sent. 'skipped': nothing to
    * save, or the open note changed before this save's turn. 'failed': tried and failed.
    */
+  // Phone copy in mobile/EditScreen.tsx (save, adoptIfLanded): change both together.
   const handleSaveNote = useCallback(
     async (overrideContent?: string, options: SaveOptions = {}): Promise<SaveResult> => {
       if (!activeNotePathRef.current) return 'skipped';
@@ -1153,7 +1179,7 @@ export default function App() {
   const handleRetryNotesFolder = useCallback(async () => {
     await refreshFolderStatus();
     try {
-      await refreshNotes(!activeNotePathRef.current);
+      await refreshNotes(!activeNotePathRef.current && !htmlPathRef.current);
     } catch (err) {
       if (!showFolderProblemFrom(err)) showToast(t().loadNoteListFailed((err as Error).message));
     }
@@ -1227,8 +1253,46 @@ export default function App() {
     [saveBeforeLeave]
   );
 
+  /**
+   * Shows an HTML file read-only. The open note is saved and closed first, so no note code path
+   * (saving, drafts, links, stats, chat drop) runs while an HTML file is on screen.
+   */
+  const openHtml = useCallback(
+    async (path: string): Promise<boolean> => {
+      if (htmlPathRef.current === path && !activeNotePathRef.current) {
+        setMobileTab('note');
+        return true;
+      }
+      const session = sessionRef.current;
+      // The same protection as switching notes (switchNote): keep saving while typing goes on,
+      // stay when text would be lost, and give up when another note or file was opened
+      // meanwhile (its load aborts ours through loadAbortRef). There is nothing to fetch.
+      const ok = await switchNote({
+        save: saveBeforeLeave,
+        fetch: async () => {
+          loadAbortRef.current?.abort();
+          const controller = new AbortController();
+          loadAbortRef.current = controller;
+          return { data: path, signal: controller.signal };
+        },
+        isSameNote: () => sessionRef.current === session,
+        hasUnsavedEdits,
+        currentText: () => contentRef.current,
+        show: (p: string) => {
+          if (activeNotePathRef.current) clearActiveNote();
+          htmlPathRef.current = p;
+          setHtmlPath(p);
+        },
+      });
+      if (ok) setMobileTab('note');
+      return ok;
+    },
+    [clearActiveNote, hasUnsavedEdits, saveBeforeLeave]
+  );
+
   const handleSelectNote = useCallback(
     async (nextPath: string): Promise<boolean> => {
+      if (isHtmlPath(nextPath)) return openHtml(nextPath);
       if (nextPath === activeNotePathRef.current) {
         setMobileTab('note');
         return true;
@@ -1246,7 +1310,7 @@ export default function App() {
       if (ok) setMobileTab('note');
       return ok;
     },
-    [fetchNoteToShow, hasUnsavedEdits, saveBeforeLeave, showLoadedNote]
+    [fetchNoteToShow, hasUnsavedEdits, openHtml, saveBeforeLeave, showLoadedNote]
   );
 
   /** Reads a note for the draft check: null when it is gone (404); other errors throw. */
@@ -1484,8 +1548,30 @@ export default function App() {
     []
   );
 
+  /** Deletes an HTML file: no note state, drafts or chat history to look after. */
+  const deleteHtml = useCallback(
+    async (path: string) => {
+      try {
+        const res = await deleteNote(path);
+        if (htmlPathRef.current === path) {
+          htmlPathRef.current = null;
+          setHtmlPath(null);
+        }
+        await fetchNoteList().catch(() => undefined);
+        showToast(res?.moved_to_trash ? t().fileDeletedToTrash : t().noteDeleted);
+      } catch (err) {
+        showToast(t().deleteFailed((err as Error).message));
+      }
+    },
+    [fetchNoteList, showToast]
+  );
+
   const handleDeleteNote = useCallback(
     async (notePath: string) => {
+      if (isHtmlPath(notePath)) {
+        await deleteHtml(notePath);
+        return;
+      }
       try {
         const isActive = activeNotePathRef.current === notePath;
         if (isActive) {
@@ -1536,7 +1622,7 @@ export default function App() {
         showToast(t().deleteFailed((err as Error).message));
       }
     },
-    [clearActiveNote, clearAutoSaveTimer, fetchNoteList, handleSaveNote, hasUnsavedEdits, loadNoteByPath, saveQueue, showToast, withPathOp]
+    [clearActiveNote, clearAutoSaveTimer, deleteHtml, fetchNoteList, handleSaveNote, hasUnsavedEdits, loadNoteByPath, saveQueue, showToast, withPathOp]
   );
 
   const handleCreateFolder = useCallback(
@@ -1579,6 +1665,12 @@ export default function App() {
           })
         );
         removeFolderChatHistory(folderPath);
+        // An open HTML file inside the deleted folder: close its viewer.
+        const openHtml = htmlPathRef.current;
+        if (openHtml && openHtml.startsWith(`${folderPath}/`)) {
+          htmlPathRef.current = null;
+          setHtmlPath(null);
+        }
         if (affectsActive && activeNotePathRef.current === activeAtStart) {
           afterSwitchRef.current.push(() => removeFolderChatHistory(folderPath));
         }
@@ -1641,8 +1733,34 @@ export default function App() {
     [clearAutoSaveTimer, handleSaveNote, hasUnsavedEdits, journal, saveQueue, setBlocked, showToast, withPathOp]
   );
 
+  /**
+   * Renames or moves an HTML file. The server answers {path, name, kind, …} (no note text) and
+   * there is no editor, draft or chat history to carry along: only the open viewer follows.
+   */
+  const renameHtml = useCallback(
+    async (oldPath: string, target: string, moved: boolean) => {
+      try {
+        const res = (await renameNote(oldPath, target)) as unknown as { path: string };
+        if (htmlPathRef.current === oldPath) {
+          htmlPathRef.current = res.path;
+          setHtmlPath(res.path);
+        }
+        await refreshNotes(false).catch(() => undefined);
+        const name = res.path.split('/').pop() || res.path;
+        showToast(moved ? t().fileMoved(name) : t().fileRenamed(name));
+      } catch (err) {
+        showToast((moved ? t().moveFailed : t().renameFailed)((err as Error).message));
+      }
+    },
+    [refreshNotes, showToast]
+  );
+
   const handleRenameNote = useCallback(
     async (oldPath: string, newName: string) => {
+      if (isHtmlPath(oldPath)) {
+        await renameHtml(oldPath, newName, false);
+        return;
+      }
       try {
         const renamed = await renameOrMove(oldPath, newName);
         await refreshNotes(false).catch(() => undefined);
@@ -1651,7 +1769,7 @@ export default function App() {
         showToast(t().renameFailed((err as Error).message));
       }
     },
-    [refreshNotes, renameOrMove, showToast]
+    [refreshNotes, renameHtml, renameOrMove, showToast]
   );
 
   const handleMoveNote = useCallback(
@@ -1661,6 +1779,10 @@ export default function App() {
         : notePath;
       const newPath = targetFolder ? `${targetFolder}/${fileName}` : fileName;
       if (newPath === notePath) return;
+      if (isHtmlPath(notePath)) {
+        await renameHtml(notePath, newPath, true);
+        return;
+      }
 
       try {
         const moved = await renameOrMove(notePath, newPath);
@@ -1674,10 +1796,11 @@ export default function App() {
         showToast(t().moveFailed((err as Error).message));
       }
     },
-    [refreshNotes, renameOrMove, showToast]
+    [refreshNotes, renameHtml, renameOrMove, showToast]
   );
 
   const notePaths = useMemo(() => notes.map((n) => n.path), [notes]);
+  const sidebarNotes = useMemo(() => (htmlFiles.length ? [...notes, ...htmlFiles] : notes), [notes, htmlFiles]);
   const notePathsRef = useRef(notePaths);
   notePathsRef.current = notePaths;
   /** A [[link]] in the preview: open the note it means, or offer to create it. */
@@ -1712,7 +1835,7 @@ export default function App() {
   const handleJumpToSearchMatch = useCallback(
     async (match: SearchMatch) => {
       const ok = await handleSelectNote(match.path);
-      if (!ok) return;
+      if (!ok || isHtmlPath(match.path)) return;
       setJumpTarget({ id: '', level: 1, text: match.snippet, line: match.line });
     },
     [handleSelectNote]
@@ -1906,14 +2029,21 @@ export default function App() {
   );
 
   const handleTrashRestored = useCallback(
-    (path: string, kind: 'note' | 'folder') => {
+    (path: string, kind: 'note' | 'folder', fileKind?: 'md' | 'html' | 'pdf' | 'folder') => {
       void refreshNotes(false).catch(() => {});
+      // Route by the server's file_kind: html opens in the viewer, pdf (never on desktop) stays shut.
+      if (fileKind === 'html') {
+        setTrashOpen(false);
+        void openHtml(path);
+        return;
+      }
+      if (fileKind === 'pdf') return;
       if (kind === 'note') {
         setTrashOpen(false);
         void handleSelectNote(path);
       }
     },
-    [handleSelectNote, refreshNotes]
+    [handleSelectNote, openHtml, refreshNotes]
   );
 
   const handleRefreshNotes = useCallback(() => {
@@ -2135,9 +2265,9 @@ export default function App() {
           <ErrorBoundary name="sidebar" fallback={panelFallback}>
           <TestCrash panel="sidebar" />
           <Sidebar
-            notes={notes}
+            notes={sidebarNotes}
             folders={folders}
-            activeNotePath={activeNotePath}
+            activeNotePath={activeNotePath ?? htmlPath}
             toc={toc}
             notesDir={settings?.notes_dir || ''}
             notesTruncated={notesTruncated}
@@ -2165,10 +2295,23 @@ export default function App() {
           <ErrorBoundary
             name="workspace"
             fallback={(reset, error) => panelFallback(reset, error, tr.panelTextKept)}
-            resetKey={activeNotePath}
-            onError={retryEditorLoad}
+            resetKey={activeNotePath ?? `html:${htmlPath ?? ''}`}
+            onError={retryWorkspaceLoad}
           >
             <TestCrash panel="workspace" />
+            {htmlPath && !activeNotePath ? (
+              <section className="flex min-w-0 flex-1 flex-col" data-testid="html-workspace">
+                <header className="flex shrink-0 items-center gap-2 border-b border-slate-800 bg-slate-900/60 px-4 py-2 text-sm">
+                  <span className="truncate font-medium text-slate-200">{htmlPath.split('/').pop()}</span>
+                  <span className="shrink-0 text-[11px] text-slate-500">{tr.htmlReadOnly}</span>
+                </header>
+                <div className="relative min-h-0 flex-1">
+                  <Suspense fallback={<div className="p-4 text-sm text-slate-500">{tr.htmlLoading}</div>}>
+                    <HtmlViewer key={htmlPath} path={htmlPath} />
+                  </Suspense>
+                </div>
+              </section>
+            ) : (
             <NoteWorkspace
               notePath={activeNotePath}
               editorKey={noteSessionKey}
@@ -2205,6 +2348,7 @@ export default function App() {
               onReloadLinks={noteLinks.reload}
               onOpenHistory={handleOpenHistory}
             />
+            )}
           </ErrorBoundary>
         </div>
 
@@ -2363,11 +2507,14 @@ export default function App() {
                 if (dirChanged) {
                   clearAutoSaveTimer();
                   clearActiveNote();
+                  // An open HTML file belongs to the old notes folder.
+                  htmlPathRef.current = null;
+                  setHtmlPath(null);
                   await refreshNotes(true);
                   // Kept text of the notes folder now in use.
                   void checkDraftsRef.current();
                 } else {
-                  await refreshNotes(!activeNotePathRef.current);
+                  await refreshNotes(!activeNotePathRef.current && !htmlPathRef.current);
                 }
               } catch (err) {
                 if (!showFolderProblemFrom(err)) showToast(t().loadNoteListFailed((err as Error).message));
