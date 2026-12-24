@@ -512,7 +512,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             Json.quote(e.message ?: e.javaClass.simpleName).let { "{\"error\":$it}" }
         } ?: return
-        val parsed = Json.parseFlat(answer)
+        val parsed = Json.parseFlat(answer ?: return)
         val path = parsed?.get("path") as? String
         main.post {
             if (isDestroyed) return@post
