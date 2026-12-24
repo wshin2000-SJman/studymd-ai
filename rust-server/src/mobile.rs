@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::ConfigManager;
 use crate::server::{build_app, generate_token, housekeeping, AppState};
-use crate::{applog, launch};
+use crate::{applog, launch, sync};
 
 /// The folders the app gives the server.
 pub struct MobileDirs {
@@ -85,6 +85,7 @@ pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
         dev_mode: false,
         port,
         started: Instant::now(),
+        sync: sync::SyncRuntime::new(),
     });
 
     {

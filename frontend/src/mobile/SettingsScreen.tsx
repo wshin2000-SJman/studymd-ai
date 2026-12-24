@@ -1,9 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useT, useLang } from '../i18n/useT.ts';
 import { setLang } from '../i18n/index.ts';
 import { THEME_OPTIONS, applyTheme, getSavedTheme, type ThemeId } from '../utils/theme.ts';
-import { getCapabilities, getDiagnostics } from '../api/client.ts';
-import { setKeepScreenOn } from './bridge.ts';
+import {
+  disconnectGoogleDrive,
+  getCapabilities,
+  getDiagnostics,
+  getSyncStatus,
+  startGoogleDriveOAuth,
+  triggerSyncNow,
+  type SyncStatus,
+} from '../api/client.ts';
+import { inShell, setKeepScreenOn } from './bridge.ts';
 import {
   loadMobileSettings,
   setForgottenCard,
@@ -54,19 +62,95 @@ function Toggle({ label, on, onChange }: { label: string; on: boolean; onChange:
   );
 }
 
-export default function SettingsScreen() {
+export default function SettingsScreen({ onSynced }: { onSynced?: () => void } = {}) {
   const m = useT();
   const lang = useLang();
   const [s, setS] = useState(loadMobileSettings);
   const [theme, setTheme] = useState<ThemeId>(getSavedTheme);
   const [notesDir, setNotesDir] = useState('');
   const [diag, setDiag] = useState<'idle' | 'busy' | 'copied' | 'failed'>('idle');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [waitingOAuth, setWaitingOAuth] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const loadSync = useCallback(async () => {
+    try {
+      const st = await getSyncStatus();
+      setSyncStatus(st);
+      if (st.connected) setWaitingOAuth(false);
+      setSyncError(st.last_error);
+    } catch {
+      // ignore if sync endpoint unavailable
+    }
+  }, []);
 
   useEffect(() => {
     getCapabilities()
       .then((c) => setNotesDir(c.notes_dir ?? ''))
       .catch(() => {});
-  }, []);
+    void loadSync();
+  }, [loadSync]);
+
+  // Refresh sync connection state automatically when returning from the browser after OAuth.
+  useEffect(() => {
+    if (!waitingOAuth) return;
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void loadSync();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [waitingOAuth, loadSync]);
+
+  const handleConnectDrive = async () => {
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      const { auth_url } = await startGoogleDriveOAuth();
+      setWaitingOAuth(true);
+      if (inShell()) {
+        // Handed to the system browser by ShellUrls.classify (Action.External).
+        window.location.href = auth_url;
+      } else {
+        window.open(auth_url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      setSyncError((err as Error).message || String(err));
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      const { summary } = await triggerSyncNow();
+      await loadSync();
+      if (summary.downloaded > 0 || summary.conflicts > 0 || summary.trashed_local > 0) {
+        onSynced?.();
+      }
+    } catch (err) {
+      setSyncError((err as Error).message || String(err));
+      await loadSync();
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleDisconnectDrive = async () => {
+    setSyncBusy(true);
+    setSyncError(null);
+    try {
+      await disconnectGoogleDrive();
+      setWaitingOAuth(false);
+      await loadSync();
+    } catch (err) {
+      setSyncError((err as Error).message || String(err));
+    } finally {
+      setSyncBusy(false);
+    }
+  };
 
   const copyDiag = async () => {
     setDiag('busy');
@@ -135,6 +219,72 @@ export default function SettingsScreen() {
           setS(loadMobileSettings());
         }}
       />
+      <section className="mtl-setting" data-testid="mobile-sync">
+        <h2 className="mtl-h2">{m.syncTitle}</h2>
+        <p>{m.syncSubtitle}</p>
+        {syncStatus && !syncStatus.configured ? <p>{m.syncNotConfigured}</p> : null}
+        {syncStatus?.connected ? (
+          <>
+            <p>{m.syncConnectedAs(syncStatus.account_email)}</p>
+            <div className="mtl-choices">
+              <button
+                type="button"
+                className="mtl-mobile__btn mtl-mobile__btn--wide"
+                disabled={syncBusy || syncStatus.syncing}
+                onClick={() => void handleSyncNow()}
+                data-testid="sync-now"
+              >
+                {syncBusy || syncStatus.syncing ? m.syncSyncing : m.syncNow}
+              </button>
+              <button
+                type="button"
+                className="mtl-mobile__btn mtl-mobile__btn--wide"
+                disabled={syncBusy || syncStatus.syncing}
+                onClick={() => void handleDisconnectDrive()}
+                data-testid="sync-disconnect"
+              >
+                {m.syncDisconnect}
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="mtl-choices">
+            <button
+              type="button"
+              className="mtl-mobile__btn mtl-mobile__btn--wide"
+              disabled={syncBusy || !syncStatus?.configured}
+              onClick={() => void handleConnectDrive()}
+              data-testid="sync-connect"
+            >
+              {m.syncConnect}
+            </button>
+            {waitingOAuth ? (
+              <button
+                type="button"
+                className="mtl-mobile__btn mtl-mobile__btn--wide"
+                disabled={syncBusy}
+                onClick={() => void loadSync()}
+              >
+                {m.syncRefreshStatus}
+              </button>
+            ) : null}
+          </div>
+        )}
+        {waitingOAuth && !syncStatus?.connected ? <p>{m.syncConnecting}</p> : null}
+        {syncStatus?.last_sync_at ? (
+          <p>
+            {m.syncLastAt(new Date(syncStatus.last_sync_at).toLocaleString())}
+            {syncStatus.last_summary
+              ? ` · ${m.syncSummary(
+                  syncStatus.last_summary.uploaded,
+                  syncStatus.last_summary.downloaded,
+                  syncStatus.last_summary.conflicts,
+                )}`
+              : ''}
+          </p>
+        ) : null}
+        {syncError ? <p role="alert">{syncError}</p> : null}
+      </section>
       <section className="mtl-setting">
         <h2 className="mtl-h2">{m.mobileSettingNotesFolder}</h2>
         <p className="mtl-mono">{notesDir}</p>
