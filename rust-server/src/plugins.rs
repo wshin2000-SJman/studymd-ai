@@ -833,7 +833,7 @@ pub async fn serve_file(
     match found {
         Ok((bytes, rel)) => (
             [
-                (header::CONTENT_TYPE, crate::content_type_for(&rel)),
+                (header::CONTENT_TYPE, crate::server::content_type_for(&rel)),
                 (header::CACHE_CONTROL, "no-store"),
             ],
             bytes,
