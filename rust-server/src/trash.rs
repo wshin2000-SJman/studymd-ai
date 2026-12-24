@@ -23,7 +23,7 @@ use crate::notes::{
     blocking, notes_root, notes_root_writable, rename_no_replace, resolve_existing_folder_path,
     resolve_existing_file_path, FileKind, TRASH_DIR,
 };
-use crate::AppState;
+use crate::server::AppState;
 
 const META_SUFFIX: &str = ".mtl-trash.json";
 
@@ -362,11 +362,17 @@ pub(crate) fn restore_at(root: &Path, data_dir: Option<&Path>, id: &str) -> Resp
                             }
                         }
                     }
-                    // A file restored under another name takes its review entry along.
+                    // A file (or folder) restored under another name takes its review entries along. The
+                    // schedule follows the restored file even if a different file now sits at the old
+                    // path (intended).
                     #[cfg(feature = "mobile")]
                     if let (Some(data_dir), Some(old)) = (data_dir, recorded.as_deref()) {
-                        if !folder && old != path {
-                            crate::review::on_move(data_dir, old, &path);
+                        if old != path {
+                            if folder {
+                                crate::review::on_move_prefix(data_dir, old, &path);
+                            } else {
+                                crate::review::on_move(data_dir, old, &path);
+                            }
                         }
                     }
                     #[cfg(not(feature = "mobile"))]

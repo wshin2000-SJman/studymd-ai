@@ -4,7 +4,7 @@
 //! watching and no idle exit: Android decides when the process lives.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,20 @@ fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
 pub fn start(dirs: MobileDirs) -> Result<(u16, String), String> {
     let mut slot = running();
     if let Some(r) = slot.as_ref() {
+        let cfg = &r.handle.state.config;
+        let running_notes = cfg.load().notes_dir;
+        if cfg.data_dir != dirs.data_dir || Path::new(&running_notes) != dirs.notes_dir {
+            applog::info(
+                "app",
+                &format!(
+                    "start called again with other folders (data {}, notes {}); keeping the running server (data {}, notes {})",
+                    dirs.data_dir.display(),
+                    dirs.notes_dir.display(),
+                    cfg.data_dir.display(),
+                    running_notes
+                ),
+            );
+        }
         return Ok((r.handle.port, r.handle.new_launch_code()));
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -229,6 +243,7 @@ mod tests {
         assert_eq!(e["error"], "no");
     }
 
+    // Relies on the process-global server (`RUNNING`): no other test may call `start`.
     #[test]
     fn start_twice_returns_same_port() {
         let t = TmpDir::new();

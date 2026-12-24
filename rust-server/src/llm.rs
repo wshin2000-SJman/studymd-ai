@@ -15,7 +15,7 @@ use url::{Host, Url};
 
 use crate::config::{is_free, looks_masked, SettingsUpdate, BASE_URL_PROVIDERS, KEY_SLOTS, KNOWN_PROVIDERS, VOICE_ENGINES, WEB_SEARCH_PROVIDERS};
 use crate::server::err_resp;
-use crate::AppState;
+use crate::server::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Model list requests are short; the shared client has no total timeout (streams can be long).

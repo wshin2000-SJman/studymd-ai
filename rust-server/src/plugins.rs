@@ -589,7 +589,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::sync::Arc;
 
-use crate::AppState;
+use crate::server::AppState;
 
 fn plugins_root(state: &AppState) -> PathBuf {
     state.config.data_dir.join("plugins")

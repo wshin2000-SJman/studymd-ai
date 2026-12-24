@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::server::err_resp;
 use crate::llm::{http_error_message, pinned_client, read_body_limited, validate_base_async, ValidatedBase};
-use crate::AppState;
+use crate::server::AppState;
 
 /// Wrap raw 16-bit PCM in a 44-byte WAV (RIFF) header.
 pub(crate) fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {

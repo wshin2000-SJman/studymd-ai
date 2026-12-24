@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::applog::{self, Admit, Level};
-use crate::AppState;
+use crate::server::AppState;
 
 /// Bigger bodies are refused before they are read (the message is capped at 4 KB anyway).
 pub const CLIENT_LOG_MAX_BODY: usize = 32 * 1024;

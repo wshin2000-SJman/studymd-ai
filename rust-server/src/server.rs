@@ -266,7 +266,13 @@ async fn security_middleware(
 
     // Missing Host is rejected too (DNS-rebinding guard).
     if !request_host(&req).map(|h| is_allowed_host(&h)).unwrap_or(false) {
-        return (StatusCode::BAD_REQUEST, "Invalid Host header").into_response();
+        let mut resp = (StatusCode::BAD_REQUEST, "Invalid Host header").into_response();
+        if path == "/view" || path.starts_with("/view/") {
+            let h = resp.headers_mut();
+            h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+            h.insert("Content-Security-Policy", HeaderValue::from_static("sandbox; default-src 'none'"));
+        }
+        return resp;
     }
 
     if path.starts_with("/api/") && method != Method::OPTIONS {

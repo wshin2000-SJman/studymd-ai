@@ -173,7 +173,7 @@ pub async fn create_ticket(State(state): State<Arc<AppState>>, Query(q): Query<T
             return not_found();
         };
         let ticket = state.view_tickets.mint(folder);
-        applog::register_one_time_secret(&ticket);
+        applog::register_view_ticket(&ticket);
         Json(serde_json::json!({ "url": format!("/view/{ticket}/{}", encode_component(&name)) })).into_response()
     })
     .await
@@ -468,7 +468,10 @@ mod tests {
             .header(header::HOST, "evil.example:8000")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["content-security-policy"], "sandbox; default-src 'none'");
     }
 
     #[tokio::test]

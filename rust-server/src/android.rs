@@ -12,7 +12,11 @@ use jni::JNIEnv;
 use crate::mobile::{self, MobileDirs};
 
 fn read(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
-    env.get_string(s).map(String::from).map_err(|e| format!("bad string from the app: {e}"))
+    env.get_string(s).map(String::from).map_err(|e| {
+        // A failed JNI call can leave a Java exception pending; Kotlin must never see one.
+        let _ = env.exception_clear();
+        format!("bad string from the app: {e}")
+    })
 }
 
 /// Runs `f`; a panic (debug builds: the release profile aborts, and the panic hook has logged it) becomes an error JSON.
@@ -24,7 +28,10 @@ fn guarded(f: impl FnOnce() -> String) -> String {
 fn out(env: &mut JNIEnv, s: String) -> jstring {
     match env.new_string(s) {
         Ok(j) => j.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            let _ = env.exception_clear();
+            std::ptr::null_mut()
+        }
     }
 }
 

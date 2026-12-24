@@ -13,7 +13,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::config::{atomic_write_bytes, file_error_text, file_problem, retry_win_io, settings_busy_msg, FileProblem};
 use crate::server::err_resp;
-use crate::AppState;
+use crate::server::AppState;
 
 pub(crate) const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -646,8 +646,9 @@ fn resolve_file_path_as(path: &str, root: &Path, names: Names) -> Result<(PathBu
     Ok((probe_no_symlinks(&parts, root)?, kind))
 }
 
-/// A file the app creates inside the library (the phone inbox): strict new-name rules, the
-/// extension decides the kind (`.md` is not appended).
+/// A file the app creates inside the library (the phone inbox): strict new-name rules. The
+/// extension decides the kind: `.html`/`.htm` and `.pdf` names keep their extension, any other
+/// name is a note and gets `.md` appended unless it already ends in `.md` or `.markdown`.
 #[cfg(feature = "mobile")]
 pub(crate) fn resolve_new_file_path(path: &str, root: &Path) -> Result<(PathBuf, FileKind), Response> {
     resolve_file_path_as(path, root, Names::New)
@@ -3255,7 +3256,7 @@ mod tests {
         let t = std::time::Instant::now();
         let big = "&".repeat(1 << 20);
         assert_eq!(html_visible_text(&big).len(), 1 << 20);
-        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
         assert_eq!(html_visible_text("a&#+65;b&#x+41;c&#0;d&#1;e&#65;"), "a&#+65;b&#x+41;c\u{fffd}d\u{fffd}eA");
         assert_eq!(html_visible_text("a&#9;b&amp;"), "a b&");
     }

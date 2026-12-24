@@ -9,7 +9,7 @@ publish = false
 [lib]
 name = "my_tiny_library"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "MyTinyLibrary"

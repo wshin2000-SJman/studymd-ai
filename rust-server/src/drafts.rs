@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime};
 use crate::config::{atomic_write_bytes, file_error_text};
 use crate::server::err_resp;
 use crate::notes::{blocking, notes_root, root_id, MAX_NOTE_BYTES};
-use crate::AppState;
+use crate::server::AppState;
 
 pub const DRAFTS_DIR: &str = "drafts";
 pub const MAX_DRAFTS: usize = 200;

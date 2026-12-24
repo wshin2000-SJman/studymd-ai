@@ -114,7 +114,7 @@ pub fn due_date(item: &Item) -> NaiveDate {
 pub fn rate(item: &mut Item, rating: Rating, today: NaiveDate) -> bool {
     match rating {
         Rating::Remember => {
-            item.step = (item.step + 1).min(MAX_STEP);
+            item.step = item.step.saturating_add(1).min(MAX_STEP);
             item.last = today;
             true
         }
@@ -145,6 +145,10 @@ fn load(data_dir: &Path) -> Result<Db, String> {
     match serde_json::from_slice::<Db>(&bytes) {
         Ok(mut db) => {
             db.version = 1;
+            // A hand-edited or damaged step must not index past the interval table.
+            for item in db.items.values_mut() {
+                item.step = item.step.min(MAX_STEP);
+            }
             Ok(db)
         }
         Err(e) => {
@@ -179,8 +183,12 @@ fn server_error(msg: String) -> Response {
 // ---- moving ----
 
 /// A note or file was renamed or moved (`from`/`to` are library-relative): the review item and
-/// the reading position follow it. Called inside the rename's `SAVE_LOCK` section; never fails
-/// the caller.
+/// the reading position follow it. Called inside the rename's `SAVE_LOCK` section (and the
+/// trash restore's); never fails the caller.
+///
+/// For a restore under another name the schedule follows the restored file, even if a
+/// different file now sits at the old path (intended: the entry belongs to the file that was
+/// trashed, not to the name).
 pub fn on_move(data_dir: &Path, from: &str, to: &str) {
     if from == to {
         return;
@@ -204,6 +212,39 @@ pub fn on_move(data_dir: &Path, from: &str, to: &str) {
     })();
     if let Err(e) = result {
         applog::warn("review", &format!("couldn't move the review entry of {from} to {to}: {e}"));
+    }
+}
+
+/// A folder was renamed, moved or restored under another name (`from_dir`/`to_dir` are
+/// library-relative): every entry below it follows. Same rules as [`on_move`].
+pub fn on_move_prefix(data_dir: &Path, from_dir: &str, to_dir: &str) {
+    if from_dir == to_dir {
+        return;
+    }
+    let _guard = lock();
+    let result = (|| {
+        let mut db = load(data_dir)?;
+        let prefix = format!("{from_dir}/");
+        let moved = |key: &str| key.strip_prefix(&prefix).map(|rest| format!("{to_dir}/{rest}"));
+        let item_keys: Vec<String> = db.items.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        let pos_keys: Vec<String> = db.positions.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        for k in &item_keys {
+            if let (Some(item), Some(new)) = (db.items.remove(k), moved(k)) {
+                db.items.insert(new, item);
+            }
+        }
+        for k in &pos_keys {
+            if let (Some(pos), Some(new)) = (db.positions.remove(k), moved(k)) {
+                db.positions.insert(new, pos);
+            }
+        }
+        if !item_keys.is_empty() || !pos_keys.is_empty() {
+            save(data_dir, &db)?;
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(e) = result {
+        applog::warn("review", &format!("couldn't move the review entries of {from_dir} to {to_dir}: {e}"));
     }
 }
 
@@ -438,6 +479,7 @@ pub async fn post_rate(State(state): State<Arc<AppState>>, Json(req): Json<RateR
             crate::tr!("평가는 remember, fuzzy, know 중 하나여야 합니다.", "The rating must be remember, fuzzy or know."),
         );
     };
+    let root = notes_root(&state).await;
     let data_dir = state.config.data_dir.clone();
     blocking(move || {
         let _guard = lock();
@@ -448,6 +490,16 @@ pub async fn post_rate(State(state): State<Arc<AppState>>, Json(req): Json<RateR
         let Some(item) = db.items.get_mut(&req.path) else {
             return err_resp(StatusCode::NOT_FOUND, crate::tr!("복습 목록에 없는 파일입니다.", "That file isn't in the review list."));
         };
+        // An unreachable library says nothing about single files (as in `get_review`).
+        if root.is_dir() && !exists_in(&root, &req.path) {
+            return err_resp(
+                StatusCode::CONFLICT,
+                crate::tr!(
+                    "파일을 찾을 수 없어 평가할 수 없습니다.",
+                    "The file can't be found, so it can't be rated."
+                ),
+            );
+        }
         let kept = rate(item, rating, today);
         let body = if kept {
             serde_json::json!({ "path": req.path, "removed": false, "step": item.step, "due": day_text(due_date(item)) })
@@ -488,8 +540,10 @@ pub async fn get_positions(State(state): State<Arc<AppState>>, Query(q): Query<T
         let map: serde_json::Map<String, serde_json::Value> = db
             .positions
             .iter()
-            .filter(|(_, p)| p.missing_since.is_none())
-            .map(|(k, p)| (k.clone(), serde_json::json!({ "opened": day_text(p.opened), "pos": p.pos, "page": p.page })))
+            .map(|(k, p)| {
+                let missing = p.missing_since.map(day_text);
+                (k.clone(), serde_json::json!({ "opened": day_text(p.opened), "pos": p.pos, "page": p.page, "missing_since": missing }))
+            })
             .collect();
         Json(serde_json::Value::Object(map)).into_response()
     })
@@ -713,9 +767,14 @@ mod tests {
         assert_eq!(v["a.md"]["opened"], "2026-01-02");
         assert_eq!(v["sub/p.pdf"]["pos"], 0.0);
         assert_eq!(v["sub/p.pdf"]["page"], 12);
+        assert!(v["a.md"]["missing_since"].is_null());
         fs::remove_file(dir.join("a.md")).unwrap();
+        // A missing file is listed with the day it was first seen missing; the others are not.
         let (_, v) = send(&app, &token, Method::GET, "/api/positions?today=2026-01-04", None).await;
-        assert!(v.get("a.md").is_none());
+        assert_eq!(v["a.md"]["missing_since"], "2026-01-04");
+        assert!(v["sub/p.pdf"]["missing_since"].is_null());
+        let (_, v) = send(&app, &token, Method::GET, "/api/positions?today=2026-01-20", None).await;
+        assert_eq!(v["a.md"]["missing_since"], "2026-01-04");
         let (_, v) = send(&app, &token, Method::GET, "/api/positions?today=2026-02-04", None).await;
         assert!(v.get("a.md").is_none());
         let on_disk = fs::read_to_string(file_of(&_s.config.data_dir)).unwrap();
@@ -754,6 +813,72 @@ mod tests {
         let v = review(&app, &token, "2026-01-07").await;
         assert!(paths(&v["all"]).contains(&newp), "{v}");
         let _ = state;
+    }
+
+    #[test]
+    fn step_above_the_table_is_clamped_on_load() {
+        let t = crate::server::tests::TmpDir::new();
+        fs::write(
+            file_of(&t.0),
+            r#"{"version":1,"items":{"a.md":{"added":"2026-01-01","last":"2026-01-01","step":255}}}"#,
+        )
+        .unwrap();
+        let db = load(&t.0).unwrap();
+        assert_eq!(db.items["a.md"].step, 5);
+        assert_eq!(due_date(&db.items["a.md"]), d("2026-03-02"));
+        let mut it = Item { step: 255, ..item(0) };
+        assert!(rate(&mut it, Rating::Remember, d("2026-01-02")));
+        assert_eq!(it.step, 5);
+    }
+
+    #[tokio::test]
+    async fn rating_a_missing_file_is_409() {
+        let (app, token, _s, dir) = app_with(&["a.md"]).await;
+        add(&app, &token, "a.md", "2026-01-01").await;
+        fs::remove_file(dir.join("a.md")).unwrap();
+        let body = serde_json::json!({"path":"a.md","rating":"remember","today":"2026-01-02"});
+        let (st, _) = send(&app, &token, Method::POST, "/api/review/rate", Some(body.clone())).await;
+        assert_eq!(st, 409);
+        fs::write(dir.join("a.md"), "x").unwrap();
+        assert_eq!(send(&app, &token, Method::POST, "/api/review/rate", Some(body)).await.0, 200);
+    }
+
+    #[test]
+    fn on_move_prefix_moves_everything_below_a_folder() {
+        let t = crate::server::tests::TmpDir::new();
+        let mut db = Db { version: 1, ..Db::default() };
+        for k in ["dir/a.md", "dir/sub/b.md", "dir2/c.md", "dirx.md"] {
+            db.items.insert(k.to_string(), item(1));
+            db.positions.insert(k.to_string(), Position { opened: d("2026-01-01"), pos: 0.5, page: None, missing_since: None });
+        }
+        save(&t.0, &db).unwrap();
+        on_move_prefix(&t.0, "dir", "dir (복원됨)");
+        let db = load(&t.0).unwrap();
+        let keys: Vec<_> = db.items.keys().cloned().collect();
+        assert_eq!(keys, ["dir (복원됨)/a.md", "dir (복원됨)/sub/b.md", "dir2/c.md", "dirx.md"]);
+        assert_eq!(db.positions.keys().cloned().collect::<Vec<_>>(), keys);
+    }
+
+    #[tokio::test]
+    async fn restoring_a_folder_under_a_new_name_moves_entries() {
+        let (app, token, _s, dir) = app_with(&["d/a.md", "d/sub/b.md"]).await;
+        add(&app, &token, "d/a.md", "2026-01-01").await;
+        add(&app, &token, "d/sub/b.md", "2026-01-01").await;
+        send(&app, &token, Method::PUT, "/api/positions", Some(serde_json::json!({"path":"d/sub/b.md","pos":0.5,"page":null,"today":"2026-01-01"}))).await;
+        let (st, _) = send(&app, &token, Method::DELETE, "/api/notes/folders?path=d&recursive=true", None).await;
+        assert_eq!(st, 200);
+        fs::create_dir_all(dir.join("d")).unwrap();
+        let (_, t) = send(&app, &token, Method::GET, "/api/trash", None).await;
+        let id = t["items"][0]["id"].as_str().unwrap().to_string();
+        let (st, r) = send(&app, &token, Method::POST, "/api/trash/restore", Some(serde_json::json!({"id": id}))).await;
+        assert_eq!(st, 200, "{r}");
+        let newp = r["path"].as_str().unwrap().to_string();
+        assert_ne!(newp, "d");
+        let v = review(&app, &token, "2026-01-05").await;
+        assert_eq!(paths(&v["all"]), [format!("{newp}/a.md"), format!("{newp}/sub/b.md")]);
+        assert!(v["missing"].as_array().unwrap().is_empty());
+        let (_, p) = send(&app, &token, Method::GET, "/api/positions?today=2026-01-05", None).await;
+        assert_eq!(p[format!("{newp}/sub/b.md")]["pos"], 0.5);
     }
 
     #[tokio::test]
