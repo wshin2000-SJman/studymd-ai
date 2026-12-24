@@ -42,6 +42,14 @@ import { BacklinksPopover } from './BacklinksPopover';
 import type { Backlink } from '../utils/wikiLink';
 import { uploadNoteAsset } from '../api/client';
 import { countTextStats, extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
+import {
+  applyChanges,
+  placeDropSpotAtTopChanges,
+  placeDropSpotChanges,
+  removeDropSpotChanges,
+  type TextChange,
+} from '../utils/dropSpot';
+import type { PreviewDropTarget } from '../utils/previewDrop';
 import { selectionToSourceRange } from '../utils/selectionSource';
 import { ErrorBoundary } from './ErrorBoundary';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
@@ -580,6 +588,33 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     },
     [onChangeContent, onNotify]
   );
+
+  // Preview pin: dropped places are source offsets into the text the preview shows, so a drop is
+  // ignored while the (debounced) preview still lags behind the editor. Stable callbacks (sameRender).
+  const previewContentRef = useRef(previewContent);
+  previewContentRef.current = previewContent;
+  const editLockedRef = useRef(editLocked);
+  editLockedRef.current = editLocked;
+  const applyDropSpotEdit = useCallback(
+    (changesFor: (md: string) => TextChange[]) => {
+      const md = contentRef.current;
+      if (editLockedRef.current) return;
+      const changes = changesFor(md);
+      if (!changes.length) return;
+      onChangeContent(applyChanges(md, changes));
+    },
+    [onChangeContent]
+  );
+  const moveDropSpot = useCallback(
+    (target: PreviewDropTarget) => {
+      if (previewContentRef.current !== contentRef.current) return;
+      applyDropSpotEdit((md) =>
+        target.kind === 'top' ? placeDropSpotAtTopChanges(md) : placeDropSpotChanges(md, target.offset)
+      );
+    },
+    [applyDropSpotEdit]
+  );
+  const resetDropSpot = useCallback(() => applyDropSpotEdit(removeDropSpotChanges), [applyDropSpotEdit]);
 
   // Read the footnotes through a ref: a new callback on every keystroke would make
   // the preview (memoised on this prop) parse the whole note again while typing.
@@ -1132,6 +1167,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   wikiLinks={wikiLinks}
                   onWikiLinkClick={onOpenWikiLink}
                   onNoteLinkClick={onOpenNoteLink}
+                  showVirtualDropSpot={!readOnly}
+                  onMoveDropSpot={readOnly ? undefined : moveDropSpot}
+                  onResetDropSpot={readOnly ? undefined : resetDropSpot}
                 />
               </ErrorBoundary>
             </article>
