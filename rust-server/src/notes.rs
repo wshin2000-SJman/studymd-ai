@@ -646,6 +646,13 @@ fn resolve_file_path_as(path: &str, root: &Path, names: Names) -> Result<(PathBu
     Ok((probe_no_symlinks(&parts, root)?, kind))
 }
 
+/// A file the app creates inside the library (the phone inbox): strict new-name rules, the
+/// extension decides the kind (`.md` is not appended).
+#[cfg(feature = "mobile")]
+pub(crate) fn resolve_new_file_path(path: &str, root: &Path) -> Result<(PathBuf, FileKind), Response> {
+    resolve_file_path_as(path, root, Names::New)
+}
+
 /// The rename target for a file of `kind`: html and pdf keep their kind (`.htm` and `.html`
 /// count as one), so the new name must end like one of its own; a note is as before.
 pub(crate) fn resolve_rename_file_target(new_name: &str, root: &Path, kind: FileKind) -> Result<PathBuf, Response> {

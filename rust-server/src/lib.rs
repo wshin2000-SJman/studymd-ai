@@ -23,6 +23,8 @@ mod drafts;
 mod trash;
 mod notes;
 #[cfg(feature = "mobile")]
+pub mod inbox;
+#[cfg(feature = "mobile")]
 pub mod mobile;
 #[cfg(feature = "desktop")]
 mod presence;
