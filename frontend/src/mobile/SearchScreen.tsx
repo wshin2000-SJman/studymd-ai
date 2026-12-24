@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { latestGate } from './latest.ts';
 import { useT } from '../i18n/useT.ts';
 import { getErrorStatus, searchNotes } from '../api/client.ts';
 import type { SearchMatch } from '../types.ts';
@@ -11,24 +12,25 @@ export default function SearchScreen({ go }: { go: (s: Screen) => void }) {
   const [q, setQ] = useState('');
   const [hits, setHits] = useState<SearchMatch[] | null>(null);
   const [error, setError] = useState<{ text: string; banner: boolean } | null>(null);
-  const seq = useRef(0);
+  const gate = useRef(latestGate());
 
   useEffect(() => {
     const query = q.trim();
     if (!query) {
+      gate.current.cancel();
       setHits(null);
       setError(null);
       return;
     }
-    const mine = ++seq.current;
+    const mine = gate.current.next();
     const timer = window.setTimeout(async () => {
       try {
         const r = await searchNotes(query, { kinds: 'all' });
-        if (seq.current !== mine) return;
+        if (!gate.current.isCurrent(mine)) return;
         setError(null);
         setHits(r);
       } catch (err) {
-        if (seq.current !== mine) return;
+        if (!gate.current.isCurrent(mine)) return;
         const banner = getErrorStatus(err) === 503 ? folderErrorMessage(err) : null;
         setError({ text: banner ?? m.mobileLoadFailed((err as Error).message), banner: banner !== null });
       }

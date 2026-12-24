@@ -118,16 +118,16 @@ export default function LibraryScreen({ folder, go }: { folder?: string; go: (s:
 
   const forgottenPath = useMemo(() => {
     if (!data || !home || !loadMobileSettings().forgottenCard) return null;
-    const p = pickForgotten(data.notes, data.positions, today, readShown());
-    if (p) {
-      try {
-        window.localStorage.setItem(FORGOTTEN_SHOWN_KEY, JSON.stringify({ day: today, path: p }));
-      } catch {
-        // ignore storage errors
-      }
-    }
-    return p;
+    return pickForgotten(data.notes, data.positions, today, readShown());
   }, [data, home, today]);
+  useEffect(() => {
+    if (!forgottenPath) return;
+    try {
+      window.localStorage.setItem(FORGOTTEN_SHOWN_KEY, JSON.stringify({ day: today, path: forgottenPath }));
+    } catch {
+      // ignore storage errors
+    }
+  }, [forgottenPath, today]);
   const forgotten = forgottenPath ? data?.notes.find((n) => n.path === forgottenPath) : undefined;
 
   if (error) {

@@ -33,9 +33,10 @@ export function pickForgotten(
     .filter((f) => {
       const pos = positions[f.path];
       if (pos?.missing_since) return false;
-      const last = pos ? pos.opened : f.updated_at;
-      if (!last) return false;
-      return t - dayNumber(last) >= DAYS;
+      // Edited recently (e.g. on the desktop) means not forgotten, whatever the last open was.
+      if (!f.updated_at || t - dayNumber(f.updated_at) < DAYS) return false;
+      if (pos && t - dayNumber(pos.opened) < DAYS) return false;
+      return true;
     })
     .map((f) => f.path)
     .sort();

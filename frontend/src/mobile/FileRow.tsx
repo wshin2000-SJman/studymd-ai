@@ -34,6 +34,7 @@ export default function FileRow({ path, title, kind, subtitle, missing, onOpen, 
   const m = t();
   const timer = useRef<number | null>(null);
   const longPressed = useRef(false);
+  const start = useRef<{ x: number; y: number } | null>(null);
   const cancel = () => {
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = null;
@@ -44,14 +45,19 @@ export default function FileRow({ path, title, kind, subtitle, missing, onOpen, 
         type="button"
         className="mtl-row__main"
         disabled={missing}
-        onPointerDown={() => {
+        onPointerDown={(e) => {
           longPressed.current = false;
+          start.current = { x: e.clientX, y: e.clientY };
           if (!onMore) return;
           cancel();
           timer.current = window.setTimeout(() => {
             longPressed.current = true;
             onMore();
           }, 500);
+        }}
+        onPointerMove={(e) => {
+          const s = start.current;
+          if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10) cancel();
         }}
         onPointerUp={cancel}
         onPointerLeave={cancel}

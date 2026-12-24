@@ -60,15 +60,11 @@ export default function SettingsScreen() {
   const [s, setS] = useState(loadMobileSettings);
   const [theme, setTheme] = useState<ThemeId>(getSavedTheme);
   const [notesDir, setNotesDir] = useState('');
-  const [version, setVersion] = useState('');
   const [diag, setDiag] = useState<'idle' | 'busy' | 'copied' | 'failed'>('idle');
 
   useEffect(() => {
     getCapabilities()
       .then((c) => setNotesDir(c.notes_dir ?? ''))
-      .catch(() => {});
-    getDiagnostics()
-      .then((d) => setVersion(/^version:\s*(.+)$/m.exec(d.text)?.[1].trim() ?? ''))
       .catch(() => {});
   }, []);
 
@@ -154,7 +150,7 @@ export default function SettingsScreen() {
       />
       <section className="mtl-setting">
         <h2 className="mtl-h2">{m.mobileSettingAbout}</h2>
-        {version ? <p>{m.mobileVersion(version)}</p> : null}
+        <p>{m.mobileVersion(__APP_VERSION__)}</p>
         <button type="button" className="mtl-mobile__btn mtl-mobile__btn--wide" onClick={() => void copyDiag()} data-testid="diag-copy">
           {diag === 'busy' ? m.diagCopying : m.diagCopy}
         </button>

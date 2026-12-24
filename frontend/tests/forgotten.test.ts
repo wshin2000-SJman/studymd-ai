@@ -15,7 +15,7 @@ test('none under 90 days', () => {
 });
 
 test('opened 90+ days ago is a candidate; exactly 90 counts', () => {
-  const files = [f('a.md', NEW)];
+  const files = [f('a.md', OLD)];
   assert.equal(pickForgotten(files, { 'a.md': { opened: '2026-09-25' } }, TODAY, null), 'a.md');
   assert.equal(pickForgotten(files, { 'a.md': { opened: '2026-09-26' } }, TODAY, null), null);
 });
@@ -40,6 +40,11 @@ test('deterministic per day, and varies across days', () => {
   const picks = new Set<string | null>();
   for (let d = 1; d <= 28; d++) picks.add(pickForgotten(files, {}, `2027-01-${String(d).padStart(2, '0')}`, null));
   assert.ok(picks.size > 1);
+});
+
+test('opened 100 days ago but edited yesterday is not forgotten', () => {
+  const files = [f('a.md', '2026-12-23T00:00:00Z')];
+  assert.equal(pickForgotten(files, { 'a.md': { opened: '2026-09-15' } }, TODAY, null), null);
 });
 
 test('missing files are not offered', () => {
