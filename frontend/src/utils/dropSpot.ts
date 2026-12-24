@@ -7,7 +7,10 @@ import {
 } from './markdown.ts';
 import { dedentByFirstLine } from './clipRange.ts';
 
+export type DropSpotMode = 'child' | 'same';
+
 export const DROP_SPOT_MARK = '<!-- mtl-drop-spot -->';
+export const DROP_SPOT_SAME_MARK = '<!-- mtl-drop-spot:same -->';
 
 export interface TextChange {
   from: number;
@@ -15,14 +18,24 @@ export interface TextChange {
   insert: string;
 }
 
-const MARK_LINE_RE = /^ {0,3}<!-- mtl-drop-spot -->\s*$/;
+const MARK_LINE_RE = /^ {0,3}<!-- mtl-drop-spot(?::(same))? -->\s*$/;
+
+export function dropSpotMark(mode: DropSpotMode = 'child'): string {
+  return mode === 'same' ? DROP_SPOT_SAME_MARK : DROP_SPOT_MARK;
+}
+
+export function parseMarkerMode(line: string): DropSpotMode | null {
+  const m = MARK_LINE_RE.exec(line);
+  if (!m) return null;
+  return m[1] === 'same' ? 'same' : 'child';
+}
 
 function eol(md: string): string {
   return md.includes('\r\n') ? '\r\n' : '\n';
 }
 
 export function isMarkerLine(line: string): boolean {
-  return MARK_LINE_RE.test(line);
+  return parseMarkerMode(line) !== null;
 }
 
 interface Seg {
@@ -74,13 +87,24 @@ export function isMathDelimiterLine(line: string): boolean {
 
 /** First marker line (see markerLineFlags): offsets of the line (without its line break). */
 export function findDropSpot(md: string): { from: number; to: number } | null {
+  const found = findDropSpotWithMode(md);
+  return found ? { from: found.from, to: found.to } : null;
+}
+
+export function findDropSpotWithMode(md: string): { from: number; to: number; mode: DropSpotMode } | null {
   if (!md.includes('mtl-drop-spot')) return null;
   const segs = segments(md);
   const flags = markerLineFlags(segs);
   for (let i = 0; i < segs.length; i++) {
-    if (flags[i]) return { from: segs[i].start, to: segs[i].start + segs[i].text.length };
+    if (!flags[i]) continue;
+    const mode = parseMarkerMode(segs[i].text);
+    if (mode !== null) return { from: segs[i].start, to: segs[i].start + segs[i].text.length, mode };
   }
   return null;
+}
+
+export function getDropSpotMode(md: string): DropSpotMode | null {
+  return findDropSpotWithMode(md)?.mode ?? null;
 }
 
 /** 1-based line number of the first marker line, or null (for the preview's remarkDropSpot). */
@@ -330,11 +354,11 @@ function planDropSpot(md: string, cursor: number): DropSpotPlan {
 
 /** Changes that remove all marker lines (with their line break) and add one new marker line
  *  right after the block holding `cursor` (see dropSpotSlot). */
-export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
+export function placeDropSpotChanges(md: string, cursor: number, mode: DropSpotMode = 'child'): TextChange[] {
   const nl = eol(md);
   const { segs, kept, slot } = planDropSpot(md, cursor);
   const out: Seg[] = [];
-  const mark: Seg = { text: DROP_SPOT_MARK, brk: nl, start: 0 };
+  const mark: Seg = { text: dropSpotMark(mode), brk: nl, start: 0 };
   if (slot.line === -1) out.push(mark);
   kept.forEach((segIdx, k) => {
     if (k === slot.line && slot.above) out.push(mark);
@@ -365,8 +389,8 @@ export function dropSpotLanding(md: string, cursor: number): { offset: number; b
 
 /** Changes that remove all marker lines and put one marker line at the very top of the note
  *  (offset 0), followed by the note's line break. */
-export function placeDropSpotAtTopChanges(md: string): TextChange[] {
-  return diffChange(md, `${DROP_SPOT_MARK}${eol(md)}${stripDropSpots(md)}`);
+export function placeDropSpotAtTopChanges(md: string, mode: DropSpotMode = 'child'): TextChange[] {
+  return diffChange(md, `${dropSpotMark(mode)}${eol(md)}${stripDropSpots(md)}`);
 }
 
 function nonBlank(text: string): number {
@@ -402,9 +426,10 @@ function contentBefore(md: string, end: number): number {
  * too: a tiny wobble while pressing the pin never edits the note.
  */
 export function moveDropSpotChanges(md: string, target: number | 'top'): TextChange[] {
-  const spot = findDropSpot(md);
+  const spot = findDropSpotWithMode(md);
   if (spot && target !== 'top' && target >= spot.from && target <= spot.to) return [];
-  const changes = target === 'top' ? placeDropSpotAtTopChanges(md) : placeDropSpotChanges(md, target);
+  const mode = spot?.mode ?? 'child';
+  const changes = target === 'top' ? placeDropSpotAtTopChanges(md, mode) : placeDropSpotChanges(md, target, mode);
   if (!changes.length) return changes;
   const next = applyChanges(md, changes);
   const nextSpot = findDropSpot(next);
@@ -413,9 +438,104 @@ export function moveDropSpotChanges(md: string, target: number | 'top'): TextCha
   return contentBefore(next, nextSpot.from) === before ? [] : changes;
 }
 
+/** Changes that flip the first marker line between child and same heading mode. */
+export function toggleDropSpotModeChanges(md: string): TextChange[] {
+  const spot = findDropSpotWithMode(md);
+  if (!spot) return [];
+  const nextMode: DropSpotMode = spot.mode === 'same' ? 'child' : 'same';
+  return [{ from: spot.from, to: spot.to, insert: dropSpotMark(nextMode) }];
+}
+
 /** Changes that remove every marker line (see markerLineFlags). */
 export function removeDropSpotChanges(md: string): TextChange[] {
   return diffChange(md, stripDropSpots(md));
+}
+
+const ATX_HEADING_PARSE_RE = /^( {0,3})(#{1,6})([ \t]+.*|[ \t]*)$/;
+const SETEXT_UNDERLINE_RE = /^ {0,3}(=+|-+)[ \t]*$/;
+
+function isSetextTextLine(line: string): boolean {
+  return (
+    !isBlank(line) &&
+    !ATX_HEADING_RE.test(line) &&
+    !HR_RE.test(line) &&
+    !BLOCKQUOTE_RE.test(line) &&
+    !LIST_ITEM_RE.test(line) &&
+    !isMarkerLine(line)
+  );
+}
+
+/** Level (1-6) of the nearest heading above the drop spot, ignoring code fences and `$$` math blocks. */
+function parentHeadingLevel(before: string): number | null {
+  if (!before) return null;
+  const lines = before.split(/\r?\n/);
+  const fenceIds = computeFenceIds(lines);
+  const mathIds = computeMathIds(lines, fenceIds);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (fenceIds[i] !== -1 || mathIds[i] !== -1) continue;
+    const atx = ATX_HEADING_PARSE_RE.exec(lines[i]);
+    if (atx) return atx[2].length;
+    const setext = SETEXT_UNDERLINE_RE.exec(lines[i]);
+    if (setext && i > 0 && fenceIds[i - 1] === -1 && mathIds[i - 1] === -1 && isSetextTextLine(lines[i - 1])) {
+      return setext[1][0] === '=' ? 1 : 2;
+    }
+  }
+  return null;
+}
+
+function headingToBold(indent: string, rawTitle: string): string {
+  const title = rawTitle.trim().replace(/[ \t]+#+[ \t]*$/, '');
+  if (!title) return `${indent}${rawTitle}`;
+  if (/^\*\*.*\*\*$/.test(title)) return `${indent}${title}`;
+  return `${indent}**${title}**`;
+}
+
+/**
+ * Shifts all headings outside fences/math so the shallowest heading in `snippet` lands on
+ * `targetMinLevel`. Headings pushed past H6 become bold lines so deep pastes don't flatten the TOC.
+ */
+export function shiftSnippetHeadings(snippet: string, targetMinLevel: number): string {
+  if (!snippet) return snippet;
+  const lines = snippet.split(/\r?\n/);
+  const fenceIds = computeFenceIds(lines);
+  const mathIds = computeMathIds(lines, fenceIds);
+  type Entry =
+    | { kind: 'atx'; line: number; level: number; indent: string; rest: string }
+    | { kind: 'setext'; line: number; level: number; text: string };
+  const headings: Entry[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (fenceIds[i] !== -1 || mathIds[i] !== -1) continue;
+    const atx = ATX_HEADING_PARSE_RE.exec(lines[i]);
+    if (atx) {
+      headings.push({ kind: 'atx', line: i, level: atx[2].length, indent: atx[1], rest: atx[3] });
+      continue;
+    }
+    const setext = SETEXT_UNDERLINE_RE.exec(lines[i]);
+    if (setext && i > 0 && fenceIds[i - 1] === -1 && mathIds[i - 1] === -1 && isSetextTextLine(lines[i - 1])) {
+      headings.push({ kind: 'setext', line: i - 1, level: setext[1][0] === '=' ? 1 : 2, text: lines[i - 1] });
+    }
+  }
+  if (headings.length === 0) return snippet;
+  const minLevel = Math.min(...headings.map((h) => h.level));
+  const delta = targetMinLevel - minLevel;
+  if (delta === 0) return snippet;
+
+  const dropLines = new Set<number>();
+  const out = [...lines];
+  for (const h of headings) {
+    const nextLevel = Math.max(1, h.level + delta);
+    if (h.kind === 'atx') {
+      out[h.line] =
+        nextLevel <= 6
+          ? `${h.indent}${'#'.repeat(nextLevel)}${h.rest}`
+          : headingToBold(h.indent, h.rest);
+    } else {
+      const title = h.text.trim();
+      out[h.line] = nextLevel <= 6 ? `${'#'.repeat(nextLevel)} ${title}` : headingToBold('', title);
+      dropLines.add(h.line + 1);
+    }
+  }
+  return out.filter((_, i) => !dropLines.has(i)).join('\n');
 }
 
 /**
@@ -448,18 +568,22 @@ export function tidySnippet(snippet: string): string {
 }
 
 /** Puts the tidied snippet just above the drop spot with exactly one blank line before and after;
- *  without a drop spot, appends exactly like today's handleAppendToNote. */
+ *  shifts snippet headings relative to the nearest heading above the spot (child by default, same
+ *  when marked `:same`). Without a drop spot, appends like today's handleAppendToNote. */
 export function insertAtDropSpot(md: string, snippet: string): { markdown: string; usedSpot: boolean } {
   const nl = eol(md);
   const text = tidySnippet(snippet);
-  const spot = findDropSpot(md);
+  const spot = findDropSpotWithMode(md);
   if (!spot) {
     const base = md.replace(/\s+$/, '');
     return { markdown: base ? `${base}${nl}${nl}${text}${nl}` : `${text}${nl}`, usedSpot: false };
   }
   // Only blank lines around the spot are trimmed; the line before keeps its own trailing spaces.
-  const body = text.replace(/\r?\n/g, nl);
   const before = md.slice(0, spot.from).replace(/(?:\r?\n[ \t]*)+$/, '');
+  const parent = parentHeadingLevel(before);
+  const shifted =
+    parent !== null ? shiftSnippetHeadings(text, spot.mode === 'same' ? parent : parent + 1) : text;
+  const body = shifted.replace(/\r?\n/g, nl);
   const rest = md.slice(spot.from);
   const head = before ? `${before}${nl}${nl}` : '';
   return { markdown: `${head}${body}${nl}${nl}${rest}`, usedSpot: true };

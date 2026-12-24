@@ -300,8 +300,34 @@
 .mtl-drop-spot__line {
   flex: 1;
   height: 2px;
-  margin-bottom: 6px;
+  padding: 10px 0;
+  margin-bottom: -4px;
   background: rgb(var(--c-accent-400) / 0.55);
+  background-clip: content-box;
+}
+.mtl-drop-spot__mode {
+  flex: none;
+  margin-bottom: 2px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  border: 1px solid rgb(var(--c-accent-400) / 0.55);
+  background: rgb(var(--c-accent-400) / 0.12);
+  color: rgb(var(--c-accent-300));
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s, border-color 0.12s, color 0.12s;
+}
+.mtl-drop-spot__mode:hover {
+  background: rgb(var(--c-accent-400) / 0.24);
+  border-color: rgb(var(--c-accent-400));
+}
+.mtl-drop-spot__mode[data-mode='same'] {
+  background: rgb(var(--c-accent-400));
+  border-color: rgb(var(--c-accent-400));
+  color: rgb(var(--c-accent-950));
 }
 .mtl-drop-spot__remove {
   margin-bottom: 2px;
@@ -316,7 +342,9 @@
 .mtl-drop-spot__remove:focus-visible {
   opacity: 1;
 }
-.mtl-drop-spot__face {
+.mtl-drop-spot__face,
+.mtl-drop-spot__bubble,
+.mtl-drop-spot__line {
   cursor: grab;
   touch-action: none;
 }

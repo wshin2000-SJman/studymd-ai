@@ -54,7 +54,7 @@ const SANITIZE_SCHEMA = {
     details: ['open'],
     code: [SAFE_CLASS_NAME],
     span: [...(defaultSchema.attributes?.span || []), SAFE_CLASS_NAME],
-    div: [...(defaultSchema.attributes?.div || []), [...SAFE_CLASS_NAME, 'mtl-drop-spot']],
+    div: [...(defaultSchema.attributes?.div || []), [...SAFE_CLASS_NAME, 'mtl-drop-spot'], 'dataMode'],
     ul: [...(defaultSchema.attributes?.ul || []), SAFE_CLASS_NAME],
     ol: [...(defaultSchema.attributes?.ol || []), SAFE_CLASS_NAME],
     li: [SAFE_CLASS_NAME],
@@ -273,6 +273,8 @@ interface RichMarkdownProps {
   onMoveDropSpot?: (target: PreviewDropTarget) => void;
   /** Shows the pin's "back to the end" button (removes the marker line). Read through a ref. */
   onResetDropSpot?: () => void;
+  /** Toggles the placed pin between child and same heading alignment. Read through a ref. */
+  onToggleDropSpotMode?: () => void;
 }
 
 /** Scrolls to an in-page anchor (#id) inside the nearest Markdown container. */
@@ -318,7 +320,8 @@ function sameRender(prev: RichMarkdownProps, next: RichMarkdownProps): boolean {
     Boolean(prev.onNoteLinkClick) === Boolean(next.onNoteLinkClick) &&
     Boolean(prev.showVirtualDropSpot) === Boolean(next.showVirtualDropSpot) &&
     Boolean(prev.onMoveDropSpot) === Boolean(next.onMoveDropSpot) &&
-    Boolean(prev.onResetDropSpot) === Boolean(next.onResetDropSpot)
+    Boolean(prev.onResetDropSpot) === Boolean(next.onResetDropSpot) &&
+    Boolean(prev.onToggleDropSpotMode) === Boolean(next.onToggleDropSpotMode)
   );
 }
 
@@ -337,6 +340,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     showVirtualDropSpot = false,
     onMoveDropSpot,
     onResetDropSpot,
+    onToggleDropSpotMode,
   }) => {
     // Once per shown text (not per keystroke: the preview only redraws when `content` changes).
     const contentHasMarker = useMemo(() => hasDropSpot(content), [content]);
@@ -418,14 +422,21 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     onMoveDropRef.current = onMoveDropSpot;
     const onResetDropRef = useRef(onResetDropSpot);
     onResetDropRef.current = onResetDropSpot;
+    const onToggleDropModeRef = useRef(onToggleDropSpotMode);
+    onToggleDropModeRef.current = onToggleDropSpotMode;
     const canMoveDrop = Boolean(onMoveDropSpot);
     const canResetDrop = Boolean(onResetDropSpot);
+    const canToggleDropMode = Boolean(onToggleDropSpotMode);
     // Stable, so the pin's props don't change while typing.
     const moveDrop = useMemo(
       () => (canMoveDrop ? (target: PreviewDropTarget) => onMoveDropRef.current?.(target) : undefined),
       [canMoveDrop]
     );
     const resetDrop = useMemo(() => (canResetDrop ? () => onResetDropRef.current?.() : undefined), [canResetDrop]);
+    const toggleDropMode = useMemo(
+      () => (canToggleDropMode ? () => onToggleDropModeRef.current?.() : undefined),
+      [canToggleDropMode]
+    );
 
     // The link/image labels read the current language when the components are built, so rebuild on a language change.
     const lang = useLang();
@@ -464,7 +475,12 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
             props.className.split(/\s+/).includes('mtl-drop-spot--virtual') ? (
               <DropSpotMark virtual onMove={moveDrop} />
             ) : (
-              <DropSpotMark onMove={moveDrop} onReset={resetDrop} />
+              <DropSpotMark
+                mode={(props as Record<string, unknown>)['data-mode'] === 'same' ? 'same' : 'child'}
+                onMove={moveDrop}
+                onReset={resetDrop}
+                onToggleMode={toggleDropMode}
+              />
             )
           ) : (
             <div {...props}>{children}</div>
@@ -702,7 +718,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           );
         },
       };
-    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, canNoteLink, lang, moveDrop, resetDrop]);
+    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, canNoteLink, lang, moveDrop, resetDrop, toggleDropMode]);
 
     return (
       <ReactMarkdown remarkPlugins={remarkPluginsFor(wikiLinks ? wikiPlugin : null)} rehypePlugins={rehypePlugins} components={components}>

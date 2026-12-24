@@ -11,6 +11,8 @@ import {
   type PreviewDropTarget,
 } from '../utils/previewDrop.ts';
 
+import type { DropSpotMode } from '../utils/dropSpot.ts';
+
 /** Pointer moves under this many pixels are a click, not a drag (same as the editor pin). */
 const DRAG_THRESHOLD = 6;
 /** Near the preview's top or bottom edge (px), a drag scrolls the preview. */
@@ -20,10 +22,14 @@ const AUTOSCROLL_MAX_STEP = 18;
 interface DropSpotMarkProps {
   /** No marker line in the note: the pin waits at the end and writes nothing until dropped. */
   virtual?: boolean;
+  /** Heading alignment mode for a placed marker ('child' or 'same'). */
+  mode?: DropSpotMode;
   /** Set when the pin may be dragged: called with where it was dropped. */
   onMove?: (target: PreviewDropTarget) => void;
   /** Set when the marker line may be removed ("back to the end"). */
   onReset?: () => void;
+  /** Set when the heading mode chip may be toggled. */
+  onToggleMode?: () => void;
 }
 
 function scrollParent(el: HTMLElement): HTMLElement | null {
@@ -178,25 +184,48 @@ function startDrag(pin: HTMLElement, down: React.PointerEvent, onMove: (target: 
 }
 
 /** The drop spot as shown in the preview: draggable when `onMove` is set. */
-export function DropSpotMark({ virtual = false, onMove, onReset }: DropSpotMarkProps) {
+export function DropSpotMark({ virtual = false, mode = 'child', onMove, onReset, onToggleMode }: DropSpotMarkProps) {
   const tr = useT();
   const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const dragProps = onMove
+    ? {
+        title: tr.dropSpotDragHint,
+        onPointerDown: (e: React.PointerEvent) => rootRef.current && startDrag(rootRef.current, e, onMove),
+      }
+    : { style: { cursor: 'default' as const } };
+  const modeLabel = mode === 'same' ? tr.dropSpotModeSame : tr.dropSpotModeChild;
+  const modeTitle = mode === 'same' ? tr.dropSpotModeSameTitle : tr.dropSpotModeChildTitle;
   return (
     <div
       ref={rootRef}
       className={`mtl-drop-spot not-prose${virtual ? ' mtl-drop-spot--virtual' : ''}`}
       contentEditable={false}
     >
-      <span
-        className="mtl-drop-spot__face"
-        title={onMove ? tr.dropSpotDragHint : undefined}
-        onPointerDown={onMove ? (e) => rootRef.current && startDrag(rootRef.current, e, onMove) : undefined}
-        style={onMove ? undefined : { cursor: 'default' }}
-      >
+      <span className="mtl-drop-spot__face" {...dragProps}>
         <img src={logo} alt="" draggable={false} />
       </span>
-      <span className="mtl-drop-spot__bubble">{tr.dropSpotBubble}</span>
-      <span className="mtl-drop-spot__line" />
+      <span className="mtl-drop-spot__bubble" {...dragProps}>
+        {tr.dropSpotBubble}
+      </span>
+      <span className="mtl-drop-spot__line" {...dragProps} />
+      {!virtual &&
+        (onToggleMode ? (
+          <button
+            type="button"
+            className="mtl-drop-spot__mode"
+            data-mode={mode}
+            aria-label={modeTitle}
+            title={modeTitle}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onToggleMode}
+          >
+            {modeLabel}
+          </button>
+        ) : (
+          <span className="mtl-drop-spot__mode" data-mode={mode} title={modeTitle} style={{ cursor: 'default' }}>
+            {modeLabel}
+          </span>
+        ))}
       {!virtual && onReset && (
         <button
           type="button"

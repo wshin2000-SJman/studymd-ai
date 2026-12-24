@@ -3,16 +3,20 @@ import assert from 'node:assert/strict';
 import {
   applyChanges,
   applyDropSpotAnswer,
+  DROP_SPOT_SAME_MARK,
   dropSpotLanding,
   findDropSpot,
+  getDropSpotMode,
   hasDropSpot,
   insertAtDropSpot,
   moveDropSpotChanges,
   placeDropSpotAtTopChanges,
   placeDropSpotChanges,
   removeDropSpotChanges,
+  shiftSnippetHeadings,
   stripDropSpots,
   tidySnippet,
+  toggleDropSpotModeChanges,
 } from '../src/utils/dropSpot.ts';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
@@ -420,4 +424,68 @@ test('moveDropSpotChanges: a stale marker inside $$ is not counted as text befor
   assert.equal(findDropSpot(stale), null);
   assert.deepEqual(moveDropSpotChanges(stale, stale.length), []);
   assert.deepEqual(moveDropSpotChanges(stale, stale.indexOf('b')), []);
+});
+
+/* ---- heading level shifting & child/same mode ---- */
+
+test('insertAtDropSpot (child mode): shifts snippet headings under nearest heading above', () => {
+  const md = `## 1단계: LLM의 원리\n\n본문\n\n${M}\n`;
+  const snippet = '## 1. Q, K, V 행렬\n\n### Query\n\n```python\n# code comment\n```';
+  const out = insertAtDropSpot(md, snippet).markdown;
+  assert.equal(
+    out,
+    `## 1단계: LLM의 원리\n\n본문\n\n### 1. Q, K, V 행렬\n\n#### Query\n\n\`\`\`python\n# code comment\n\`\`\`\n\n${M}\n`,
+  );
+});
+
+test('insertAtDropSpot (same mode): aligns snippet top heading to nearest heading above', () => {
+  const S = DROP_SPOT_SAME_MARK;
+  const md = `## 1단계: LLM의 원리\n\n${S}\n`;
+  assert.equal(
+    insertAtDropSpot(md, '# 2단계: 파인튜닝\n\n## LoRA').markdown,
+    `## 1단계: LLM의 원리\n\n## 2단계: 파인튜닝\n\n### LoRA\n\n${S}\n`,
+  );
+  assert.equal(
+    insertAtDropSpot(md, '### 2단계: 파인튜닝\n\n#### LoRA').markdown,
+    `## 1단계: LLM의 원리\n\n## 2단계: 파인튜닝\n\n### LoRA\n\n${S}\n`,
+  );
+});
+
+test('insertAtDropSpot: headings pushed past H6 become bold lines', () => {
+  const md = `##### 깊은 절\n\n${M}\n`;
+  const out = insertAtDropSpot(md, '## A\n\n### B\n\n#### **C**').markdown;
+  assert.equal(out, `##### 깊은 절\n\n###### A\n\n**B**\n\n**C**\n\n${M}\n`);
+});
+
+test('insertAtDropSpot: no heading above or fenced heading above leaves snippet headings alone', () => {
+  const noHead = `plain\n\n${M}\n`;
+  assert.equal(insertAtDropSpot(noHead, '## Title').markdown, `plain\n\n## Title\n\n${M}\n`);
+  const fencedHead = `\`\`\`md\n## Fake\n\`\`\`\n\n${M}\n`;
+  assert.equal(insertAtDropSpot(fencedHead, '## Title').markdown, `\`\`\`md\n## Fake\n\`\`\`\n\n## Title\n\n${M}\n`);
+});
+
+test('insertAtDropSpot: setext heading above is detected as parent level', () => {
+  const md = `Section\n-------\n\n${M}\n`;
+  assert.equal(insertAtDropSpot(md, '## Sub').markdown, `Section\n-------\n\n### Sub\n\n${M}\n`);
+});
+
+test('shiftSnippetHeadings: ignores headings inside $$ math blocks and handles setext in snippet', () => {
+  assert.equal(shiftSnippetHeadings('$$\n# not a heading\n$$\n\n## Real', 3), '$$\n# not a heading\n$$\n\n### Real');
+  assert.equal(shiftSnippetHeadings('Title\n=====\n\nBody', 3), '### Title\n\nBody');
+});
+
+test('toggleDropSpotModeChanges, stripDropSpots and moveDropSpotChanges preserve/handle :same', () => {
+  const S = DROP_SPOT_SAME_MARK;
+  const md = `## H\n\n${M}\n\nTail\n`;
+  assert.equal(getDropSpotMode(md), 'child');
+  const toggled = applyChanges(md, toggleDropSpotModeChanges(md));
+  assert.equal(toggled, `## H\n\n${S}\n\nTail\n`);
+  assert.equal(getDropSpotMode(toggled), 'same');
+  // Dragging a :same pin to another place preserves :same
+  const moved = applyChanges(toggled, moveDropSpotChanges(toggled, 'top'));
+  assert.equal(moved, `${S}\n## H\n\n\nTail\n`);
+  assert.equal(getDropSpotMode(moved), 'same');
+  const back = applyChanges(toggled, toggleDropSpotModeChanges(toggled));
+  assert.equal(back, md);
+  assert.equal(stripDropSpots(`a\n${S}\nb\n`), 'a\nb\n');
 });
