@@ -62,3 +62,4 @@
 - 휴대폰 "최근에 연 것"은 서버가 날짜만 알므로 같은 날은 이 기기에서 연 시각(localStorage `studymd_mobile_opened_at`, 300개까지, `mobile/recents.ts`) 순이다.
 - `mtl-mobile-host --link-request-file <파일>`: 그 파일이 생기면 지우고 새 실행 링크를 `<파일>.link`에 쓴다(시험의 두 번째 탭, `e2e/mobile/lib.py::fresh_link`).
 - HTML 보기 안의 페이지가 `location.href='https://…'`로 제 틀을 다른 사이트로 보내면 `HtmlViewer`가 멈추고(`html-blocked`) 바깥으로 나간 요청은 없다(2026-12-24 `e2e/mobile` `html_guard_blocks_navigation`에서 확인: example.com 요청 0건. 막는 것은 `HtmlViewer`의 두 번째 load 검사다). 컴퓨터판 HTML 보기는 `e2e/desktop-html/run.sh`로 확인한다.
+- 안드로이드 APK는 `.github/workflows/android.yml`이 태그 때 서명해(비밀값 4개, `docs/android-signing.md`) `release.yml`이 만든 릴리스에 붙이고 `SHA256SUMS.txt`(이름에 `.txt`가 붙음)에 줄을 더한다. `release.yml`을 같은 태그로 다시 돌리면 `SHA256SUMS.txt`가 덮여 APK 줄이 빠지므로 Android 작업의 attach도 다시 돌린다. 휴대폰 시험은 JVM 시험 없이 에뮬레이터(`connectedDebugAndroidTest`, `-Pmtl.abis=arm64-v8a,x86_64`)에서만 돈다.

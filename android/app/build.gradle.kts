@@ -16,6 +16,14 @@ val packedAbis: List<String> = providers.gradleProperty("mtl.abis").orNull
     ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
     ?: listOf("arm64-v8a")
 
+// Release signing comes from the environment, and only when it is there (CI's tag/dispatch job sets
+// it from the repository secrets, docs/android-signing.md). Debug and PR builds need none of it;
+// without it assembleRelease makes an unsigned APK (app-release-unsigned.apk).
+val releaseKeystore: String? = providers.environmentVariable("MTL_KEYSTORE_FILE").orNull?.takeIf { it.isNotBlank() }
+fun signingEnv(name: String): String =
+    providers.environmentVariable(name).orNull?.takeIf { it.isNotEmpty() }
+        ?: error("MTL_KEYSTORE_FILE is set but $name is missing")
+
 android {
     namespace = "com.mytinylibrary.app"
     compileSdk = 36
@@ -39,8 +47,20 @@ android {
     useLibrary("android.test.runner")
     useLibrary("android.test.base")
 
+    releaseKeystore?.let { keystore ->
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = signingEnv("MTL_KEYSTORE_PASSWORD")
+                keyAlias = signingEnv("MTL_KEY_ALIAS")
+                keyPassword = signingEnv("MTL_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
