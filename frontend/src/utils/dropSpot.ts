@@ -1,7 +1,6 @@
 import {
   appendFootnoteDefinitions,
   computeFenceIds,
-  computeFenceMask,
   findBlockEnd,
   getNextFootnoteNumber,
   renumberAnswerFootnotes,
@@ -50,15 +49,47 @@ function joinSegs(segs: Seg[], nl: string): string {
   return segs.map((s, i) => (i < segs.length - 1 ? s.text + (s.brk || nl) : s.text)).join('');
 }
 
-/** First marker line outside code fences: offsets of the line (without its line break). */
+/**
+ * The one rule for which lines are marker lines, shared by insertion, the editor pin and the
+ * preview pin (`remarkDropSpot`): the marker alone on its line, indented at most 3 spaces (4+ is
+ * code or list content), and not inside a code fence or a `$$` math block.
+ *
+ * `forRemoval`: the lines placing, removing and stripping take out. Markers inside a `$$` block
+ * count there too (an unclosed `$$` hides every later marker from finding, and that stale marker
+ * must not stay in the note or reach the AI); fenced ones are code and are kept.
+ */
+function markerLineFlags(segs: Seg[], forRemoval = false): boolean[] {
+  const lines = segs.map((s) => s.text);
+  if (!lines.some((l) => l.includes('mtl-drop-spot'))) return lines.map(() => false);
+  const fenceIds = computeFenceIds(lines);
+  if (forRemoval) return lines.map((l, i) => fenceIds[i] === -1 && isMarkerLine(l));
+  const mathIds = computeMathIds(lines, fenceIds);
+  return lines.map((l, i) => fenceIds[i] === -1 && mathIds[i] === -1 && isMarkerLine(l));
+}
+
+/** remark-math's lone `$$` opener or closer line (not `$$x$$` on one line). */
+export function isMathDelimiterLine(line: string): boolean {
+  return MATH_OPEN_RE.test(line) || MATH_CLOSE_RE.test(line);
+}
+
+/** First marker line (see markerLineFlags): offsets of the line (without its line break). */
 export function findDropSpot(md: string): { from: number; to: number } | null {
   if (!md.includes('mtl-drop-spot')) return null;
   const segs = segments(md);
-  const mask = computeFenceMask(md);
+  const flags = markerLineFlags(segs);
   for (let i = 0; i < segs.length; i++) {
-    if (!mask[i] && isMarkerLine(segs[i].text)) return { from: segs[i].start, to: segs[i].start + segs[i].text.length };
+    if (flags[i]) return { from: segs[i].start, to: segs[i].start + segs[i].text.length };
   }
   return null;
+}
+
+/** 1-based line number of the first marker line, or null (for the preview's remarkDropSpot). */
+export function dropSpotLineNumber(md: string): number | null {
+  const spot = findDropSpot(md);
+  if (!spot) return null;
+  let line = 1;
+  for (let i = md.indexOf('\n'); i !== -1 && i < spot.from; i = md.indexOf('\n', i + 1)) line++;
+  return line;
 }
 
 export function hasDropSpot(md: string): boolean {
@@ -66,11 +97,12 @@ export function hasDropSpot(md: string): boolean {
 }
 
 function withoutMarkers(md: string): Seg[] {
-  const mask = computeFenceMask(md);
-  return segments(md).filter((s, i) => mask[i] || !isMarkerLine(s.text));
+  const segs = segments(md);
+  const flags = markerLineFlags(segs, true);
+  return segs.filter((_s, i) => !flags[i]);
 }
 
-/** Every marker line removed (fenced ones kept). For text sent to the AI. */
+/** Every marker line removed, ones in `$$` too (see markerLineFlags; fenced ones are kept). For text sent to the AI. */
 export function stripDropSpots(md: string): string {
   if (!md.includes('mtl-drop-spot')) return md;
   return joinSegs(withoutMarkers(md), eol(md));
@@ -268,12 +300,17 @@ function dropSpotSlot(lines: string[], idx: number): { line: number; above: bool
   return settle(end);
 }
 
-/** Changes that remove all marker lines (with their line break) and add one new marker line
- *  right after the block holding `cursor` (see dropSpotSlot). */
-export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
-  const nl = eol(md);
+interface DropSpotPlan {
+  segs: Seg[];
+  /** Indexes into `segs` of the lines kept (every line but the old marker lines, see markerLineFlags). */
+  kept: number[];
+  /** Line (an index into `kept`) the new marker goes next to; -1 when no line is kept. */
+  slot: { line: number; above: boolean; blankBefore?: boolean };
+}
+
+function planDropSpot(md: string, cursor: number): DropSpotPlan {
   const segs = segments(md);
-  const mask = computeFenceMask(md);
+  const flags = markerLineFlags(segs, true);
   let idx = 0;
   for (let i = 0; i < segs.length; i++) {
     idx = i;
@@ -281,13 +318,21 @@ export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
   }
   // The slot is found on the note without its old marker, so an old marker never ends a block early.
   const kept: number[] = [];
-  segs.forEach((s, i) => {
-    if (mask[i] || !isMarkerLine(s.text)) kept.push(i);
+  segs.forEach((_s, i) => {
+    if (!flags[i]) kept.push(i);
   });
   let keptIdx = kept.findIndex((i) => i >= idx);
   if (keptIdx === -1) keptIdx = kept.length - 1;
   const lines = kept.map((i) => segs[i].text);
   const slot = keptIdx === -1 ? { line: -1, above: false } : dropSpotSlot(lines, keptIdx);
+  return { segs, kept, slot };
+}
+
+/** Changes that remove all marker lines (with their line break) and add one new marker line
+ *  right after the block holding `cursor` (see dropSpotSlot). */
+export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
+  const nl = eol(md);
+  const { segs, kept, slot } = planDropSpot(md, cursor);
   const out: Seg[] = [];
   const mark: Seg = { text: DROP_SPOT_MARK, brk: nl, start: 0 };
   if (slot.line === -1) out.push(mark);
@@ -295,14 +340,80 @@ export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
     if (k === slot.line && slot.above) out.push(mark);
     out.push(segs[segIdx]);
     if (k === slot.line && !slot.above) {
-      if ('blankBefore' in slot && slot.blankBefore) out.push({ text: '', brk: nl, start: 0 });
+      if (slot.blankBefore) out.push({ text: '', brk: nl, start: 0 });
       out.push(mark);
     }
   });
   return diffChange(md, joinSegs(out, nl));
 }
 
-/** Changes that remove every marker line outside fences. */
+/**
+ * Where `placeDropSpotChanges(md, cursor)` puts the marker line: `offset` in `md` is the start of
+ * the line the marker will sit above, or `md.length` when it goes after the last line.
+ * `blankBefore`: a blank line is added first (an HTML block ending the note), so the marker sits one
+ * line lower. Used to draw the drop line while the pin is dragged, so it shows the snapped place
+ * (after a whole list, table, fence...) rather than the line under the pointer.
+ */
+export function dropSpotLanding(md: string, cursor: number): { offset: number; blankBefore: boolean } {
+  const { segs, kept, slot } = planDropSpot(md, cursor);
+  if (slot.line === -1) return { offset: 0, blankBefore: false };
+  const seg = segs[kept[slot.line]];
+  const blankBefore = Boolean(slot.blankBefore);
+  if (slot.above) return { offset: seg.start, blankBefore };
+  return { offset: seg.brk ? seg.start + seg.text.length + seg.brk.length : md.length, blankBefore };
+}
+
+/** Changes that remove all marker lines and put one marker line at the very top of the note
+ *  (offset 0), followed by the note's line break. */
+export function placeDropSpotAtTopChanges(md: string): TextChange[] {
+  return diffChange(md, `${DROP_SPOT_MARK}${eol(md)}${stripDropSpots(md)}`);
+}
+
+function nonBlank(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) n++;
+  }
+  return n;
+}
+
+/**
+ * Non-blank characters before `end` in `md`, not counting the marker lines placing takes out
+ * (markerLineFlags' removal variant, so a stale marker inside `$$` is not counted either: it is
+ * gone after the move, and counting it could make a real move look like the same place).
+ */
+function contentBefore(md: string, end: number): number {
+  if (!md.includes('mtl-drop-spot')) return nonBlank(md.slice(0, end));
+  const segs = segments(md);
+  const flags = markerLineFlags(segs, true);
+  let n = 0;
+  for (let i = 0; i < segs.length && segs[i].start < end; i++) {
+    if (!flags[i]) n += nonBlank(segs[i].text.slice(0, end - segs[i].start));
+  }
+  return n;
+}
+
+/**
+ * Changes for dragging the pin to `target` (a document offset, or 'top'), or none when that is
+ * where the pin already is: a drop onto the marker line itself, or one whose marker would only
+ * swap blank lines with the current one (the same place on screen). Without a marker the pin
+ * waits at the end of the note, so a drop that would put the marker after all the text is none
+ * too: a tiny wobble while pressing the pin never edits the note.
+ */
+export function moveDropSpotChanges(md: string, target: number | 'top'): TextChange[] {
+  const spot = findDropSpot(md);
+  if (spot && target !== 'top' && target >= spot.from && target <= spot.to) return [];
+  const changes = target === 'top' ? placeDropSpotAtTopChanges(md) : placeDropSpotChanges(md, target);
+  if (!changes.length) return changes;
+  const next = applyChanges(md, changes);
+  const nextSpot = findDropSpot(next);
+  if (!nextSpot) return changes;
+  const before = spot ? contentBefore(md, spot.from) : contentBefore(md, md.length);
+  return contentBefore(next, nextSpot.from) === before ? [] : changes;
+}
+
+/** Changes that remove every marker line (see markerLineFlags). */
 export function removeDropSpotChanges(md: string): TextChange[] {
   return diffChange(md, stripDropSpots(md));
 }

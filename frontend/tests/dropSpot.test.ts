@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   applyChanges,
   applyDropSpotAnswer,
+  dropSpotLanding,
   findDropSpot,
   hasDropSpot,
   insertAtDropSpot,
+  moveDropSpotChanges,
+  placeDropSpotAtTopChanges,
   placeDropSpotChanges,
   removeDropSpotChanges,
   stripDropSpots,
@@ -293,4 +296,128 @@ test('insertAtDropSpot: a cut-off code answer does not swallow the note below', 
 test('tidySnippet: a snippet starting on a nested item keeps its levels', () => {
   assert.equal(tidySnippet('\n    - a1\n    - a2\n- B\n'), '- a1\n- a2\n- B');
   assert.equal(tidySnippet('  - a1\n    - deep'), '- a1\n  - deep');
+});
+
+test('placeDropSpotAtTopChanges: marker line at the very top', () => {
+  const md = 'a\n\nb\n';
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\na\n\nb\n`);
+});
+
+test('placeDropSpotAtTopChanges: an existing marker moves to the top', () => {
+  const md = `a\n${M}\nb`;
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\na\nb`);
+});
+
+test('placeDropSpotAtTopChanges: CRLF note gets a CRLF marker line', () => {
+  const md = 'a\r\nb\r\n';
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\r\na\r\nb\r\n`);
+});
+
+test('placeDropSpotAtTopChanges: already at the top changes nothing', () => {
+  assert.deepEqual(placeDropSpotAtTopChanges(`${M}\na`), []);
+});
+
+test('placeDropSpotChanges: CRLF note keeps every other line byte-identical', () => {
+  const md = 'a\r\n\r\nb\r\n';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 0)), `a\r\n${M}\r\n\r\nb\r\n`);
+});
+
+test('dropSpotLanding: matches where placeDropSpotChanges puts the marker', () => {
+  const cases: [string, string][] = [
+    ['a\nb\n\nc\n', 'a'],
+    ['intro\n\n- x\n- y\n  more\n\nafter\n', '- x'],
+    ['t\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nz\n', '| 1'],
+    ['p\n\n```\ncode\nmore\n```\n\nq\n', 'code'],
+    ['p\n\n$$\nx^2\n$$\nq\n', 'x^2'],
+    ['# H\npara\n', '# H'],
+  ];
+  for (const [md, at] of cases) {
+    const placed = applyChanges(md, placeDropSpotChanges(md, md.indexOf(at)));
+    assert.equal(dropSpotLanding(md, md.indexOf(at)).offset, placed.indexOf(M), `${JSON.stringify(md)} at ${at}`);
+  }
+});
+
+test('dropSpotLanding: after the last line without a break -> md.length', () => {
+  assert.deepEqual(dropSpotLanding('a\nb', 3), { offset: 3, blankBefore: false });
+});
+
+test('dropSpotLanding: an old marker is ignored when finding the slot', () => {
+  const md = `- x\n${M}\n- y\n\nz\n`;
+  const placed = applyChanges(md, placeDropSpotChanges(md, 0));
+  // The old marker line is removed, so offsets after it shift by its length.
+  assert.equal(dropSpotLanding(md, 0).offset - (M.length + 1), placed.indexOf(M));
+});
+
+test('dropSpotLanding: an HTML block ending the note gets a blank line before the marker', () => {
+  const md = 'p\n\n<details>\nx\n</details>';
+  const landing = dropSpotLanding(md, md.indexOf('x'));
+  assert.deepEqual(landing, { offset: md.length, blankBefore: true });
+  const placed = applyChanges(md, placeDropSpotChanges(md, md.indexOf('x')));
+  assert.equal(placed, `${md}\n\n${M}`);
+  // The marker sits one blank line below the note's last line.
+  assert.equal(placed.indexOf(M), landing.offset + 2);
+  assert.equal(dropSpotLanding('a\n\nb\n', 0).blankBefore, false);
+});
+
+test('markers inside $$ are not found, but placing, removing and stripping take them out', () => {
+  const md = `a\n\n$$\n${M}\n$$\n`;
+  assert.equal(findDropSpot(md), null);
+  assert.equal(stripDropSpots(md), 'a\n\n$$\n$$\n');
+  assert.equal(applyChanges(md, removeDropSpotChanges(md)), 'a\n\n$$\n$$\n');
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 1)), `a\n${M}\n\n$$\n$$\n`);
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\na\n\n$$\n$$\n`);
+});
+
+test('an unclosed $$ hides a later marker from finding, but a new placement removes the stale one', () => {
+  const md = `$$ x\ny\n\n${M}\n`;
+  assert.equal(findDropSpot(md), null);
+  assert.equal(stripDropSpots(md), '$$ x\ny\n\n');
+  const placed = applyChanges(md, placeDropSpotAtTopChanges(md));
+  assert.equal(placed.split(M).length - 1, 1);
+  assert.ok(placed.startsWith(M));
+});
+
+// ---- Dragging the pin onto its own place changes nothing (final review I1) ------------------
+
+test('moveDropSpotChanges: a drop onto the marker line itself is a no-op', () => {
+  for (const md of [`# H\n${M}\n- a\n- b\n\nZ`, `X\n${M}\nY\n\nZ`, `X\n\nY\n${M}\n`]) {
+    const at = md.indexOf(M);
+    assert.deepEqual(moveDropSpotChanges(md, at), [], md);
+    assert.deepEqual(moveDropSpotChanges(md, at + 5), [], md);
+    assert.deepEqual(moveDropSpotChanges(md, at + M.length), [], md);
+  }
+});
+
+test('moveDropSpotChanges: a landing that only swaps blank lines is a no-op', () => {
+  const md = `a\n\n${M}\n\nb`;
+  // Right below "a" is the same place on screen (only blank lines between).
+  assert.deepEqual(moveDropSpotChanges(md, 0), []);
+  assert.deepEqual(moveDropSpotChanges(`${M}\n\na`, 'top'), []);
+});
+
+test('moveDropSpotChanges: the virtual pin dropped at the end writes nothing', () => {
+  const md = 'a\n\nb\n';
+  assert.deepEqual(moveDropSpotChanges(md, md.length), []);
+  assert.deepEqual(moveDropSpotChanges(md, md.indexOf('b')), []);
+  assert.deepEqual(moveDropSpotChanges('', 0), []);
+});
+
+test('moveDropSpotChanges: a real move still moves', () => {
+  const md = `a\n\n${M}\n\nb\n`;
+  assert.equal(applyChanges(md, moveDropSpotChanges(md, md.indexOf('b'))), `a\n\n\nb\n${M}\n`);
+  assert.equal(applyChanges(md, moveDropSpotChanges(md, 'top')), `${M}\na\n\n\nb\n`);
+  const plain = 'a\n\nb\n';
+  assert.equal(applyChanges(plain, moveDropSpotChanges(plain, 0)), `a\n${M}\n\nb\n`);
+});
+
+test('moveDropSpotChanges: a stale marker inside $$ is not counted as text before the pin', () => {
+  // The stale marker goes away with the move; counting it made this real move look like a no-op.
+  const md = `$$\n${M}\n$$\n\nq\n\n${M}\n\n12345678901234567890\n\nr\n`;
+  const moved = applyChanges(md, moveDropSpotChanges(md, md.indexOf('12345')));
+  assert.equal(moved, `$$\n$$\n\nq\n\n\n12345678901234567890\n${M}\n\nr\n`);
+  // No real marker (the only one is stale, inside $$): a wobble of the virtual pin writes nothing.
+  const stale = `a\n\n$$\n${M}\n$$\n\nb\n`;
+  assert.equal(findDropSpot(stale), null);
+  assert.deepEqual(moveDropSpotChanges(stale, stale.length), []);
+  assert.deepEqual(moveDropSpotChanges(stale, stale.indexOf('b')), []);
 });

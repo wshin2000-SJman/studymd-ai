@@ -42,6 +42,13 @@ import { BacklinksPopover } from './BacklinksPopover';
 import type { Backlink } from '../utils/wikiLink';
 import { uploadNoteAsset } from '../api/client';
 import { countTextStats, extractFootnotes, findFootnote, toggleTaskAtLine } from '../utils/markdown';
+import {
+  applyChanges,
+  moveDropSpotChanges,
+  removeDropSpotChanges,
+  type TextChange,
+} from '../utils/dropSpot';
+import { mapOffset, type PreviewDropTarget } from '../utils/previewDrop';
 import { selectionToSourceRange } from '../utils/selectionSource';
 import { ErrorBoundary } from './ErrorBoundary';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
@@ -581,6 +588,37 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     [onChangeContent, onNotify]
   );
 
+  // Preview pin. Stable callbacks (sameRender). Dropped places are source offsets into the text
+  // the preview drew; when the (debounced, split view) preview lags behind typing, they are moved to
+  // the same place in the newer text. While the editor is locked nothing is written.
+  const previewContentRef = useRef(previewContent);
+  previewContentRef.current = previewContent;
+  const editLockedRef = useRef(editLocked);
+  editLockedRef.current = editLocked;
+  const applyDropSpotEdit = useCallback(
+    (changesFor: (md: string) => TextChange[]) => {
+      if (editLockedRef.current) {
+        onNotify?.(t().dropSpotBusy);
+        return;
+      }
+      const md = contentRef.current;
+      const changes = changesFor(md);
+      if (!changes.length) return;
+      onChangeContent(applyChanges(md, changes));
+    },
+    [onChangeContent, onNotify]
+  );
+  const moveDropSpot = useCallback(
+    (target: PreviewDropTarget) => {
+      // A drop onto the pin's own place changes nothing (moveDropSpotChanges).
+      applyDropSpotEdit((md) =>
+        moveDropSpotChanges(md, target.kind === 'top' ? 'top' : mapOffset(previewContentRef.current, md, target.offset))
+      );
+    },
+    [applyDropSpotEdit]
+  );
+  const resetDropSpot = useCallback(() => applyDropSpotEdit(removeDropSpotChanges), [applyDropSpotEdit]);
+
   // Read the footnotes through a ref: a new callback on every keystroke would make
   // the preview (memoised on this prop) parse the whole note again while typing.
   const footnotesMapRef = useRef(footnotesMap);
@@ -852,6 +890,22 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <div className="flex flex-wrap items-center gap-0.5 border-b border-slate-800 bg-slate-900/40 px-2.5 py-1 text-slate-400">
               <button
                 type="button"
+                onClick={() => editorRef.current?.placeDropSpot()}
+                title={tr.dropSpotPlaceTitle}
+                className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
+              >
+                <img
+                  src={logo}
+                  alt=""
+                  draggable={false}
+                  className="h-4 w-4 rounded-full object-cover"
+                  style={{ objectPosition: '50% 15%' }}
+                />
+                {tr.dropSpotPlace}
+              </button>
+              <span className="mx-1 h-3.5 w-px bg-slate-800" />
+              <button
+                type="button"
                 onClick={() => editorRef.current?.applyFormat('# ', '', tr.wsHeading1, true)}
                 title={tr.wsHeading1Title}
                 className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
@@ -973,22 +1027,6 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Sigma className="h-3.5 w-3.5" />
-              </button>
-              <span className="mx-1 h-3.5 w-px bg-slate-800" />
-              <button
-                type="button"
-                onClick={() => editorRef.current?.placeDropSpot()}
-                title={tr.dropSpotPlaceTitle}
-                className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
-              >
-                <img
-                  src={logo}
-                  alt=""
-                  draggable={false}
-                  className="h-4 w-4 rounded-full object-cover"
-                  style={{ objectPosition: '50% 15%' }}
-                />
-                {tr.dropSpotPlace}
               </button>
 
               {/* Visual Table Picker */}
@@ -1132,6 +1170,9 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   wikiLinks={wikiLinks}
                   onWikiLinkClick={onOpenWikiLink}
                   onNoteLinkClick={onOpenNoteLink}
+                  showVirtualDropSpot={!readOnly}
+                  onMoveDropSpot={readOnly ? undefined : moveDropSpot}
+                  onResetDropSpot={readOnly ? undefined : resetDropSpot}
                 />
               </ErrorBoundary>
             </article>

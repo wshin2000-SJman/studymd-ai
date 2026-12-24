@@ -21,6 +21,10 @@ import { t } from '../i18n/index.ts';
 import { useLang, useT } from '../i18n/useT.ts';
 import { remarkPluginsFor } from '../utils/remarkPlugins';
 import { DropSpotMark } from './DropSpotMark';
+import { hasDropSpot } from '../utils/dropSpot';
+import rehypeTopSourcePositions, { rehypeRecordTopPositions } from '../utils/rehypeTopSourcePositions';
+import rehypeVirtualDropSpot from '../utils/rehypeVirtualDropSpot';
+import type { PreviewDropTarget } from '../utils/previewDrop';
 
 // Only class names produced by the Markdown pipeline are kept, so a note can't
 // borrow app styles (e.g. "fixed inset-0") to draw over the screen.
@@ -260,6 +264,15 @@ interface RichMarkdownProps {
    * session of its own. External http(s) links are not affected. Read through a ref.
    */
   onNoteLinkClick?: (href: string) => void;
+  /**
+   * With no marker line in `content`, draws a virtual drop pin after the last block (it writes
+   * nothing until it is dragged somewhere).
+   */
+  showVirtualDropSpot?: boolean;
+  /** Makes the preview pin draggable: called with where it was dropped. Read through a ref. */
+  onMoveDropSpot?: (target: PreviewDropTarget) => void;
+  /** Shows the pin's "back to the end" button (removes the marker line). Read through a ref. */
+  onResetDropSpot?: () => void;
 }
 
 /** Scrolls to an in-page anchor (#id) inside the nearest Markdown container. */
@@ -302,7 +315,10 @@ function sameRender(prev: RichMarkdownProps, next: RichMarkdownProps): boolean {
     prev.onToggleCheckbox === next.onToggleCheckbox &&
     prev.onFootnoteClick === next.onFootnoteClick &&
     Boolean(prev.wikiLinks) === Boolean(next.wikiLinks) &&
-    Boolean(prev.onNoteLinkClick) === Boolean(next.onNoteLinkClick)
+    Boolean(prev.onNoteLinkClick) === Boolean(next.onNoteLinkClick) &&
+    Boolean(prev.showVirtualDropSpot) === Boolean(next.showVirtualDropSpot) &&
+    Boolean(prev.onMoveDropSpot) === Boolean(next.onMoveDropSpot) &&
+    Boolean(prev.onResetDropSpot) === Boolean(next.onResetDropSpot)
   );
 }
 
@@ -318,7 +334,14 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     wikiLinks = false,
     onWikiLinkClick,
     onNoteLinkClick,
+    showVirtualDropSpot = false,
+    onMoveDropSpot,
+    onResetDropSpot,
   }) => {
+    // Once per shown text (not per keystroke: the preview only redraws when `content` changes).
+    const contentHasMarker = useMemo(() => hasDropSpot(content), [content]);
+    const dropPinBlocks = sourcePositions && (showVirtualDropSpot || Boolean(onMoveDropSpot));
+    const virtualPin = showVirtualDropSpot && !contentHasMarker;
     const needs = useMemo(() => markdownExtrasNeeded(content), [content]);
     // Bumped when an add-on finishes loading, so the note renders again with it.
     const [extrasLoaded, setExtrasLoaded] = useState(0);
@@ -350,12 +373,18 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
 
     const rehypePlugins = useMemo<RehypePlugins>(() => {
       const list = [...BASE_REHYPE_PLUGINS];
+      // Offsets on every top-level block (KaTeX ones too), for dropping the preview pin. Only the
+      // note preview: chat answers keep their own blocks for "clip part".
+      if (dropPinBlocks) list.push(rehypeRecordTopPositions);
       if (needs.math && mathPlugin) list.push(mathPlugin);
       if (needs.code && codePlugin) list.push(codePlugin);
+      if (dropPinBlocks) list.push(rehypeTopSourcePositions);
+      // The virtual pin goes in the tree (not after it), so it sits above the footnotes section.
+      if (virtualPin) list.push(rehypeVirtualDropSpot);
       return list;
       // extrasLoaded: re-read the module-level plugins after one finishes loading.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [needs.math, needs.code, extrasLoaded]);
+    }, [needs.math, needs.code, extrasLoaded, dropPinBlocks, virtualPin]);
 
     // Heading ids come from the same TOC list the sidebar uses (looked up by
     // source line), so clicking a TOC entry always finds its heading.
@@ -385,6 +414,18 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     const onNoteLinkRef = useRef(onNoteLinkClick);
     onNoteLinkRef.current = onNoteLinkClick;
     const canNoteLink = Boolean(onNoteLinkClick);
+    const onMoveDropRef = useRef(onMoveDropSpot);
+    onMoveDropRef.current = onMoveDropSpot;
+    const onResetDropRef = useRef(onResetDropSpot);
+    onResetDropRef.current = onResetDropSpot;
+    const canMoveDrop = Boolean(onMoveDropSpot);
+    const canResetDrop = Boolean(onResetDropSpot);
+    // Stable, so the pin's props don't change while typing.
+    const moveDrop = useMemo(
+      () => (canMoveDrop ? (target: PreviewDropTarget) => onMoveDropRef.current?.(target) : undefined),
+      [canMoveDrop]
+    );
+    const resetDrop = useMemo(() => (canResetDrop ? () => onResetDropRef.current?.() : undefined), [canResetDrop]);
 
     // The link/image labels read the current language when the components are built, so rebuild on a language change.
     const lang = useLang();
@@ -420,7 +461,11 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
         h6: heading('h6'),
         div: ({ node: _node, children, ...props }) =>
           typeof props.className === 'string' && props.className.split(/\s+/).includes('mtl-drop-spot') ? (
-            <DropSpotMark />
+            props.className.split(/\s+/).includes('mtl-drop-spot--virtual') ? (
+              <DropSpotMark virtual onMove={moveDrop} />
+            ) : (
+              <DropSpotMark onMove={moveDrop} onReset={resetDrop} />
+            )
           ) : (
             <div {...props}>{children}</div>
           ),
@@ -657,7 +702,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           );
         },
       };
-    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, canNoteLink, lang]);
+    }, [enableHeadingIds, sourcePositions, canToggle, canFootnote, canWiki, canNoteLink, lang, moveDrop, resetDrop]);
 
     return (
       <ReactMarkdown remarkPlugins={remarkPluginsFor(wikiLinks ? wikiPlugin : null)} rehypePlugins={rehypePlugins} components={components}>

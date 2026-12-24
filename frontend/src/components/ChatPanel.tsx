@@ -64,6 +64,10 @@ function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+/** Button rows under an answer: opaque so text never shows through, stuck to the list bottom while the answer is on screen. */
+const STICKY_ROW =
+  'sticky bottom-0 z-10 mt-1.5 flex w-full items-center gap-1.5 bg-slate-950 pb-1 pt-1.5 shadow-[0_-6px_6px_-4px_rgba(2,6,23,0.9)]';
+
 interface ClipHandlers {
   start: (id: string) => void;
   pick: (id: string, index: number) => void;
@@ -273,7 +277,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         </div>
 
         {message.role === 'assistant' && message.content && !message.isError && clip && (
-          <div className="mt-1.5 flex w-full items-center gap-1.5">
+          <div className={STICKY_ROW}>
             <button
               type="button"
               onClick={putClip}
@@ -296,7 +300,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         )}
 
         {message.role === 'assistant' && message.content && !message.isError && !clip && (
-          <div className="mt-1.5 flex items-center gap-1.5">
+          <div className={STICKY_ROW}>
             <button
               type="button"
               onClick={() => onAddWhole(message.id, message.content)}
@@ -847,7 +851,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           onScroll={() => {
             if (selectionBtn) setSelectionBtn(null);
           }}
-          className="flex-1 space-y-4 overflow-y-auto p-3.5"
+          // No bottom padding: a sticky button row sticks above the padding, and text would show under it.
+          className="flex-1 space-y-4 overflow-y-auto px-3.5 pt-3.5"
         >
           {messages.length === 0 ? (
             <div className="mt-10 space-y-3 text-center">
@@ -879,6 +884,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
           {statusLine && (
             <p className="text-[10px] text-slate-500">{statusLine}</p>
           )}
+          {/* The space under the last message (the list has no bottom padding, see above). */}
+          <div aria-hidden="true" className="h-px" />
         </div>
 
         {/* Floating partial-capture button */}

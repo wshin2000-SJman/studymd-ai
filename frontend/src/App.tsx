@@ -197,10 +197,6 @@ export default function App() {
   const deferredContent = useDeferredValue(content);
   // Same array while the headings don't change, so the sidebar and preview don't redraw.
   const tocRef = useRef<TocItem[] | null>(null);
-  const noteHasDropSpot = useMemo(
-    () => (followUpSelection ? hasDropSpot(content) : false),
-    [followUpSelection, content]
-  );
   const toc = useMemo(() => {
     tocRef.current = stableToc(tocRef.current, extractToc(deferredContent));
     return tocRef.current;
@@ -1987,6 +1983,11 @@ export default function App() {
 
   const getNoteContent = useCallback(() => stripDropSpots(contentRef.current), []);
   const getHasDropSpot = useCallback(() => hasDropSpot(contentRef.current), []);
+  // Read once when the follow-up dialog opens (it only picks the dialog's starting insert mode).
+  const followUpHasRealDropSpot = useMemo(
+    () => (followUpSelection ? hasDropSpot(contentRef.current) : false),
+    [followUpSelection]
+  );
 
   const activeModel = settings?.model || 'gemini/gemini-2.5-flash';
 
@@ -2277,7 +2278,10 @@ export default function App() {
           <FollowUpModal
             selectedText={stripDropSpots(followUpSelection.text)}
             surroundingContext={stripDropSpots(findSurroundingContext(content, followUpSelection))}
-            hasDropSpot={noteHasDropSpot}
+            // Always offered: with no marker the answer goes at the end, where the virtual pin waits.
+            // It is the starting choice only when the note has a real marker line.
+            offerDropSpot={true}
+            hasRealDropSpot={followUpHasRealDropSpot}
             noteTitle={activeNoteName}
             activeModel={activeModel}
             settings={settings ?? FALLBACK_SETTINGS}
