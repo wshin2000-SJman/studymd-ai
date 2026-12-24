@@ -593,4 +593,17 @@ export const ko = {
   editToolRedo: '다시 하기',
   editLeftKeptDraft: '저장하지 못한 글은 보관해 두었어요. 이 노트를 다시 편집하려고 열면 되살릴 수 있어요.',
   editTypedWhileLeaving: '저장하는 사이 글이 더 바뀌었어요. 곧 저장되니 뒤로를 한 번 더 눌러 주세요.',
+  syncTitle: 'Google 드라이브 동기화',
+  syncSubtitle: '이 앱이 만든 Google 드라이브 MyTinyLibrary 폴더만 안전하게 동기화해요. 드라이브 웹에서 직접 올린 파일은 동기화되지 않습니다.',
+  syncNotConfigured: 'Google OAuth 클라이언트 ID(MTL_GOOGLE_CLIENT_ID)가 설정되지 않아 지금은 연결할 수 없어요.',
+  syncConnect: 'Google 드라이브 연결',
+  syncConnecting: '브라우저에서 로그인을 마친 뒤 상태 새로고침을 눌러 주세요.',
+  syncConnectedAs: (email: string | null) => (email ? `연결됨: ${email}` : 'Google 드라이브에 연결됨'),
+  syncNow: '지금 동기화',
+  syncSyncing: '동기화 중…',
+  syncDisconnect: '연결 해제',
+  syncRefreshStatus: '상태 확인',
+  syncLastAt: (when: string) => `마지막 동기화: ${when}`,
+  syncSummary: (up: number, down: number, conflicts: number) =>
+    `올림 ${up} · 받음 ${down}${conflicts > 0 ? ` · 충돌 사본 ${conflicts}` : ''}`,
 };

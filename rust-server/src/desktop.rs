@@ -13,7 +13,7 @@ use crate::launch::InstanceInfo;
 use crate::server::{
     bind_listener, build_app, generate_token, home_port_for, housekeeping, read_instance, AppState,
 };
-use crate::{applog, both, launch, plugins, presence};
+use crate::{applog, both, launch, plugins, presence, sync};
 
 /// Stops the server once no window has been there for the idle limit (`presence.rs`).
 fn spawn_idle_watchdog(state: Arc<AppState>, limits: presence::IdleLimits) {
@@ -351,6 +351,7 @@ pub async fn run_desktop() {
         settings_lock: tokio::sync::Mutex::new(()),
         plugin_client,
         plugin_lock: tokio::sync::Mutex::new(()),
+        sync: sync::SyncRuntime::new(),
     });
     // Without a console window there is nothing to close, so stop when the app window is gone.
     // Not with --no-browser or the dev server, where the user stops it by hand.

@@ -1003,3 +1003,42 @@ export function postClientLog(entry: ClientLogEntry): void {
 export async function getDiagnostics(): Promise<{ text: string; log_dir: string }> {
   return apiJson<{ text: string; log_dir: string }>('/api/diagnostics');
 }
+
+export interface SyncSummary {
+  uploaded: number;
+  downloaded: number;
+  conflicts: number;
+  trashed_local: number;
+  trashed_remote: number;
+  skipped: number;
+  unchanged?: boolean;
+  last_sync_at: string;
+}
+
+export interface SyncStatus {
+  configured: boolean;
+  connected: boolean;
+  syncing: boolean;
+  account_email: string | null;
+  folder_name: string;
+  last_sync_at: string | null;
+  last_error: string | null;
+  last_summary: SyncSummary | null;
+}
+
+export async function getSyncStatus(): Promise<SyncStatus> {
+  return apiJson<SyncStatus>('/api/sync/status');
+}
+
+export async function startGoogleDriveOAuth(): Promise<{ auth_url: string }> {
+  return apiJson<{ auth_url: string }>('/api/sync/oauth/start', { method: 'POST' });
+}
+
+export async function triggerSyncNow(reason?: 'poll'): Promise<{ ok: boolean; summary: SyncSummary }> {
+  const path = reason ? `/api/sync/now?reason=${encodeURIComponent(reason)}` : '/api/sync/now';
+  return apiJson<{ ok: boolean; summary: SyncSummary }>(path, { method: 'POST' }, 120_000);
+}
+
+export async function disconnectGoogleDrive(): Promise<void> {
+  await apiJson('/api/sync/disconnect', { method: 'POST' });
+}

@@ -24,7 +24,7 @@ use crate::config::{cleanup_stale_temp_files, cleanup_stale_temp_files_tree, Con
 use crate::get_asset;
 use crate::notes::StatsCache;
 #[cfg(feature = "desktop")]
-use crate::{audio, llm, plugins, presence};
+use crate::{audio, llm, plugins, presence, sync};
 #[cfg(feature = "mobile")]
 use crate::review;
 use crate::{applog, diag, drafts, history, htmlview, i18n, launch, links, notes, trash, uistate};
@@ -147,6 +147,9 @@ pub struct AppState {
     /// Serializes plugin install / enable / remove.
     #[cfg(feature = "desktop")]
     pub plugin_lock: tokio::sync::Mutex<()>,
+    /// Google Drive sync state, OAuth flow, and mutex.
+    #[cfg(feature = "desktop")]
+    pub sync: sync::SyncRuntime,
 }
 
 impl AppState {
@@ -750,7 +753,12 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugins/files/:id/*path", get(plugins::serve_file))
         .route("/api/plugins/:id", delete(plugins::remove_route))
         .route("/api/plugins/:id/enabled", post(plugins::set_enabled_route))
-        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config));
+        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config))
+        .route("/api/sync/status", get(sync::get_status))
+        .route("/api/sync/oauth/start", post(sync::start_oauth))
+        .route("/api/sync/now", post(sync::sync_now))
+        .route("/api/sync/disconnect", post(sync::disconnect))
+        .route("/oauth/google/callback", get(sync::oauth_callback));
     #[cfg(feature = "mobile")]
     let router = router
         .route("/api/review", get(review::get_review))
@@ -972,6 +980,8 @@ pub(crate) mod tests {
             plugin_client: plugins::build_client().unwrap(),
             #[cfg(feature = "desktop")]
             plugin_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "desktop")]
+            sync: sync::SyncRuntime::new(),
         })
     }
 
