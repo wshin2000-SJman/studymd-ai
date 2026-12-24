@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A plain open book in the 108dp adaptive-icon canvas (safe zone: the middle 66dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="@color/icon_fg"
+        android:pathData="M30,38 C38,35 46,35 52,39 L52,72 C46,68 38,68 30,71 Z" />
+    <path
+        android:fillColor="@color/icon_fg"
+        android:pathData="M78,38 C70,35 62,35 56,39 L56,72 C62,68 70,68 78,71 Z" />
+</vector>

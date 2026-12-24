@@ -499,7 +499,9 @@ export const en: typeof ko = {
   mobileLoading: 'Loading…',
   mobileLoadFailed: (msg: string) => `Could not load: ${msg}`,
   mobileRetry: 'Try again',
-  mobileFallbackBanner: (dir: string) => `The chosen notes folder cannot be used, so this folder is shown instead: ${dir}`,
+  mobileRefresh: 'Refresh the list',
+  mobileFallbackBanner: (dir: string) =>
+    `All files access is not allowed (or the Documents folder can't be used), so the app's own folder is used: ${dir} — allow All files access in Settings, then fully close and reopen the app to use Documents/MyTinyLibrary`,
   mobileMore: 'More',
   mobileClose: 'Close',
   mobileActions: 'File menu',

@@ -179,6 +179,17 @@ def main():
         assert not found, f"small touch targets: {found}"
         ok("case phone_layout_has_no_small_targets (library, menus, reader, edit, html reader)")
 
+        # ---------------------------------------------------------------- list_refreshes_on_return_and_button
+        # A file copied in over USB shows up when the app comes back to the front, or with ↻.
+        write("from-usb.md", "# from usb\n")
+        assert row("from-usb.md").count() == 0, "listed before any refresh"
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_selector('[data-testid="files"] li[data-path="from-usb.md"]', timeout=5000)
+        write("from-usb-2.md", "# from usb 2\n")
+        page.locator('[data-testid="library-refresh"]').click()
+        page.wait_for_selector('[data-testid="files"] li[data-path="from-usb-2.md"]', timeout=5000)
+        ok("case list_refreshes_on_return_and_button (visibilitychange and the refresh button)")
+
         # ---------------------------------------------------------------- open_and_back_sends_no_put
         before = read("crlf.md")
         puts.clear()

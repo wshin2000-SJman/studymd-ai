@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+captures/
+# Built by scripts/android/build-rust.sh (CI), never committed
+app/src/main/jniLibs/

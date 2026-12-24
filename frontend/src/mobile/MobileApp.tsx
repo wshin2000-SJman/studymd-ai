@@ -26,7 +26,7 @@ import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
 import ReviewBar from './ReviewBar.tsx';
 import RecoveryPrompt from './RecoveryPrompt.tsx';
 import { phoneJournal, postponedDrafts, readNoteForDraft, recoveryQueue, removeDraft } from './noteStore.ts';
-import { closeTopLayer, useBackLayer } from './backLayers.ts';
+import { closeTopLayer, phoneBackLayers, useBackLayer } from './backLayers.ts';
 import { rememberOpened } from './recents.ts';
 import './mobile.css';
 
@@ -117,6 +117,22 @@ export default function MobileApp() {
     },
     [setStackNow]
   );
+  // Files added on the computer (USB cable, Files app) show up when the app comes back to the front,
+  // or with the ↻ button in the library header (there is no pull-to-refresh).
+  const refreshLists = useCallback(() => setLibTick((n) => n + 1), []);
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      // Only when the library is on top with no sheet open: a remount would close an open sheet
+      // and drop a name the user was typing. The ↻ button still refreshes on demand.
+      const top = stackRef.current[stackRef.current.length - 1];
+      if (top && top.kind !== 'library') return;
+      if (phoneBackLayers.size() > 0) return;
+      refreshLists();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [refreshLists]);
   const [createSheet, setCreateSheet] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -333,6 +349,18 @@ export default function MobileApp() {
           </button>
         ) : null}
         <h1 className="mtl-mobile__title">{screenTitle(top)}</h1>
+        {top.kind === 'library' ? (
+          <button
+            type="button"
+            className="mtl-mobile__btn"
+            aria-label={m.mobileRefresh}
+            title={m.mobileRefresh}
+            onClick={refreshLists}
+            data-testid="library-refresh"
+          >
+            ↻
+          </button>
+        ) : null}
         {top.kind === 'library' ? (
           <button
             type="button"

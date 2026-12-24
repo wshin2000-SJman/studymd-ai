@@ -62,3 +62,8 @@
 - 휴대폰 "최근에 연 것"은 서버가 날짜만 알므로 같은 날은 이 기기에서 연 시각(localStorage `studymd_mobile_opened_at`, 300개까지, `mobile/recents.ts`) 순이다.
 - `mtl-mobile-host --link-request-file <파일>`: 그 파일이 생기면 지우고 새 실행 링크를 `<파일>.link`에 쓴다(시험의 두 번째 탭, `e2e/mobile/lib.py::fresh_link`).
 - HTML 보기 안의 페이지가 `location.href='https://…'`로 제 틀을 다른 사이트로 보내면 `HtmlViewer`가 멈추고(`html-blocked`) 바깥으로 나간 요청은 없다(2026-12-24 `e2e/mobile` `html_guard_blocks_navigation`에서 확인: example.com 요청 0건. 막는 것은 `HtmlViewer`의 두 번째 load 검사다). 컴퓨터판 HTML 보기는 `e2e/desktop-html/run.sh`로 확인한다.
+- 안드로이드 APK는 `.github/workflows/android.yml`이 태그 때 서명해(비밀값 4개, `docs/android-signing.md`) `release.yml`이 만든 릴리스에 붙이고 `SHA256SUMS.txt`(이름에 `.txt`가 붙음)에 줄을 더한다. `release.yml`을 같은 태그로 다시 돌리면 `SHA256SUMS.txt`가 덮여 APK 줄이 빠지므로 Android 작업의 attach도 다시 돌린다. 휴대폰 시험은 JVM 시험 없이 에뮬레이터(`connectedDebugAndroidTest`, `-Pmtl.abis=arm64-v8a,x86_64`)에서만 돈다.
+- 기능 나눔: 컴퓨터판(`desktop`)은 AI·음성·플러그인·설정 화면, 휴대폰판(`mobile`)은 읽기·편집·HTML·PDF·복습만이다. 휴대폰판 빌드에는 `/api/settings`가 없으니 휴대폰 화면 코드에서 부르지 않는다.
+- `/view/`는 `/api/` 밖에 있다(sandbox iframe이 토큰·쿠키 없이 불러야 해서). 보호는 표(ticket)와 보안 머리글이 맡으니 `/api/` 미들웨어가 적용된다고 가정하지 않는다.
+- 다시 볼 노트의 날짜 계산은 서버가 아니라 클라이언트(폰)의 오늘 날짜로 한다. 폰 시계가 틀리면 복습일이 어긋난다.
+- 도커 Playwright에서 맥 폴더를 붙여(mount) 노트 파일을 읽으면, 서버가 임시 파일을 이름 바꾸기로 덮어쓰는 순간에 파일이 잠깐 없다고(FileNotFoundError) 나올 수 있다. 파일 내용을 기다리는 반복(`pump`)은 이것을 "아직"으로 본다(`e2e/mobile/edit_check.py`).
