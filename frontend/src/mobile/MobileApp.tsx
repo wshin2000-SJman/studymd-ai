@@ -117,6 +117,16 @@ export default function MobileApp() {
     },
     [setStackNow]
   );
+  // Files added on the computer (USB cable, Files app) show up when the app comes back to the front,
+  // or with the ↻ button in the library header (there is no pull-to-refresh).
+  const refreshLists = useCallback(() => setLibTick((n) => n + 1), []);
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshLists();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [refreshLists]);
   const [createSheet, setCreateSheet] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -333,6 +343,18 @@ export default function MobileApp() {
           </button>
         ) : null}
         <h1 className="mtl-mobile__title">{screenTitle(top)}</h1>
+        {top.kind === 'library' ? (
+          <button
+            type="button"
+            className="mtl-mobile__btn"
+            aria-label={m.mobileRefresh}
+            title={m.mobileRefresh}
+            onClick={refreshLists}
+            data-testid="library-refresh"
+          >
+            ↻
+          </button>
+        ) : null}
         {top.kind === 'library' ? (
           <button
             type="button"

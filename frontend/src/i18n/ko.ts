@@ -493,7 +493,9 @@ export const ko = {
   mobileLoading: '불러오는 중…',
   mobileLoadFailed: (msg: string) => `불러오지 못했어요: ${msg}`,
   mobileRetry: '다시 시도',
-  mobileFallbackBanner: (dir: string) => `선택한 노트 폴더를 쓸 수 없어 이 폴더를 대신 보여 주고 있어요: ${dir}`,
+  mobileRefresh: '목록 새로 고침',
+  mobileFallbackBanner: (dir: string) =>
+    `모든 파일 접근이 허용되지 않았거나 Documents 폴더를 쓸 수 없어 앱 전용 폴더를 쓰고 있어요: ${dir} — 설정에서 모든 파일 접근을 허용한 뒤 앱을 완전히 닫고 다시 열면 Documents/MyTinyLibrary 를 씁니다`,
   mobileMore: '더 보기',
   mobileClose: '닫기',
   mobileActions: '파일 메뉴',

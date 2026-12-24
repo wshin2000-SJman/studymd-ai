@@ -39,7 +39,12 @@ def main():
         def pump(cond, timeout, what):
             end = time.time() + timeout
             while time.time() < end:
-                v = cond()
+                try:
+                    v = cond()
+                except FileNotFoundError:
+                    # The server saves by renaming a temporary file over the note; the Docker
+                    # folder mount can miss the file for a moment while that happens.
+                    v = None
                 if v:
                     return v
                 page.wait_for_timeout(100)
