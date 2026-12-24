@@ -22,7 +22,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{atomic_write_bytes, file_error_text};
-use crate::llm::err_resp;
+use crate::server::err_resp;
 use crate::notes::blocking;
 use crate::AppState;
 

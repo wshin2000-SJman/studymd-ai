@@ -2,20 +2,28 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+#[cfg(feature = "desktop")]
+use axum::routing::delete;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+#[cfg(feature = "desktop")]
 use std::path::Path;
+#[cfg(feature = "desktop")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(feature = "desktop")]
 use tokio::net::TcpListener;
+#[cfg(feature = "desktop")]
 use tokio::sync::Semaphore;
 
 use crate::config::{cleanup_stale_temp_files, cleanup_stale_temp_files_tree, ConfigManager};
 use crate::get_asset;
 use crate::notes::StatsCache;
-use crate::{applog, audio, diag, drafts, history, i18n, launch, links, llm, notes, plugins, presence, trash, uistate};
+#[cfg(feature = "desktop")]
+use crate::{audio, llm, plugins, presence};
+use crate::{applog, diag, drafts, history, i18n, launch, links, notes, trash, uistate};
 
 const CSP_HEADER: &str = "default-src 'self'; \
     script-src 'self' 'wasm-unsafe-eval'; \
@@ -88,6 +96,7 @@ pub struct AppState {
     pub config: ConfigManager,
     pub stats_cache: Arc<StatsCache>,
     pub links_cache: Arc<links::LinksCache>,
+    #[cfg(feature = "desktop")]
     pub http_client: reqwest::Client,
     /// API token: sent in `X-StudyMD-Token`, handed out only by `/api/session`.
     pub session_token: String,
@@ -95,34 +104,46 @@ pub struct AppState {
     pub cookie_secret: String,
     /// Long-lived secret in `instance.json`, only for the second-start check (`launch.rs`).
     /// Never put in a URL or on a command line.
+    #[cfg(feature = "desktop")]
     pub instance_secret: String,
     /// One-time launch codes for `/?launch=` (120 s, once).
     pub launch_codes: launch::OneTimeCodes,
     /// Server challenges for the second-start check (10 s, once).
+    #[cfg(feature = "desktop")]
     pub instance_challenges: launch::OneTimeCodes,
     /// At most `CHALLENGES_PER_SECOND` challenges a second.
+    #[cfg(feature = "desktop")]
     pub challenge_rate: launch::RateLimit,
     /// The "did not prove the instance secret" warning: at most once a minute, with a count.
+    #[cfg(feature = "desktop")]
     pub bad_proof_log: launch::LogThrottle,
     /// `MTL_DEV=1` in a debug build: no cookie required (Vite dev server on another port).
     pub dev_mode: bool,
     pub port: u16,
+    #[cfg(feature = "desktop")]
     pub sse_semaphore: Arc<Semaphore>,
     pub started: Instant,
     /// Seconds since `started` when the app window last checked in.
+    #[cfg(feature = "desktop")]
     pub last_seen_secs: AtomicU64,
+    #[cfg(feature = "desktop")]
     pub had_client: AtomicBool,
     /// Open presence connections (`presence.rs`): while any is open the server never idles out.
+    #[cfg(feature = "desktop")]
     pub presence_open: AtomicUsize,
     /// Serializes `PUT /api/settings` (load -> validate -> save) so overlapping updates cannot lose each other.
+    #[cfg(feature = "desktop")]
     pub settings_lock: tokio::sync::Mutex<()>,
     /// Catalog and package downloads (https only; fails when no data arrives for 30 s).
+    #[cfg(feature = "desktop")]
     pub plugin_client: reqwest::Client,
     /// Serializes plugin install / enable / remove.
+    #[cfg(feature = "desktop")]
     pub plugin_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
+    #[cfg(feature = "desktop")]
     pub(crate) fn touch(&self) {
         self.last_seen_secs
             .store(self.started.elapsed().as_secs(), Ordering::Relaxed);
@@ -130,7 +151,9 @@ impl AppState {
 }
 
 
-use crate::launch::{ct_eq, InstanceInfo};
+use crate::launch::ct_eq;
+#[cfg(feature = "desktop")]
+use crate::launch::InstanceInfo;
 
 pub(crate) fn generate_token() -> String {
     launch::random_hex(32)
@@ -255,13 +278,9 @@ async fn security_middleware(
         }
 
         // The instance routes check their own HMAC proof (`launch.rs`).
-        let is_public = path == "/api/health"
-            || path == "/api/session"
-            || path == "/api/instance/challenge"
-            || path == "/api/instance/open";
+        let is_public = path == "/api/health" || path == "/api/session" || is_instance_path(&path);
         // Also plugin files: a module import() cannot send the token header.
-        let is_asset_get = method == Method::GET
-            && (path.starts_with("/api/notes/assets/") || path.starts_with("/api/plugins/files/"));
+        let is_asset_get = method == Method::GET && is_asset_path(&path);
         if !is_public {
             let headers = req.headers();
             let header_ok = headers
@@ -312,13 +331,37 @@ async fn security_middleware(
     resp
 }
 
+/// The second-start check routes (they prove themselves with an HMAC, not with the token).
+#[cfg(feature = "desktop")]
+fn is_instance_path(path: &str) -> bool {
+    path == "/api/instance/challenge" || path == "/api/instance/open"
+}
+#[cfg(feature = "mobile")]
+fn is_instance_path(_path: &str) -> bool {
+    false
+}
+
+/// Files the page loads by URL, which cannot send the token header (so the cookie counts).
+/// Plugin files only exist on the desktop (a module `import()` cannot send the header).
+fn is_asset_path(path: &str) -> bool {
+    if path.starts_with("/api/notes/assets/") {
+        return true;
+    }
+    cfg!(feature = "desktop") && path.starts_with("/api/plugins/files/")
+}
+
 async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // The app page checks in with this header; other callers (e.g. a second launch
     // probing whether we're alive) only keep an already-connected app alive.
-    if headers.contains_key("x-mtl-heartbeat") {
-        state.had_client.store(true, Ordering::Relaxed);
+    #[cfg(feature = "desktop")]
+    {
+        if headers.contains_key("x-mtl-heartbeat") {
+            state.had_client.store(true, Ordering::Relaxed);
+        }
+        state.touch();
     }
-    state.touch();
+    #[cfg(feature = "mobile")]
+    let _ = &headers;
     let settings = state.config.load();
     Json(serde_json::json!({
         "status": "ok",
@@ -437,6 +480,7 @@ fn expired_link_page() -> Response {
         .into_response()
 }
 
+#[cfg(feature = "desktop")]
 /// Second start, step 1: a fresh server challenge (works once, within 10 s; at most 10 a second).
 async fn instance_challenge(State(state): State<Arc<AppState>>) -> Response {
     // A loop minting challenges could push out a real second start's challenge.
@@ -450,6 +494,7 @@ async fn instance_challenge(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+#[cfg(feature = "desktop")]
 /// Second start, step 2: if the caller proved it knows the instance secret, prove it back and
 /// hand out a fresh launch code (`launch::ask_running_instance` is the other side).
 async fn instance_open(
@@ -585,6 +630,7 @@ async fn serve_spa(State(state): State<Arc<AppState>>, req: Request) -> Response
         .into_response()
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn read_instance(path: &Path) -> Option<InstanceInfo> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
@@ -593,6 +639,7 @@ pub(crate) fn read_instance(path: &Path) -> Option<InstanceInfo> {
 /// Ports to try, in order: the home port (the first one this app used), the last used one, then
 /// 8000-8015. The page's address, and so its saved browser data, stays the same whenever the
 /// home port is free; a start elsewhere goes back home next time (S-M4).
+#[cfg(feature = "desktop")]
 pub(crate) fn port_candidates(home: Option<u16>, previous: Option<u16>) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::new();
     for p in [home, previous].into_iter().flatten().chain(8000..=8015) {
@@ -605,6 +652,7 @@ pub(crate) fn port_candidates(home: Option<u16>, previous: Option<u16>) -> Vec<u
 
 /// The home port to remember: kept once set; otherwise the old file's port (an older version
 /// had no home port), otherwise the port this start got.
+#[cfg(feature = "desktop")]
 pub(crate) fn home_port_for(previous: Option<&InstanceInfo>, bound: u16) -> u16 {
     previous
         .and_then(|p| p.home_port.or(Some(p.port)))
@@ -612,6 +660,7 @@ pub(crate) fn home_port_for(previous: Option<&InstanceInfo>, bound: u16) -> u16 
         .unwrap_or(bound)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) async fn bind_listener(home: Option<u16>, previous: Option<u16>) -> std::io::Result<TcpListener> {
     for port in port_candidates(home, previous) {
         if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
@@ -635,23 +684,34 @@ pub(crate) fn housekeeping(state: &AppState) {
     }
 }
 
+/// What this build can do, so the page can hide what is missing (the phone has no AI, plugins or PDFs yet).
+async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
+    let notes_dir = state.config.load().notes_dir;
+    Json(serde_json::json!({
+        "mobile": cfg!(feature = "mobile"),
+        "pdf": false,
+        "ai": cfg!(feature = "desktop"),
+        "plugins": cfg!(feature = "desktop"),
+        "notes_dir": notes_dir,
+        "notes_fallback": state.config.notes_dir_fallback().is_some(),
+    }))
+    .into_response()
+}
+
+pub(crate) fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "detail": msg.into() }))).into_response()
+}
+
 pub(crate) fn build_app(state: Arc<AppState>) -> Router {
     let router = Router::new();
     // Debug builds only: lets the browser check see a panic reach the log.
     #[cfg(debug_assertions)]
     let router = router.route("/api/debug/panic", post(diag::debug_panic));
-    router
-        .route("/api/health", get(health))
-        .route(
-            "/api/client-log",
-            post(diag::client_log).layer(DefaultBodyLimit::max(diag::CLIENT_LOG_MAX_BODY)),
-        )
-        .route("/api/diagnostics", get(diag::diagnostics))
-        .route("/api/session", post(post_session))
+    #[cfg(feature = "desktop")]
+    let router = router
         .route("/api/instance/challenge", get(instance_challenge))
         .route("/api/instance/open", post(instance_open))
         .route("/api/presence", get(presence::presence))
-        .route("/api/ui-state", get(uistate::get_ui_state).put(uistate::put_ui_state))
         .route("/api/settings", get(llm::read_settings).put(llm::update_settings))
         .route("/api/models/fetch", post(llm::fetch_live_models))
         .route("/api/audio/transcribe", post(audio::transcribe))
@@ -664,7 +724,17 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugins/files/:id/*path", get(plugins::serve_file))
         .route("/api/plugins/:id", delete(plugins::remove_route))
         .route("/api/plugins/:id/enabled", post(plugins::set_enabled_route))
-        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config))
+        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config));
+    router
+        .route("/api/health", get(health))
+        .route(
+            "/api/client-log",
+            post(diag::client_log).layer(DefaultBodyLimit::max(diag::CLIENT_LOG_MAX_BODY)),
+        )
+        .route("/api/diagnostics", get(diag::diagnostics))
+        .route("/api/session", post(post_session))
+        .route("/api/capabilities", get(capabilities))
+        .route("/api/ui-state", get(uistate::get_ui_state).put(uistate::put_ui_state))
         .route("/api/notes", get(notes::list_notes).post(notes::create_note))
         .route("/api/notes/stats", get(notes::get_library_stats))
         .route("/api/notes/links", get(links::get_note_links))
@@ -705,6 +775,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::RwLock;
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn the_home_port_comes_first_and_stays() {
         assert_eq!(&port_candidates(Some(8000), Some(8001))[..3], &[8000, 8001, 8002]);
@@ -784,6 +855,7 @@ pub(crate) mod tests {
         assert!(!ct_eq(b"abc", b"ab"));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn launch_query_param() {
         assert_eq!(query_param(Some("launch=xyz&a=1"), "launch").as_deref(), Some("xyz"));
@@ -804,7 +876,7 @@ pub(crate) mod tests {
     impl TmpDir {
         pub(crate) fn new() -> Self {
             // Under target/ (not the OS temp dir): on macOS /var is rejected by the notes-dir policy.
-            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
                 .join("test-tmp")
                 .join(format!("main-{}", rand::random::<u64>()));
@@ -835,23 +907,35 @@ pub(crate) mod tests {
             config: ConfigManager::for_test(&t.0),
             stats_cache: Arc::new(RwLock::new(HashMap::new())),
             links_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "desktop")]
             http_client: reqwest::Client::new(),
             session_token: TOKEN.into(),
             cookie_secret: COOKIE.into(),
+            #[cfg(feature = "desktop")]
             instance_secret: SECRET.into(),
             launch_codes: launch::OneTimeCodes::new(launch::LAUNCH_CODE_TTL),
+            #[cfg(feature = "desktop")]
             instance_challenges: launch::OneTimeCodes::new(launch::CHALLENGE_TTL),
+            #[cfg(feature = "desktop")]
             challenge_rate: launch::RateLimit::new(launch::CHALLENGES_PER_SECOND, Duration::from_secs(1)),
+            #[cfg(feature = "desktop")]
             bad_proof_log: launch::LogThrottle::new(Duration::from_secs(60)),
             dev_mode: false,
             port,
+            #[cfg(feature = "desktop")]
             sse_semaphore: Arc::new(Semaphore::new(4)),
             started: Instant::now(),
+            #[cfg(feature = "desktop")]
             last_seen_secs: AtomicU64::new(0),
+            #[cfg(feature = "desktop")]
             had_client: AtomicBool::new(false),
+            #[cfg(feature = "desktop")]
             presence_open: AtomicUsize::new(0),
+            #[cfg(feature = "desktop")]
             settings_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "desktop")]
             plugin_client: plugins::build_client().unwrap(),
+            #[cfg(feature = "desktop")]
             plugin_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -894,6 +978,7 @@ pub(crate) mod tests {
         assert_eq!(send(&t, req).await.status(), StatusCode::FORBIDDEN);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn api_without_token_is_unauthorized_and_with_token_ok() {
         let t = TmpDir::new();
@@ -1056,6 +1141,7 @@ pub(crate) mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
+    #[cfg(feature = "desktop")]
     fn open_req(challenge: &str, client_challenge: &str, proof: &str) -> axum::http::Request<Body> {
         let body = serde_json::json!({ "challenge": challenge, "client_challenge": client_challenge, "proof": proof });
         axum::http::Request::builder()
@@ -1067,12 +1153,14 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "desktop")]
     async fn new_challenge(state: &Arc<AppState>) -> String {
         let resp = send_to(state, get("/api/instance/challenge").body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         body_json(resp).await["challenge"].as_str().unwrap().to_string()
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn instance_check_hands_out_a_launch_code_only_with_the_secret() {
         let t = TmpDir::new();
@@ -1118,6 +1206,7 @@ pub(crate) mod tests {
     }
 
     /// Serves `router` on a free loopback port; returns the port.
+    #[cfg(feature = "desktop")]
     async fn serve_on_loopback(router: Router) -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1125,12 +1214,14 @@ pub(crate) mod tests {
         port
     }
 
+    #[cfg(feature = "desktop")]
     fn serve_listener(listener: TcpListener, router: Router) {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn challenges_are_rate_limited() {
         let t = TmpDir::new();
@@ -1145,6 +1236,7 @@ pub(crate) mod tests {
         assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS), "{statuses:?}");
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn second_start_trusts_only_a_copy_that_knows_the_secret() {
         let t = TmpDir::new();
@@ -1193,6 +1285,7 @@ pub(crate) mod tests {
         assert_eq!(launch::ask_running_instance(closed, SECRET).await, Err(launch::CheckFailed::NotRunning));
     }
 
+    #[cfg(feature = "desktop")]
     #[cfg(unix)]
     #[tokio::test]
     async fn settings_update_refused_when_file_unreadable() {
@@ -1286,6 +1379,7 @@ pub(crate) mod tests {
         assert!(!my_notes.join("new-note.md").exists());
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn settings_reset_is_reported_once() {
         let t = TmpDir::new();
@@ -1303,6 +1397,7 @@ pub(crate) mod tests {
 
     // S-M3: a configured notes folder that disappeared is reported, never shown as an empty
     // library and never re-created.
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn missing_notes_folder_is_reported_and_not_recreated() {
         let t = TmpDir::new();
@@ -1348,6 +1443,7 @@ pub(crate) mod tests {
         assert_eq!(settings["notes_folder"]["status"], "ok");
     }
 
+    #[cfg(feature = "desktop")]
     fn put_json(uri: &str, body: serde_json::Value) -> axum::http::Request<Body> {
         axum::http::Request::builder()
             .method(Method::PUT)
@@ -1361,6 +1457,7 @@ pub(crate) mod tests {
 
     // Fix round 1 (I-1): saving other settings (model, voice) while the configured notes folder
     // is missing never re-creates it; picking a folder does create it.
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn saving_other_settings_keeps_a_missing_notes_folder_missing() {
         let t = TmpDir::new();
@@ -1518,6 +1615,7 @@ pub(crate) mod tests {
 
     // S-M7: the presence stream needs the token, counts while open and stops counting when the
     // window goes away (the response body is dropped).
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn presence_connection_counts_while_open() {
         let t = TmpDir::new();
@@ -1690,6 +1788,7 @@ pub(crate) mod tests {
         assert!(!t.0.join("notes").exists());
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn notes_folder_fallback_is_reported() {
         let t = TmpDir::new();
@@ -1701,6 +1800,7 @@ pub(crate) mod tests {
         assert_eq!(settings["notes_folder"]["configured"], "relative/notes");
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn partly_broken_settings_report_the_reset_fields() {
         let t = TmpDir::new();
@@ -1717,10 +1817,12 @@ pub(crate) mod tests {
 
     // --- plugins ---
 
+    #[cfg(feature = "desktop")]
     fn plugins_dir(t: &TmpDir) -> std::path::PathBuf {
         t.0.join("data").join("plugins")
     }
 
+    #[cfg(feature = "desktop")]
     fn install_fixture(t: &TmpDir, id: &str) {
         let bytes = plugins::tests::good_package(id, "0.1.0");
         plugins::install_package(&plugins_dir(t), &plugins::tests::entry_for(id, "0.1.0", &bytes), &bytes).unwrap();
@@ -1741,6 +1843,7 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn list_plugins_empty_then_installed() {
         let t = TmpDir::new();
@@ -1758,6 +1861,7 @@ pub(crate) mod tests {
         assert_eq!(p["name"]["en"], "Hello");
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn enabled_toggle_persists() {
         let t = TmpDir::new();
@@ -1770,6 +1874,7 @@ pub(crate) mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn files_only_for_enabled() {
         let t = TmpDir::new();
@@ -1785,6 +1890,7 @@ pub(crate) mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn files_reject_traversal() {
         let t = TmpDir::new();
@@ -1803,6 +1909,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn plugin_config_roundtrip_and_cap() {
         let t = TmpDir::new();
@@ -1822,6 +1929,7 @@ pub(crate) mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn remove_plugin_route() {
         let t = TmpDir::new();
@@ -1840,10 +1948,12 @@ pub(crate) mod tests {
         assert_eq!(content_type_for("a.mjs"), "text/javascript");
     }
 
+    #[cfg(feature = "desktop")]
     async fn put_settings(t: &TmpDir, body: &str) -> Response {
         send(t, json_req(Method::PUT, "/api/settings", body)).await
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn voice_settings_update_and_key_reset() {
         let t = TmpDir::new();
@@ -1869,6 +1979,7 @@ pub(crate) mod tests {
         assert_eq!(v["has_api_keys"]["voice_local"], false);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn voice_key_kept_when_only_trailing_slash_differs() {
         let t = TmpDir::new();
@@ -1884,6 +1995,7 @@ pub(crate) mod tests {
         assert_eq!(v["has_api_keys"]["voice_local"], true);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn voice_local_base_invalid_is_400_and_empty_is_ok() {
         let t = TmpDir::new();
@@ -1899,6 +2011,7 @@ pub(crate) mod tests {
         assert_eq!(body_json(resp).await["voice"]["local_base"], "");
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn speak_bad_json_is_400_when_plugin_on() {
         let t = TmpDir::new();
@@ -1909,6 +2022,7 @@ pub(crate) mod tests {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn voice_engine_rejects_unknown() {
         let t = TmpDir::new();
@@ -1920,6 +2034,7 @@ pub(crate) mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn voice_speed_clamped() {
         let t = TmpDir::new();
@@ -1934,9 +2049,11 @@ pub(crate) mod tests {
 
     // --- voice relay ---
 
+    #[cfg(feature = "desktop")]
     type Seen = Arc<std::sync::Mutex<Vec<(String, String, Vec<u8>)>>>;
 
     /// Fake OpenAI-compatible server: records (path, content-type, body) and replies per path.
+    #[cfg(feature = "desktop")]
     async fn fake_upstream() -> (String, Seen) {
         let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rec = Arc::clone(&seen);
@@ -1959,6 +2076,7 @@ pub(crate) mod tests {
         (format!("http://{addr}"), seen)
     }
 
+    #[cfg(feature = "desktop")]
     async fn use_voice(t: &TmpDir, engine: &str, base: &str) {
         let body = format!(
             r#"{{"voice":{{"engine":"{engine}","voice":"","speed":1.0,"local_base":"{base}","stt_model":"","tts_model":"","barge_in":true}}}}"#
@@ -1966,6 +2084,7 @@ pub(crate) mod tests {
         assert_eq!(put_settings(t, &body).await.status(), StatusCode::OK);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn transcribe_requires_wav_content_type_after_gate() {
         let t = TmpDir::new();
@@ -2004,6 +2123,7 @@ pub(crate) mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn transcribe_relays_multipart_and_returns_text() {
         let t = TmpDir::new();
@@ -2022,6 +2142,7 @@ pub(crate) mod tests {
         assert!(has(&[7u8; 100]));
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn transcribe_rejects_over_4mb() {
         let t = TmpDir::new();
@@ -2032,6 +2153,7 @@ pub(crate) mod tests {
         assert_eq!(send(&t, wav_req(4 * 1024 * 1024)).await.status(), StatusCode::OK);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn speak_relays_and_sets_content_type() {
         let t = TmpDir::new();
@@ -2050,6 +2172,7 @@ pub(crate) mod tests {
         assert_eq!(sent["response_format"], "mp3");
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn speak_rejects_empty_and_long_text() {
         let t = TmpDir::new();
@@ -2063,6 +2186,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn missing_key_is_400() {
         let t = TmpDir::new();
@@ -2073,6 +2197,7 @@ pub(crate) mod tests {
         assert!(!body_json(r).await["detail"].as_str().unwrap().is_empty());
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn bad_engine_and_bad_names_are_400() {
         let t = TmpDir::new();
@@ -2089,16 +2214,19 @@ pub(crate) mod tests {
         assert_eq!(send(&t, wav_req(10)).await.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[cfg(feature = "desktop")]
     fn t_settings(t: &TmpDir) -> crate::config::AppSettings {
         ConfigManager::for_test(&t.0).load()
     }
 
+    #[cfg(feature = "desktop")]
     fn t_save(t: &TmpDir, s: &crate::config::AppSettings) {
         ConfigManager::for_test(&t.0).save(s).unwrap();
     }
 
     // ---- Diagnosis (S-M5) ----
 
+    #[cfg(feature = "desktop")]
     async fn body_text(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
@@ -2120,6 +2248,7 @@ pub(crate) mod tests {
         assert_eq!(send(&t, json_req(Method::POST, "/api/client-log", &huge)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn diagnostics_has_version_paths_and_log_but_no_keys_or_token() {
         let t = TmpDir::new();
@@ -2167,5 +2296,79 @@ pub(crate) mod tests {
     fn csp_allows_wasm_and_blob_media() {
         assert!(CSP_HEADER.contains("'wasm-unsafe-eval'"));
         assert!(CSP_HEADER.contains("media-src 'self' blob:"));
+    }
+
+    // --- the desktop and phone builds (both run these) ---
+
+    /// An app on a fresh folder. The folder is removed when the returned router is dropped.
+    async fn test_app() -> (Router, String) {
+        let t = Arc::new(TmpDir::new());
+        let state = test_state(&t);
+        let keep = Arc::clone(&t);
+        let app = build_app(state).layer(middleware::from_fn(move |req: Request, next: Next| {
+            let _keep = Arc::clone(&keep);
+            async move { next.run(req).await }
+        }));
+        (app, TOKEN.to_string())
+    }
+
+    async fn get_with_token(app: &Router, uri: &str, token: &str) -> Response {
+        let req = get(uri).header("x-studymd-token", token).body(Body::empty()).unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn get_json(app: &Router, uri: &str, token: &str) -> serde_json::Value {
+        let resp = get_with_token(app, uri, token).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        body_json(resp).await
+    }
+
+    #[cfg(feature = "mobile")]
+    async fn status_of(app: &Router, uri: &str, token: &str) -> u16 {
+        get_with_token(app, uri, token).await.status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn capabilities_match_the_build() {
+        let (app, token) = test_app().await;
+        let body = get_json(&app, "/api/capabilities", &token).await;
+        assert_eq!(body["mobile"], cfg!(feature = "mobile"));
+        assert_eq!(body["ai"], cfg!(feature = "desktop"));
+        assert_eq!(body["plugins"], cfg!(feature = "desktop"));
+        assert_eq!(body["pdf"], false);
+        assert_eq!(body["notes_fallback"], false);
+        assert!(body["notes_dir"].as_str().is_some_and(|d| !d.is_empty()), "{body}");
+        // Needs the token like every other API route.
+        let req = get("/api/capabilities").body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "mobile")]
+    #[tokio::test]
+    async fn mobile_has_no_ai_or_plugin_routes() {
+        let (app, token) = test_app().await;
+        for p in [
+            "/api/settings",
+            "/api/models/fetch",
+            "/api/chat/stream",
+            "/api/chat/followup/stream",
+            "/api/plugins",
+            "/api/plugins/files/x/y.js",
+            "/api/presence",
+            "/api/audio/speak",
+            "/api/audio/transcribe",
+            "/api/instance/challenge",
+            "/api/instance/open",
+        ] {
+            assert_eq!(status_of(&app, p, &token).await, 404, "{p}");
+        }
+    }
+
+    #[cfg(feature = "mobile")]
+    #[tokio::test]
+    async fn mobile_notes_routes_still_work() {
+        let (app, token) = test_app().await;
+        assert_eq!(status_of(&app, "/api/notes", &token).await, 200);
+        assert_eq!(status_of(&app, "/api/health", "").await, 200);
     }
 }

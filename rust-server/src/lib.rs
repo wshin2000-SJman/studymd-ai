@@ -1,17 +1,29 @@
+#[cfg(all(feature = "desktop", feature = "mobile"))]
+compile_error!("Turn on exactly one of the features `desktop` and `mobile`, not both.");
+#[cfg(not(any(feature = "desktop", feature = "mobile")))]
+compile_error!("Turn on one of the features `desktop` or `mobile`.");
+
 mod applog;
+#[cfg(feature = "desktop")]
 mod audio;
 mod config;
+#[cfg(feature = "desktop")]
 pub mod desktop;
 mod diag;
 mod i18n;
 mod launch;
 mod links;
+#[cfg(feature = "desktop")]
 mod plugins;
+#[cfg(feature = "desktop")]
 mod llm;
 mod history;
 mod drafts;
 mod trash;
 mod notes;
+#[cfg(feature = "mobile")]
+pub mod mobile;
+#[cfg(feature = "desktop")]
 mod presence;
 pub mod server;
 mod uistate;

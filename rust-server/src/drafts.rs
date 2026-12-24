@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::config::{atomic_write_bytes, file_error_text};
-use crate::llm::err_resp;
+use crate::server::err_resp;
 use crate::notes::{blocking, notes_root, root_id, MAX_NOTE_BYTES};
 use crate::AppState;
 

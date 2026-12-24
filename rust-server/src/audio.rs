@@ -11,7 +11,8 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::llm::{err_resp, http_error_message, pinned_client, read_body_limited, validate_base_async, ValidatedBase};
+use crate::server::err_resp;
+use crate::llm::{http_error_message, pinned_client, read_body_limited, validate_base_async, ValidatedBase};
 use crate::AppState;
 
 /// Wrap raw 16-bit PCM in a 44-byte WAV (RIFF) header.

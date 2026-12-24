@@ -59,6 +59,10 @@ jobs:
         working-directory: rust-server
         run: cargo test --locked
 
+      - name: Test Rust server (mobile build)
+        working-directory: rust-server
+        run: cargo test --locked --no-default-features --features mobile
+
   # The only place the #[cfg(windows)] code is compiled and the Windows (case-insensitive file name) tests run.
   windows:
     name: Windows - Rust tests

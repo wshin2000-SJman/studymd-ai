@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{atomic_write_bytes, file_error_text};
-use crate::llm::err_resp;
+use crate::server::err_resp;
 use crate::notes::{
     blocking, notes_root, notes_root_writable, rename_no_replace, resolve_existing_folder_path,
     resolve_existing_note_path, TRASH_DIR,

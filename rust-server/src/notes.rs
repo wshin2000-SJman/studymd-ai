@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 use crate::config::{atomic_write_bytes, file_error_text, file_problem, retry_win_io, settings_busy_msg, FileProblem};
-use crate::llm::err_resp;
+use crate::server::err_resp;
 use crate::AppState;
 
 pub(crate) const MAX_NOTE_BYTES: usize = 5 * 1024 * 1024;
