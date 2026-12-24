@@ -1970,7 +1970,8 @@ pub async fn rename_note(
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || rename_note_at(&root, &note_path, req.new_name)).await
+    let data_dir = state.config.data_dir.clone();
+    blocking(move || rename_note_at(&root, Some(&data_dir), &note_path, req.new_name)).await
 }
 
 /// Where the note ended up when a two-step rename could not finish or be undone.
@@ -2048,7 +2049,8 @@ fn rename_failure_message(f: &RenameFailure, root: &Path) -> String {
     }
 }
 
-fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
+/// `data_dir`: where the phone build keeps the review schedule, which follows a renamed file.
+fn rename_note_at(root: &Path, data_dir: Option<&Path>, note_path: &str, new_name: String) -> Response {
     // A rename moves the note's history: never at the same time as a save or the trash's
     // history removal.
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2102,6 +2104,12 @@ fn rename_note_at(root: &Path, note_path: &str, new_name: String) -> Response {
             }
         }
         let new_rel = rel_path(&dst, root, new_name.clone());
+        #[cfg(feature = "mobile")]
+        if let Some(data_dir) = data_dir {
+            crate::review::on_move(data_dir, &old_rel, &new_rel);
+        }
+        #[cfg(not(feature = "mobile"))]
+        let _ = data_dir;
         if kind == FileKind::Md {
             if let Err(e) = crate::history::move_history(root, &old_rel, &new_rel) {
                 crate::applog::warn("history", &format!("couldn't move the earlier versions of {old_rel} to {new_rel}: {e}"));
@@ -2528,17 +2536,17 @@ mod tests {
         fs::write(r.p().join("a.md"), "A").unwrap();
         fs::write(r.p().join("b.md"), "B").unwrap();
 
-        let (st, _) = parts(rename_note_at(r.p(), "a", "b".into())).await;
+        let (st, _) = parts(rename_note_at(r.p(), None, "a", "b".into())).await;
         assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(fs::read_to_string(r.p().join("a.md")).unwrap(), "A");
         assert_eq!(fs::read_to_string(r.p().join("b.md")).unwrap(), "B");
 
-        let (st, body) = parts(rename_note_at(r.p(), "a", "new/deep/a".into())).await;
+        let (st, body) = parts(rename_note_at(r.p(), None, "a", "new/deep/a".into())).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["path"], "new/deep/a.md");
         assert_eq!(fs::read_to_string(r.p().join("new/deep/a.md")).unwrap(), "A");
 
-        let (st, body) = parts(rename_note_at(r.p(), "b", "B".into())).await;
+        let (st, body) = parts(rename_note_at(r.p(), None, "b", "B".into())).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["path"], "B.md");
         assert_eq!(listed(r.p()), vec!["B.md", "new/deep/a.md"]);
@@ -2851,7 +2859,7 @@ mod tests {
             assert!(resolve_safe_note_path(bad, r.p()).is_err(), "{bad}");
             assert!(resolve_safe_folder_path(bad, r.p()).is_err(), "{bad}");
         }
-        let (st, _) = parts(rename_note_at(r.p(), "n.md", ".history/n".into())).await;
+        let (st, _) = parts(rename_note_at(r.p(), None, "n.md", ".history/n".into())).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         let (st, _) = parts(create_note_at(r.p(), CreateNoteRequest { name: ".history/z".into(), content: String::new(), root_id: None })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -2891,7 +2899,7 @@ mod tests {
     async fn rename_of_a_non_utf8_note_never_returns_lossy_text() {
         let r = Root::new();
         fs::write(r.p().join("old.md"), [0xC7u8, 0xD1, 0xB1, 0xDB]).unwrap();
-        let (st, body) = parts(rename_note_at(r.p(), "old.md", "new".into())).await;
+        let (st, body) = parts(rename_note_at(r.p(), None, "old.md", "new".into())).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["content"], "");
         assert_eq!(fs::read(r.p().join("new.md")).unwrap(), vec![0xC7u8, 0xD1, 0xB1, 0xDB]);
@@ -3003,7 +3011,7 @@ mod tests {
         let r = Root::new();
         fs::write(r.p().join("a.md"), "text a").unwrap();
         crate::history::snapshot(r.p(), "a.md", b"older").unwrap();
-        let (st, body) = parts(rename_note_at(r.p(), "a.md", "sub/b".into())).await;
+        let (st, body) = parts(rename_note_at(r.p(), None, "a.md", "sub/b".into())).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert!(history_copies(r.p(), "a.md").is_empty());
         assert_eq!(history_copies(r.p(), "sub/b.md"), vec![b"older".to_vec(), b"text a".to_vec()]);
@@ -3086,7 +3094,7 @@ mod tests {
         let (st, body) = parts(update_note_at(r.p(), "n".into(), upd("v1", None, false))).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["history_warning"], true, "{body}");
-        let (st, body) = parts(rename_note_at(r.p(), "n.md", "renamed".into())).await;
+        let (st, body) = parts(rename_note_at(r.p(), None, "n.md", "renamed".into())).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["history_warning"], true, "{body}");
         assert_eq!(fs::read_to_string(r.p().join("renamed.md")).unwrap(), "v1");
@@ -3102,7 +3110,7 @@ mod tests {
         let r = Root::new();
         fs::write(r.p().join("a.md"), "a").unwrap();
         fs::write(r.p().join("b.md"), "b").unwrap();
-        assert_eq!(parts(rename_note_at(r.p(), "a.md", "b".into())).await.0, StatusCode::CONFLICT);
+        assert_eq!(parts(rename_note_at(r.p(), None, "a.md", "b".into())).await.0, StatusCode::CONFLICT);
         assert!(history_copies(r.p(), "a.md").is_empty());
     }
 
@@ -3173,21 +3181,21 @@ mod tests {
     async fn rename_html_keeps_kind_and_makes_no_history() {
         let r = Root::new();
         fs::write(r.p().join("b.html"), "<p>x</p>").unwrap();
-        let (st, body) = parts(rename_note_at(r.p(), "b.html", "sub/b2.html".into())).await;
+        let (st, body) = parts(rename_note_at(r.p(), None, "b.html", "sub/b2.html".into())).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "sub/b2.html");
         assert_eq!(body["kind"], "html");
         assert!(r.p().join("sub/b2.html").is_file() && !r.p().join("b.html").exists());
         assert!(!r.p().join(".history").exists(), "no history for html");
         // htm and html are the same kind; another kind is refused and nothing moves.
-        assert_eq!(parts(rename_note_at(r.p(), "sub/b2.html", "sub/b3.htm".into())).await.0, StatusCode::OK);
-        assert_eq!(parts(rename_note_at(r.p(), "sub/b3.htm", "b.md".into())).await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(parts(rename_note_at(r.p(), "sub/b3.htm", "b".into())).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(parts(rename_note_at(r.p(), None, "sub/b2.html", "sub/b3.htm".into())).await.0, StatusCode::OK);
+        assert_eq!(parts(rename_note_at(r.p(), None, "sub/b3.htm", "b.md".into())).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(parts(rename_note_at(r.p(), None, "sub/b3.htm", "b".into())).await.0, StatusCode::BAD_REQUEST);
         assert!(r.p().join("sub/b3.htm").is_file());
         assert!(!r.p().join(".history").exists());
         // A note keeps working as before.
         fs::write(r.p().join("n.md"), "n").unwrap();
-        assert_eq!(parts(rename_note_at(r.p(), "n", "m".into())).await.0, StatusCode::OK);
+        assert_eq!(parts(rename_note_at(r.p(), None, "n", "m".into())).await.0, StatusCode::OK);
         assert!(r.p().join("m.md").is_file());
     }
 
@@ -3203,7 +3211,7 @@ mod tests {
         let items = crate::trash::list_items(r.p());
         assert_eq!(items.len(), 1);
         assert_eq!((items[0].kind, items[0].original_path.as_str()), ("note", "sub/p.html"));
-        let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
+        let (st, body) = parts(crate::trash::restore_at(r.p(), None, &items[0].id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "sub/p.html");
         assert_eq!(body["file_kind"], "html");
@@ -3212,7 +3220,7 @@ mod tests {
         let _ = delete_note_at(r.p(), "sub/p.html".into());
         fs::write(r.p().join("sub/p.html"), "new").unwrap();
         let items = crate::trash::list_items(r.p());
-        let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
+        let (st, body) = parts(crate::trash::restore_at(r.p(), None, &items[0].id)).await;
         assert_eq!(st, StatusCode::OK);
         let p = body["path"].as_str().unwrap();
         assert!(p.ends_with(").html") && p.starts_with("sub/p ("), "{p}");
@@ -3229,7 +3237,7 @@ mod tests {
         assert!(!r.p().join(".history").exists());
         let items = crate::trash::list_items(r.p());
         assert_eq!(items[0].original_path, "d.pdf");
-        let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
+        let (st, body) = parts(crate::trash::restore_at(r.p(), None, &items[0].id)).await;
         assert_eq!((st, body["path"].as_str()), (StatusCode::OK, Some("d.pdf")));
         assert!(r.p().join("d.pdf").is_file());
     }
@@ -3258,7 +3266,7 @@ mod tests {
         fs::write(r.p().join("f.markdown"), "# hi").unwrap();
         let (st, body) = parts(read_note_at(r.p(), "f.markdown".into())).await;
         assert_eq!((st, body["content"].as_str()), (StatusCode::OK, Some("# hi")));
-        assert_eq!(parts(rename_note_at(r.p(), "f.markdown", "g".into())).await.0, StatusCode::OK);
+        assert_eq!(parts(rename_note_at(r.p(), None, "f.markdown", "g".into())).await.0, StatusCode::OK);
         assert!(r.p().join("g.md").is_file() && !r.p().join("f.markdown").exists());
         fs::write(r.p().join("h.markdown"), "x").unwrap();
         assert_eq!(parts(delete_note_at(r.p(), "h.markdown".into())).await.0, StatusCode::OK);
@@ -3274,7 +3282,7 @@ mod tests {
         fs::create_dir_all(r.p().join(".trash")).unwrap();
         fs::write(r.p().join(".trash/20261224-101500-d.pdf"), b"%PDF").unwrap();
         crate::trash::record(&r.p().join(".trash"), "20261224-101500-d.pdf", "d.pdf", false).unwrap();
-        let (st, _) = parts(crate::trash::restore_at(r.p(), "20261224-101500-d.pdf")).await;
+        let (st, _) = parts(crate::trash::restore_at(r.p(), None, "20261224-101500-d.pdf")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(r.p().join(".trash/20261224-101500-d.pdf").is_file());
         assert!(!r.p().join("d.pdf.md").exists() && !r.p().join("d.pdf").exists());

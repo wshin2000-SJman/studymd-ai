@@ -26,6 +26,8 @@ mod notes;
 pub mod inbox;
 #[cfg(feature = "mobile")]
 pub mod mobile;
+#[cfg(feature = "mobile")]
+pub mod review;
 #[cfg(feature = "desktop")]
 mod presence;
 pub mod server;

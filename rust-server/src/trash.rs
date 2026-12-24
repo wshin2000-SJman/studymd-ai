@@ -277,7 +277,8 @@ fn restore_failed(e: &std::io::Error) -> Response {
     )
 }
 
-pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
+/// `data_dir`: where the phone build keeps the review schedule (see `notes::rename_note_at`).
+pub(crate) fn restore_at(root: &Path, data_dir: Option<&Path>, id: &str) -> Response {
     let _guard = TRASH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     // Saves and renames move history too: never at the same time as this (lock order:
     // trash, then save).
@@ -361,6 +362,15 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                             }
                         }
                     }
+                    // A file restored under another name takes its review entry along.
+                    #[cfg(feature = "mobile")]
+                    if let (Some(data_dir), Some(old)) = (data_dir, recorded.as_deref()) {
+                        if !folder && old != path {
+                            crate::review::on_move(data_dir, old, &path);
+                        }
+                    }
+                    #[cfg(not(feature = "mobile"))]
+                    let _ = data_dir;
                     return Json(serde_json::json!({
                         "restored": true,
                         "path": path,
@@ -486,7 +496,8 @@ pub async fn restore_item(State(state): State<Arc<AppState>>, Json(req): Json<Tr
         Ok(r) => r,
         Err(r) => return r,
     };
-    blocking(move || restore_at(&root, &req.id)).await
+    let data_dir = state.config.data_dir.clone();
+    blocking(move || restore_at(&root, Some(&data_dir), &req.id)).await
 }
 
 pub async fn delete_item(State(state): State<Arc<AppState>>, Json(req): Json<TrashIdRequest>) -> Response {
@@ -578,7 +589,7 @@ mod tests {
         let r = Root::new();
         let id = trash_note(r.p(), "sub/n.md", "first");
         assert!(!r.p().join("sub/n.md").exists());
-        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "sub/n.md");
         assert_eq!(fs::read_to_string(r.p().join("sub/n.md")).unwrap(), "first");
@@ -587,7 +598,7 @@ mod tests {
         // The original path is taken now: never replaced.
         let id2 = trash_note(r.p(), "sub/n.md", "second");
         fs::write(r.p().join("sub/n.md"), "new note here").unwrap();
-        let (st, body) = parts(restore_at(r.p(), &id2)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id2)).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["renamed"], true);
         let restored = body["path"].as_str().unwrap().to_string();
@@ -597,7 +608,7 @@ mod tests {
 
         let id3 = trash_note(r.p(), "sub/n.md", "third");
         fs::write(r.p().join("sub/n.md"), "again").unwrap();
-        let (_, body) = parts(restore_at(r.p(), &id3)).await;
+        let (_, body) = parts(restore_at(r.p(), None, &id3)).await;
         assert!(body["path"].as_str().unwrap().ends_with(" 2).md"), "{body}");
 
         // A deleted folder whose parent is gone comes back with its parents.
@@ -606,7 +617,7 @@ mod tests {
         crate::notes::move_to_trash(r.p(), &r.p().join("x/y")).unwrap();
         fs::remove_dir(r.p().join("x")).unwrap();
         let fid = list_items(r.p()).into_iter().find(|i| i.kind == "folder").unwrap().id;
-        let (st, body) = parts(restore_at(r.p(), &fid)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &fid)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(fs::read_to_string(r.p().join("x/y/z.md")).unwrap(), "z");
     }
@@ -616,14 +627,14 @@ mod tests {
         let r = Root::new();
         fs::create_dir_all(r.p().join(".trash")).unwrap();
         fs::write(r.p().join(".trash/20250101-090000-old.md"), "old").unwrap();
-        let (st, body) = parts(restore_at(r.p(), "20250101-090000-old.md")).await;
+        let (st, body) = parts(restore_at(r.p(), None, "20250101-090000-old.md")).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "old.md");
         assert_eq!(fs::read_to_string(r.p().join("old.md")).unwrap(), "old");
         // A record pointing somewhere invalid falls back the same way.
         fs::write(r.p().join(".trash/20250101-090000-bad.md"), "bad").unwrap();
         fs::write(meta_path(&r.p().join(".trash"), "20250101-090000-bad.md"), r#"{"path":"../../etc/bad.md","deleted_at":"x"}"#).unwrap();
-        let (st, body) = parts(restore_at(r.p(), "20250101-090000-bad.md")).await;
+        let (st, body) = parts(restore_at(r.p(), None, "20250101-090000-bad.md")).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "bad.md");
     }
@@ -634,7 +645,7 @@ mod tests {
         let id = trash_note(r.p(), "n.md", "x");
         fs::write(r.p().join("keep.md"), "keep").unwrap();
         for bad in ["", "..", "../keep.md", ".x", &format!(".{id}{META_SUFFIX}"), "missing.md"] {
-            assert_eq!(parts(restore_at(r.p(), bad)).await.0, StatusCode::NOT_FOUND, "{bad}");
+            assert_eq!(parts(restore_at(r.p(), None, bad)).await.0, StatusCode::NOT_FOUND, "{bad}");
             assert_eq!(parts(delete_at(r.p(), bad)).await.0, StatusCode::NOT_FOUND, "{bad}");
         }
         assert!(r.p().join("keep.md").exists());
@@ -766,7 +777,7 @@ mod tests {
         crate::history::snapshot(r.p(), "n.md", b"older").unwrap();
         let id = trash_note(r.p(), "n.md", "text");
         fs::create_dir_all(r.p().join("n.md")).unwrap(); // a folder took the name
-        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let new = body["path"].as_str().unwrap().to_string();
         assert!(history_of(r.p(), &new), "{new}");
@@ -775,7 +786,7 @@ mod tests {
         crate::history::snapshot(r.p(), "k.md", b"older").unwrap();
         let id = trash_note(r.p(), "k.md", "text");
         fs::write(r.p().join("k.md"), "live").unwrap();
-        let (_, body) = parts(restore_at(r.p(), &id)).await;
+        let (_, body) = parts(restore_at(r.p(), None, &id)).await;
         assert!(history_of(r.p(), "k.md"));
         assert!(!history_of(r.p(), body["path"].as_str().unwrap()));
     }
@@ -787,7 +798,7 @@ mod tests {
         let id = trash_note(r.p(), "sub/n.md", "text");
         fs::remove_dir(r.p().join("sub")).unwrap();
         fs::write(r.p().join("sub"), "now a file").unwrap();
-        let (st, body) = parts(restore_at(r.p(), &id)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "n.md");
         assert_eq!(fs::read_to_string(r.p().join("n.md")).unwrap(), "text");
@@ -801,7 +812,7 @@ mod tests {
         fs::write(r.p().join(".trash/photo.jpg"), "jpg").unwrap();
         let items = list_items(r.p());
         assert_eq!(items[0].kind, "file");
-        assert_eq!(parts(restore_at(r.p(), "photo.jpg")).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(parts(restore_at(r.p(), None, "photo.jpg")).await.0, StatusCode::BAD_REQUEST);
         assert!(r.p().join(".trash/photo.jpg").exists());
         assert!(!r.p().join("photo.jpg.md").exists());
     }
@@ -819,7 +830,7 @@ mod tests {
         let items = list_items(r.p());
         assert_eq!(items.len(), 2, "{items:?}");
         assert!(items.iter().all(|i| i.kind == "outside"), "{items:?}");
-        assert_eq!(parts(restore_at(r.p(), "a\nb.md")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(parts(restore_at(r.p(), None, "a\nb.md")).await.0, StatusCode::NOT_FOUND);
         assert_eq!(parts(delete_at(r.p(), "link.md")).await.0, StatusCode::NOT_FOUND);
         let ids: Vec<String> = items.into_iter().map(|i| i.id).collect();
         assert_eq!(parts(empty_at(r.p(), &ids)).await.1["removed"], 0);
@@ -836,7 +847,7 @@ mod tests {
         let first = trash_note(r.p(), "n.md", "first");
         let _second = trash_note(r.p(), "n.md", "second");
         fs::create_dir_all(r.p().join("n.md")).unwrap(); // a folder took the name
-        let (st, body) = parts(restore_at(r.p(), &first)).await;
+        let (st, body) = parts(restore_at(r.p(), None, &first)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         let new = body["path"].as_str().unwrap().to_string();
         assert!(!crate::history::list(r.p(), &new).unwrap().is_empty());

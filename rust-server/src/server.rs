@@ -5,6 +5,8 @@ use axum::response::{Html, IntoResponse, Response};
 #[cfg(feature = "desktop")]
 use axum::routing::delete;
 use axum::routing::{get, post};
+#[cfg(feature = "mobile")]
+use axum::routing::put;
 use axum::{Json, Router};
 use serde::Deserialize;
 #[cfg(feature = "desktop")]
@@ -23,6 +25,8 @@ use crate::get_asset;
 use crate::notes::StatsCache;
 #[cfg(feature = "desktop")]
 use crate::{audio, llm, plugins, presence};
+#[cfg(feature = "mobile")]
+use crate::review;
 use crate::{applog, diag, drafts, history, htmlview, i18n, launch, links, notes, trash, uistate};
 
 const CSP_HEADER: &str = "default-src 'self'; \
@@ -741,6 +745,12 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugins/:id", delete(plugins::remove_route))
         .route("/api/plugins/:id/enabled", post(plugins::set_enabled_route))
         .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config));
+    #[cfg(feature = "mobile")]
+    let router = router
+        .route("/api/review", get(review::get_review))
+        .route("/api/review/item", put(review::put_item).delete(review::delete_item))
+        .route("/api/review/rate", post(review::post_rate))
+        .route("/api/positions", get(review::get_positions).put(review::put_position));
     router
         .route("/api/health", get(health))
         .route(
