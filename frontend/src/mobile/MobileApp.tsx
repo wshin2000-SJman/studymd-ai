@@ -26,7 +26,7 @@ import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
 import ReviewBar from './ReviewBar.tsx';
 import RecoveryPrompt from './RecoveryPrompt.tsx';
 import { phoneJournal, postponedDrafts, readNoteForDraft, recoveryQueue, removeDraft } from './noteStore.ts';
-import { closeTopLayer, useBackLayer } from './backLayers.ts';
+import { closeTopLayer, phoneBackLayers, useBackLayer } from './backLayers.ts';
 import { rememberOpened } from './recents.ts';
 import './mobile.css';
 
@@ -122,7 +122,13 @@ export default function MobileApp() {
   const refreshLists = useCallback(() => setLibTick((n) => n + 1), []);
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === 'visible') refreshLists();
+      if (document.visibilityState !== 'visible') return;
+      // Only when the library is on top with no sheet open: a remount would close an open sheet
+      // and drop a name the user was typing. The ↻ button still refreshes on demand.
+      const top = stackRef.current[stackRef.current.length - 1];
+      if (top && top.kind !== 'library') return;
+      if (phoneBackLayers.size() > 0) return;
+      refreshLists();
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
