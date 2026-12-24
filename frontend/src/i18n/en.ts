@@ -535,6 +535,8 @@ export const en: typeof ko = {
   fileDeletedToTrash: 'Moved the file to the trash.',
   readerReviewAdd: 'Add to review',
   readerReviewRemove: 'Remove from review',
+  sheetReviewAdd: 'Add to review',
+  sheetReviewRemove: 'Remove from review',
   readerReviewFailed: (msg: string) => `Couldn't change the review list: ${msg}`,
   mobileReviewTitle: 'Notes to review',
   mobileReviewDaysAgo: (n: number) => `Last seen ${n} ${n === 1 ? 'day' : 'days'} ago`,

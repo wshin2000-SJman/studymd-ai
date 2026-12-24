@@ -122,7 +122,8 @@ export default function SettingsScreen() {
         on={s.keepScreenOn}
         onChange={(on) => {
           setKeepScreenOnSetting(on);
-          setKeepScreenOn(on);
+          // Turning it on takes effect in the reader (it keeps the screen on while reading).
+          if (!on) setKeepScreenOn(false);
           setS(loadMobileSettings());
         }}
       />

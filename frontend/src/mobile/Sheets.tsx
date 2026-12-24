@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/useT.ts';
+import { useBackLayer } from './backLayers.ts';
 
 /** A yes/no bottom sheet (used instead of window.confirm). */
 export function ConfirmSheet({
@@ -20,6 +21,7 @@ export function ConfirmSheet({
   onCancel: () => void;
 }) {
   const m = useT();
+  useBackLayer(busy ? () => {} : onCancel);
   return (
     <div className="mtl-sheet__backdrop" onClick={busy ? undefined : onCancel} data-testid="confirm-sheet">
       <div className="mtl-sheet" role="alertdialog" aria-label={title} onClick={(e) => e.stopPropagation()}>
@@ -66,6 +68,7 @@ export function NameSheet({
   const [value, setValue] = useState(initial);
   const [empty, setEmpty] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  useBackLayer(busy ? () => {} : onCancel);
   useEffect(() => {
     const el = input.current;
     if (!el) return;

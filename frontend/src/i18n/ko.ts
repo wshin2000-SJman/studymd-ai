@@ -533,6 +533,8 @@ export const ko = {
   fileDeletedToTrash: '파일을 휴지통으로 옮겼습니다.',
   readerReviewAdd: '다시 볼 노트에 넣기',
   readerReviewRemove: '다시 볼 노트에서 빼기',
+  sheetReviewAdd: '복습 목록에 넣기',
+  sheetReviewRemove: '복습 목록에서 빼기',
   readerReviewFailed: (msg: string) => `다시 볼 노트를 바꾸지 못했어요: ${msg}`,
   mobileReviewTitle: '다시 볼 노트',
   mobileReviewDaysAgo: (n: number) => `${n}일 전에 봤어요`,

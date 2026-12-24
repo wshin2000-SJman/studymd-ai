@@ -222,12 +222,29 @@ function FittedFrame({
   useLayoutEffect(() => {
     const el = boxRef.current;
     if (!el) return;
-    const w = el.clientWidth;
-    const h = el.clientHeight;
-    const s = fitScale(width, w);
-    setBox({ w, h });
-    setFitted(s);
-    setScale(s);
+    let last: { w: number; h: number } | null = null;
+    let fittedAt = 0;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w === 0 || h === 0 || (last && last.w === w && last.h === h)) return;
+      // A new width (first open, phone turned): fit again. Height only (toolbar, keyboard) or a
+      // scrollbar coming and going (a few px): keep the zoom, so the two never chase each other.
+      const refit = !fittedAt || Math.abs(fittedAt - w) > 24;
+      last = { w, h };
+      setBox({ w, h });
+      if (refit) {
+        fittedAt = w;
+        const s = fitScale(width, w);
+        setFitted(s);
+        setScale(s);
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [width]);
 
   const h = box ? box.h : 0;

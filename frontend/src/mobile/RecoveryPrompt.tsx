@@ -13,6 +13,7 @@ import {
   useRecoveryItems,
 } from './noteStore.ts';
 import { ConfirmSheet } from './Sheets.tsx';
+import { useBackLayer } from './backLayers.ts';
 
 function noteNameOf(path: string): string {
   return (path.split('/').pop() || path).replace(/\.md$/i, '');
@@ -35,6 +36,12 @@ export default function RecoveryPrompt({
   const [busy, setBusy] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const item = items[0];
+  // Back = "later" (asked again when the note is opened), not leaving the screen under it.
+  useBackLayer(() => {
+    if (busy || !item) return;
+    postponedDrafts.add(draftKey(item.draft.rootId, item.draft.path));
+    recoveryQueue.finish(item);
+  }, Boolean(item));
   if (!item) return null;
   const { draft } = item;
 

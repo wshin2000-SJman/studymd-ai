@@ -42,16 +42,29 @@ async function boot(): Promise<void> {
   }
   // The session token exists by now (the calls above trade the launch code; if there was no
   // storage, the first API call below does). Any failure (old server, network) = desktop UI.
+  // Never a blank page: no answer within 3 s counts as a failure.
+  const askMobile = async (): Promise<boolean> =>
+    (await Promise.race([
+      getCapabilities(),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('capabilities timeout')), 3000)),
+    ])).mobile === true;
+  // Inside the Android shell (its user agent says MTLAndroid; checked inline so the entry chunk
+  // never imports mobile/) a failure is asked once more, then counts as the phone UI: the
+  // desktop UI has no use there. Anywhere else a failure (old server, network) = desktop UI.
+  const inAndroidShell = navigator.userAgent.includes('MTLAndroid');
   let mobile = false;
   try {
-    // Never a blank page: no answer within 3 s counts as a failure (= desktop UI).
-    mobile =
-      (await Promise.race([
-        getCapabilities(),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('capabilities timeout')), 3000)),
-      ])).mobile === true;
+    mobile = await askMobile();
   } catch {
-    mobile = false;
+    if (inAndroidShell) {
+      try {
+        mobile = await askMobile();
+      } catch {
+        mobile = true;
+      }
+    } else {
+      mobile = false;
+    }
   }
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>

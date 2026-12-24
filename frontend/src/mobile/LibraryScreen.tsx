@@ -19,6 +19,7 @@ import FileActionSheet, { type FileChange, type SheetTarget } from './FileAction
 import NotesFolderBanner, { folderErrorMessage } from './NotesFolderBanner.tsx';
 import ReviewCard from './ReviewCard.tsx';
 import { positionSavesDone } from './readerPos.ts';
+import { readOpenedAt, sortRecents } from './recents.ts';
 import { loadMobileSettings } from './settings.ts';
 import { FORGOTTEN_SHOWN_KEY, pickForgotten } from './forgotten.ts';
 
@@ -118,9 +119,7 @@ export default function LibraryScreen({
   const home = !folder;
   const recents = useMemo(() => {
     if (!data || !home) return [];
-    return Object.entries(data.positions)
-      .sort((a, b) => b[1].opened.localeCompare(a[1].opened))
-      .slice(0, 10);
+    return sortRecents(Object.entries(data.positions), readOpenedAt()).slice(0, 10);
   }, [data, home]);
 
   const forgottenPath = useMemo(() => {

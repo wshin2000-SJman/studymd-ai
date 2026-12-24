@@ -26,6 +26,8 @@ import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
 import ReviewBar from './ReviewBar.tsx';
 import RecoveryPrompt from './RecoveryPrompt.tsx';
 import { phoneJournal, postponedDrafts, readNoteForDraft, recoveryQueue, removeDraft } from './noteStore.ts';
+import { closeTopLayer, useBackLayer } from './backLayers.ts';
+import { rememberOpened } from './recents.ts';
 import './mobile.css';
 
 function screenTitle(s: Screen): string {
@@ -74,13 +76,13 @@ export default function MobileApp() {
     setPendingReview(path);
   }, []);
   const [pdfRateOpen, setPdfRateOpen] = useState<string | null>(null);
-  const pdfRateOpenRef = useRef<string | null>(null);
-  pdfRateOpenRef.current = pdfRateOpen;
 
   const closePdfRate = useCallback(() => {
     setPdfRateOpen(null);
     setPending(null);
   }, [setPending]);
+  // The PDF rating sheet is on top of the screen: back closes it first.
+  useBackLayer(closePdfRate, Boolean(pdfRateOpen && pendingReview === pdfRateOpen));
 
   /** One step back, no questions asked. */
   const popScreen = useCallback((): boolean => {
@@ -97,15 +99,12 @@ export default function MobileApp() {
 
   /** Back button / back gesture. True = handled (also while the edit screen stays to save). */
   const goBack = useCallback((): boolean => {
-    // The PDF rating sheet is on top of the screen: back closes it first.
-    if (pdfRateOpenRef.current) {
-      closePdfRate();
-      return true;
-    }
+    // A sheet or prompt over the screen closes first (newest first), then screens go back.
+    if (closeTopLayer()) return true;
     const top = stackRef.current[stackRef.current.length - 1];
     if (top?.kind === 'edit' && leaveGuardRef.current) return leaveGuardRef.current();
     return popScreen();
-  }, [popScreen, closePdfRate]);
+  }, [popScreen]);
 
   // Lists are drawn again after a file change (the key of the library screen).
   const [libTick, setLibTick] = useState(0);
@@ -156,6 +155,7 @@ export default function MobileApp() {
         return;
       }
       const positions = await getPositions(localToday()).catch(() => ({}) as Record<string, { page: number | null }>);
+      rememberOpened(path);
       if (openPdf(path, positions[path]?.page ?? 0) === 'not-in-shell') setNotice(t().mobilePdfOnPhone);
       // No "viewer opened" signal comes back from the shell: pending is set right after the call
       // and cleared by the next open/close of a PDF.
@@ -166,6 +166,9 @@ export default function MobileApp() {
 
   const go = useCallback(
     (s: Screen) => {
+      // Going anywhere drops a PDF rating that was waiting (a review PDF sets it again below).
+      setPdfRateOpen(null);
+      setPending(null);
       if (s.kind === 'reader' && s.fileKind === 'pdf') {
         void openPdfFile(s.path, s.fromReview);
         return;
@@ -174,7 +177,7 @@ export default function MobileApp() {
       stackRef.current = next;
       setStack(next);
     },
-    [openPdfFile]
+    [openPdfFile, setPending]
   );
 
   /**
@@ -254,6 +257,9 @@ export default function MobileApp() {
           else setPending(null);
         },
         open: (path) => {
+          // A file from outside (share / "open with"): no PDF rating is waiting any more.
+          setPdfRateOpen(null);
+          setPending(null);
           const next: Screen = { kind: 'reader', path, fileKind: fileKindOf(path) };
           const top = stackRef.current[stackRef.current.length - 1];
           // While editing: save first (or keep the text as unsaved text), then open the file.

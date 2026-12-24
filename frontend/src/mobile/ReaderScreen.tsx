@@ -26,6 +26,9 @@ import { loadMobileSettings, type TextSize } from './settings.ts';
 import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
 import ReviewBar from './ReviewBar.tsx';
 import { scrollFraction, scrollTopFor, trackPositionSave } from './readerPos.ts';
+import { useBackLayer } from './backLayers.ts';
+import { setKeepScreenOn } from './bridge.ts';
+import { rememberOpened } from './recents.ts';
 
 const FONT_SIZE: Record<TextSize, string> = { s: '15px', m: '17px', l: '19px', xl: '22px' };
 /** Wait this long after scrolling stops before saving the position. */
@@ -59,6 +62,15 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
   const [sheet, setSheet] = useState<'menu' | 'info' | null>(null);
   const [rating, setRating] = useState(false);
   const linksOn = useLinksFeature();
+  // The info sheet (the ⋯ menu is a FileActionSheet, which takes back itself).
+  useBackLayer(() => setSheet(null), sheet === 'info');
+
+  // "Keep the screen on" is for reading: on while this screen is open, off when it closes.
+  useEffect(() => {
+    if (!settings.keepScreenOn) return;
+    setKeepScreenOn(true);
+    return () => setKeepScreenOn(false);
+  }, [settings.keepScreenOn]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   /** Last known fraction; null until we know it (loaded or scrolled), so a failed load never saves 0. */
@@ -74,6 +86,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
   // Note text and saved position, together.
   useEffect(() => {
     let alive = true;
+    rememberOpened(path);
     getPositions(today)
       .then((all) => {
         if (!alive) return;
@@ -311,6 +324,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
           onChanged={onChanged}
           go={go}
           notify={notify}
+          reviewItem={false}
           extra={
             <>
               {fileKind === 'md' ? (

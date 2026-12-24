@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useT } from '../i18n/useT.ts';
 import { listFolders } from '../api/client.ts';
+import { useBackLayer } from './backLayers.ts';
 
 /** Bottom sheet listing every folder (and the top folder) to move a file into. */
 export default function FolderPicker({
@@ -18,6 +19,7 @@ export default function FolderPicker({
   const m = useT();
   const [folders, setFolders] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  useBackLayer(busy ? () => {} : onCancel);
   useEffect(() => {
     let alive = true;
     listFolders()
