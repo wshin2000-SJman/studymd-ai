@@ -1,0 +1,242 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useT } from '../i18n/useT.ts';
+import {
+  getCapabilities,
+  getErrorStatus,
+  getPositions,
+  listFolders,
+  listNotesInfo,
+  localToday,
+  type Capabilities,
+  type PositionEntry,
+} from '../api/client.ts';
+import type { NoteSummary } from '../types.ts';
+import type { Screen } from './nav.ts';
+import FileRow, { displayName, kindOf } from './FileRow.tsx';
+import FileActionSheet from './FileActionSheet.tsx';
+import NotesFolderBanner, { folderErrorMessage } from './NotesFolderBanner.tsx';
+import { loadMobileSettings } from './settings.ts';
+import { FORGOTTEN_SHOWN_KEY, pickForgotten } from './forgotten.ts';
+
+/** Today's review card slot. Task 12 fills it in; hidden while there is nothing to review. */
+function ReviewCard({ count }: { count: number }) {
+  const m = useT();
+  if (count <= 0) return null;
+  return (
+    <button type="button" className="mtl-card" data-testid="review-card">
+      {m.mobileReviewCard(count)}
+    </button>
+  );
+}
+
+function readShown(): { day: string; path: string } | null {
+  try {
+    const v = JSON.parse(window.localStorage.getItem(FORGOTTEN_SHOWN_KEY) || 'null');
+    return v && typeof v.day === 'string' && typeof v.path === 'string' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+interface Data {
+  notes: NoteSummary[];
+  folders: string[];
+  positions: Record<string, PositionEntry>;
+  caps: Capabilities | null;
+}
+
+function open(file: { path: string; kind?: string }, go: (s: Screen) => void) {
+  go({ kind: 'reader', path: file.path, fileKind: kindOf(file.kind, file.path) });
+}
+
+export default function LibraryScreen({ folder, go }: { folder?: string; go: (s: Screen) => void }) {
+  const m = useT();
+  const [data, setData] = useState<Data | null>(null);
+  const [error, setError] = useState<{ text: string; banner: boolean } | null>(null);
+  const [sheet, setSheet] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const today = localToday();
+
+  const load = useCallback(() => {
+    setError(null);
+    setTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const [list, folders, positions, caps] = await Promise.all([
+          listNotesInfo({ kinds: 'all' }),
+          listFolders().catch(() => [] as string[]),
+          getPositions(today).catch(() => ({}) as Record<string, PositionEntry>),
+          getCapabilities().catch(() => null),
+        ]);
+        if (alive) setData({ notes: list.notes, folders, positions, caps });
+      } catch (err) {
+        if (!alive) return;
+        const banner = getErrorStatus(err) === 503 ? folderErrorMessage(err) : null;
+        setError({ text: banner ?? m.mobileLoadFailed((err as Error).message), banner: banner !== null });
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tick, today]);
+
+  const prefix = folder ? folder + '/' : '';
+  const { subfolders, files } = useMemo(() => {
+    const subs = new Set<string>();
+    const fs: NoteSummary[] = [];
+    if (data) {
+      for (const f of data.folders) {
+        if (f.startsWith(prefix) && f.length > prefix.length) subs.add(f.slice(prefix.length).split('/')[0]);
+      }
+      for (const n of data.notes) {
+        if (!n.path.startsWith(prefix)) continue;
+        const rest = n.path.slice(prefix.length);
+        const i = rest.indexOf('/');
+        if (i >= 0) subs.add(rest.slice(0, i));
+        else fs.push(n);
+      }
+    }
+    const byName = (a: string, b: string) => a.localeCompare(b);
+    return {
+      subfolders: [...subs].sort(byName),
+      files: fs.sort((a, b) => byName(displayName(a.name, a.path, kindOf(a.kind, a.path)), displayName(b.name, b.path, kindOf(b.kind, b.path)))),
+    };
+  }, [data, prefix]);
+
+  const home = !folder;
+  const recents = useMemo(() => {
+    if (!data || !home) return [];
+    return Object.entries(data.positions)
+      .sort((a, b) => b[1].opened.localeCompare(a[1].opened))
+      .slice(0, 10);
+  }, [data, home]);
+
+  const forgottenPath = useMemo(() => {
+    if (!data || !home || !loadMobileSettings().forgottenCard) return null;
+    const p = pickForgotten(data.notes, data.positions, today, readShown());
+    if (p) {
+      try {
+        window.localStorage.setItem(FORGOTTEN_SHOWN_KEY, JSON.stringify({ day: today, path: p }));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return p;
+  }, [data, home, today]);
+  const forgotten = forgottenPath ? data?.notes.find((n) => n.path === forgottenPath) : undefined;
+
+  if (error) {
+    return (
+      <div>
+        {error.banner ? <NotesFolderBanner text={error.text} /> : <p>{error.text}</p>}
+        <button type="button" className="mtl-mobile__btn" onClick={load}>
+          {m.mobileRetry}
+        </button>
+      </div>
+    );
+  }
+  if (!data) return <p>{m.mobileLoading}</p>;
+
+  const noteByPath = new Map(data.notes.map((n) => [n.path, n]));
+  const empty = subfolders.length === 0 && files.length === 0;
+
+  return (
+    <div>
+      {data.caps?.notes_fallback && data.caps.notes_dir ? (
+        <NotesFolderBanner text={m.mobileFallbackBanner(data.caps.notes_dir)} />
+      ) : null}
+      {home ? (
+        <>
+          <button type="button" className="mtl-search" onClick={() => go({ kind: 'search' })} data-testid="search-field">
+            {m.mobileSearchPlaceholder}
+          </button>
+          <ReviewCard count={0} />
+          {forgotten ? (
+            <section className="mtl-card" data-testid="forgotten-card">
+              <h2 className="mtl-h2">{m.mobileForgottenTitle}</h2>
+              <ul className="mtl-list">
+                <FileRow
+                  path={forgotten.path}
+                  title={displayName(forgotten.name, forgotten.path, kindOf(forgotten.kind, forgotten.path))}
+                  kind={kindOf(forgotten.kind, forgotten.path)}
+                  subtitle={m.mobileForgottenHint}
+                  onOpen={() => open(forgotten, go)}
+                  onMore={() => setSheet(forgotten.path)}
+                />
+              </ul>
+            </section>
+          ) : null}
+          {recents.length > 0 ? (
+            <section>
+              <h2 className="mtl-h2">{m.mobileRecent}</h2>
+              <ul className="mtl-list" data-testid="recents">
+                {recents.map(([path, pos]) => {
+                  const n = noteByPath.get(path);
+                  const kind = kindOf(n?.kind, path);
+                  return (
+                    <FileRow
+                      key={path}
+                      path={path}
+                      title={displayName(n?.name ?? '', path, kind)}
+                      kind={kind}
+                      subtitle={pos.opened}
+                      missing={!!pos.missing_since}
+                      onOpen={() => open({ path, kind }, go)}
+                      onMore={() => setSheet(path)}
+                    />
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
+        </>
+      ) : null}
+      {subfolders.length > 0 ? (
+        <section>
+          <h2 className="mtl-h2">{m.mobileFolders}</h2>
+          <ul className="mtl-list" data-testid="folders">
+            {subfolders.map((name) => (
+              <li key={name} className="mtl-row">
+                <button type="button" className="mtl-row__main" onClick={() => go({ kind: 'library', folder: prefix + name })}>
+                  <span className="mtl-row__icon" aria-hidden>
+                    📁
+                  </span>
+                  <span className="mtl-row__text">
+                    <span className="mtl-row__title">{name}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+      {files.length > 0 ? (
+        <section>
+          <h2 className="mtl-h2">{m.mobileFiles}</h2>
+          <ul className="mtl-list" data-testid="files">
+            {files.map((n) => {
+              const kind = kindOf(n.kind, n.path);
+              return (
+                <FileRow
+                  key={n.path}
+                  path={n.path}
+                  title={displayName(n.name, n.path, kind)}
+                  kind={kind}
+                  onOpen={() => open(n, go)}
+                  onMore={() => setSheet(n.path)}
+                />
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
+      {empty ? <p>{home ? m.mobileEmptyLibrary : m.mobileEmptyFolder}</p> : null}
+      {sheet ? <FileActionSheet path={sheet} onClose={() => setSheet(null)} /> : null}
+    </div>
+  );
+}

@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/index.ts';
 import { back, push, ROOT, type Screen } from './nav.ts';
 import { installBridge } from './bridge.ts';
+import LibraryScreen from './LibraryScreen.tsx';
+import SearchScreen from './SearchScreen.tsx';
+import SettingsScreen from './SettingsScreen.tsx';
 import './mobile.css';
 
 function screenTitle(s: Screen): string {
@@ -59,6 +62,12 @@ export default function MobileApp() {
     [goBack]
   );
 
+  const go = useCallback((s: Screen) => {
+    const next = push(stackRef.current, s);
+    stackRef.current = next;
+    setStack(next);
+  }, []);
+
   const top = stack[stack.length - 1] ?? ROOT[0];
   const m = t();
   // Later tasks replace the placeholder body per screen kind.
@@ -72,8 +81,23 @@ export default function MobileApp() {
           </button>
         ) : null}
         <h1 className="mtl-mobile__title">{screenTitle(top)}</h1>
+        {top.kind === 'library' && !top.folder ? (
+          <button type="button" className="mtl-mobile__btn" aria-label={m.mobileSettings} onClick={() => go({ kind: 'settings' })}>
+            ⚙
+          </button>
+        ) : null}
       </header>
-      <main className="mtl-mobile__body">{m.mobilePlaceholder}</main>
+      <main className="mtl-mobile__body">
+        {top.kind === 'library' ? (
+          <LibraryScreen key={top.folder ?? ''} folder={top.folder} go={go} />
+        ) : top.kind === 'search' ? (
+          <SearchScreen go={go} />
+        ) : top.kind === 'settings' ? (
+          <SettingsScreen />
+        ) : (
+          m.mobilePlaceholder
+        )}
+      </main>
     </div>
   );
 }

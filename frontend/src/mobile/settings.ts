@@ -45,3 +45,24 @@ function safeLocal(): Storage | null {
     return null;
   }
 }
+
+function write(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function setTextSize(v: TextSize): void {
+  write(TEXT_SIZE_KEY, v);
+}
+export function setLineSpacing(v: LineSpacing): void {
+  write(LINE_SPACING_KEY, v);
+}
+export function setKeepScreenOnSetting(on: boolean): void {
+  write(KEEP_SCREEN_ON_KEY, on ? '1' : '0');
+}
+export function setForgottenCard(on: boolean): void {
+  write(FORGOTTEN_CARD_KEY, on ? '1' : '0');
+}
