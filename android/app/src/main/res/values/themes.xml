@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Follows the system light/dark setting (DayNight). android:isLightTheme from the parent
+         also tells the WebView which prefers-color-scheme to report. -->
+    <style name="Theme.MTL" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/shell_bg</item>
+        <item name="android:statusBarColor">@color/shell_bg</item>
+        <item name="android:navigationBarColor">@color/shell_bg</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/light_bars</item>
+    </style>
+</resources>

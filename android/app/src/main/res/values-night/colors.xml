@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="shell_bg">#121212</color>
+    <color name="shell_text">#E8EAED</color>
+    <color name="pdf_bg">#303030</color>
+</resources>

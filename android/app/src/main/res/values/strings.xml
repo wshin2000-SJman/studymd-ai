@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- English is the default; Korean is in values-ko. -->
+<resources>
+    <string name="app_name" translatable="false">My Tiny Library</string>
+    <string name="loading">Opening…</string>
+    <string name="start_failed">The library could not open.\n%1$s</string>
+    <string name="retry">Try again</string>
+    <string name="perm_title">All files access</string>
+    <string name="perm_body">To keep your notes in Documents/MyTinyLibrary, where the Files app and a USB cable can see them, the app needs \"All files access\". It only uses that folder.\n\nWithout it, your notes are kept in the app\'s own folder.</string>
+    <string name="perm_open_settings">Open settings</string>
+    <string name="perm_allow">Allow</string>
+    <string name="perm_later">Later</string>
+    <string name="file_cant_open">This file can\'t be opened</string>
+    <string name="import_failed">The file could not be added: %1$s</string>
+    <string name="no_app_for_link">No app can open this link</string>
+    <string name="pdf_close">Close</string>
+    <string name="pdf_go_to_page">Go to page</string>
+    <string name="pdf_page_hint">Page (1–%1$d)</string>
+    <string name="pdf_go">Go</string>
+    <string name="cancel">Cancel</string>
+    <string name="pdf_page_of" translatable="false">%1$d / %2$d</string>
+</resources>
