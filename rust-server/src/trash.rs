@@ -296,6 +296,20 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
         );
     }
     let folder = kind == "folder";
+    // A pdf trashed on the phone can't come back as a note on a build that has no pdf files
+    // (it would become `d.pdf.md`): leave it in the trash.
+    if !folder {
+        let recorded_name = meta.as_ref().map(|m| m.path.as_str()).unwrap_or(id);
+        if recorded_name.to_lowercase().ends_with(".pdf") && FileKind::from_name(recorded_name).is_none() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                crate::tr!(
+                    "이 버전에서는 PDF 파일을 되살릴 수 없습니다. 휴대폰 앱에서 되살리거나 노트 폴더 안 .trash 폴더에서 직접 꺼내 주세요.",
+                    "This version can't restore PDF files. Restore it in the phone app or take it out of the .trash folder inside your notes folder yourself."
+                ),
+            );
+        }
+    }
     // The recorded path first; the top folder by name if that path can't be used (invalid,
     // or a parent folder is now a file).
     let recorded = meta.as_ref().map(|m| m.path.clone());
@@ -351,6 +365,7 @@ pub(crate) fn restore_at(root: &Path, id: &str) -> Response {
                         "restored": true,
                         "path": path,
                         "kind": kind,
+                        "file_kind": if folder { "folder" } else { FileKind::from_name(&path).filter(|k| *k != FileKind::Md).map_or("md", FileKind::as_str) },
                         "renamed": n > 0 || (recorded.is_some() && Some(wanted) != recorded.as_ref()),
                     }))
                     .into_response();

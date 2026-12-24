@@ -635,7 +635,9 @@ fn resolve_file_path_as(path: &str, root: &Path, names: Names) -> Result<(PathBu
     let kind = match FileKind::from_name(last) {
         Some(k @ (FileKind::Html | FileKind::Pdf)) => k,
         _ => {
-            if !last.to_lowercase().ends_with(".md") {
+            // `.markdown` files are listed with `kinds=all`: they open under their own name.
+            let l = last.to_lowercase();
+            if !l.ends_with(".md") && !l.ends_with(".markdown") {
                 last.push_str(".md");
             }
             FileKind::Md
@@ -1021,14 +1023,18 @@ fn search_at(root: &Path, q: &str, all: bool) -> Vec<SearchMatch> {
 
 /// Up to 140 characters of `text` around the first match of `q_lower`.
 fn html_snippet(text: &str, q_lower: &str) -> Option<String> {
+    let lowered = text.to_lowercase();
+    if !lowered.contains(q_lower) {
+        return None;
+    }
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
+    let lower: Vec<char> = lowered.chars().collect();
     let needle: Vec<char> = q_lower.chars().collect();
     // `to_lowercase` can change a text's length (rare scripts): then show the start.
     let pos = if lower.len() == chars.len() {
         lower.windows(needle.len()).position(|w| w == needle.as_slice())?
     } else {
-        text.to_lowercase().contains(q_lower).then_some(0)?
+        0
     };
     let start = pos.saturating_sub(40);
     Some(chars[start..].iter().take(140).collect())
@@ -1105,7 +1111,8 @@ fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let decoded = rest[1..].find(';').filter(|&e| e <= 10).and_then(|e| {
+        // The ";" must come within a few bytes (never scan the whole rest: that is quadratic).
+        let decoded = rest.as_bytes()[1..].iter().take(11).position(|&b| b == b';').and_then(|e| {
             let name = &rest[1..1 + e];
             let ch = match name {
                 "amp" => Some('&'),
@@ -1114,11 +1121,15 @@ fn decode_entities(s: &str) -> String {
                 "quot" => Some('"'),
                 "apos" => Some('\''),
                 "nbsp" => Some(' '),
-                _ => name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
-                    Some(h) => u32::from_str_radix(h, 16).ok(),
-                    None => n.parse::<u32>().ok(),
-                })
-                .and_then(char::from_u32),
+                _ => name
+                    .strip_prefix('#')
+                    .and_then(|n| match n.strip_prefix(['x', 'X']) {
+                        Some(h) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) => u32::from_str_radix(h, 16).ok(),
+                        None if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => n.parse::<u32>().ok(),
+                        _ => None,
+                    })
+                    .and_then(char::from_u32)
+                    .map(|c| if c.is_control() && !matches!(c, '\t' | '\n') { '\u{fffd}' } else { c }),
             }?;
             Some((ch, e + 2))
         });
@@ -3188,6 +3199,7 @@ mod tests {
         let (st, body) = parts(crate::trash::restore_at(r.p(), &items[0].id)).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["path"], "sub/p.html");
+        assert_eq!(body["file_kind"], "html");
         assert!(r.p().join("sub/p.html").is_file());
         // A taken name gets "(restored)" before the extension.
         let _ = delete_note_at(r.p(), "sub/p.html".into());
@@ -3221,5 +3233,43 @@ mod tests {
         fs::write(r.p().join("p.html"), "<p>x</p>").unwrap();
         assert_eq!(parts(read_note_at(r.p(), "p.html".into())).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(parts(read_note_meta_at(r.p(), "p.html".into())).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn entities_are_linear_and_strict() {
+        let t = std::time::Instant::now();
+        let big = "&".repeat(1 << 20);
+        assert_eq!(html_visible_text(&big).len(), 1 << 20);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(html_visible_text("a&#+65;b&#x+41;c&#0;d&#1;e&#65;"), "a&#+65;b&#x+41;c\u{fffd}d\u{fffd}eA");
+        assert_eq!(html_visible_text("a&#9;b&amp;"), "a b&");
+    }
+
+    #[tokio::test]
+    async fn markdown_extension_files_open_rename_and_delete() {
+        let r = Root::new();
+        fs::write(r.p().join("f.markdown"), "# hi").unwrap();
+        let (st, body) = parts(read_note_at(r.p(), "f.markdown".into())).await;
+        assert_eq!((st, body["content"].as_str()), (StatusCode::OK, Some("# hi")));
+        assert_eq!(parts(rename_note_at(r.p(), "f.markdown", "g".into())).await.0, StatusCode::OK);
+        assert!(r.p().join("g.md").is_file() && !r.p().join("f.markdown").exists());
+        fs::write(r.p().join("h.markdown"), "x").unwrap();
+        assert_eq!(parts(delete_note_at(r.p(), "h.markdown".into())).await.0, StatusCode::OK);
+        assert!(!r.p().join("h.markdown").exists());
+        // A plain name still gets `.md`.
+        assert_eq!(resolve_existing_file_path("n", r.p()).unwrap().0, r.p().join("n.md"));
+    }
+
+    #[cfg(not(feature = "mobile"))]
+    #[tokio::test]
+    async fn a_pdf_from_the_phone_is_not_restored_as_a_note_here() {
+        let r = Root::new();
+        fs::create_dir_all(r.p().join(".trash")).unwrap();
+        fs::write(r.p().join(".trash/20261224-101500-d.pdf"), b"%PDF").unwrap();
+        crate::trash::record(&r.p().join(".trash"), "20261224-101500-d.pdf", "d.pdf", false).unwrap();
+        let (st, _) = parts(crate::trash::restore_at(r.p(), "20261224-101500-d.pdf")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(r.p().join(".trash/20261224-101500-d.pdf").is_file());
+        assert!(!r.p().join("d.pdf.md").exists() && !r.p().join("d.pdf").exists());
     }
 }
