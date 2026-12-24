@@ -1,31 +1,25 @@
 package com.mytinylibrary.app
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import junit.framework.TestCase
 import java.io.File
 import java.nio.file.Files
 
-class StorageTest {
+/** Pure JVM logic, run on the emulator by the platform JUnit 3 runner (no extra libraries). */
+class StorageTest : TestCase() {
     private val ext = File("/storage/emulated/0/Android/data/com.mytinylibrary.app/files")
     private val docs = File("/storage/emulated/0/Documents")
 
-    @Test
-    fun grantedUsesDocuments() {
+    fun testGrantedUsesDocuments() {
         assertEquals(File(docs, "MyTinyLibrary") to false, Storage.notesDir(true, ext, docs))
     }
 
-    @Test
-    fun refusedUsesTheAppFolderAndSaysSo() {
+    fun testRefusedUsesTheAppFolderAndSaysSo() {
         val (dir, fallback) = Storage.notesDir(false, ext, docs)
         assertEquals(File(ext, "MyTinyLibrary"), dir)
         assertTrue(fallback)
     }
 
-    @Test
-    fun dataDirIsPrivateAndApart() {
+    fun testDataDirIsPrivateAndApart() {
         val files = File("/data/user/0/com.mytinylibrary.app/files")
         val data = Storage.dataDir(files)
         assertEquals(File(files, "data"), data)
@@ -36,8 +30,7 @@ class StorageTest {
         assertFalse(Storage.nests(File("/a/data"), File("/a/data2")))
     }
 
-    @Test
-    fun prepareMakesTheFolder() {
+    fun testPrepareMakesTheFolder() {
         val tmp = Files.createTempDirectory("mtl-storage").toFile()
         try {
             val dir = File(tmp, "x/MyTinyLibrary")
@@ -51,8 +44,7 @@ class StorageTest {
         }
     }
 
-    @Test
-    fun pdfPathMustStayInsideTheLibrary() {
+    fun testPdfPathMustStayInsideTheLibrary() {
         val tmp = Files.createTempDirectory("mtl-pdf").toFile()
         try {
             val root = File(tmp, "lib").apply { mkdirs() }
@@ -78,16 +70,14 @@ class StorageTest {
         }
     }
 
-    @Test
-    fun wantedNameKeepsKnownExtensions() {
+    fun testWantedNameKeepsKnownExtensions() {
         assertEquals("notes.md", Storage.wantedName("notes.md", "application/octet-stream"))
         assertEquals("Paper.PDF", Storage.wantedName("Paper.PDF", null))
         assertEquals("page.htm", Storage.wantedName("dir/page.htm", "text/html"))
         assertEquals("x.html", Storage.wantedName("..\\x.html", null))
     }
 
-    @Test
-    fun wantedNameAddsAnExtensionFromTheType() {
+    fun testWantedNameAddsAnExtensionFromTheType() {
         assertEquals("1234.pdf", Storage.wantedName("1234", "application/pdf"))
         assertEquals("doc.md", Storage.wantedName("doc", "text/markdown; charset=utf-8"))
         assertEquals("doc.html", Storage.wantedName("doc", "text/html"))

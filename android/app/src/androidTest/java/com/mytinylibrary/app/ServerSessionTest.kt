@@ -1,12 +1,10 @@
 package com.mytinylibrary.app
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertThrows
-import org.junit.Test
+import junit.framework.TestCase
 
-class ServerSessionTest {
-    @Test
-    fun firstOpenStartsTheServer() {
+/** Pure JVM logic, run on the emulator by the platform JUnit 3 runner (no extra libraries). */
+class ServerSessionTest : TestCase() {
+    fun testFirstOpenStartsTheServer() {
         val s = ServerSession()
         var starts = 0
         val url = s.urlForOpen(start = { starts++; """{"port":4242,"code":"c1"}""" }, newCode = { "unused" })
@@ -15,8 +13,7 @@ class ServerSessionTest {
         assertEquals(4242, s.port)
     }
 
-    @Test
-    fun laterOpensOnlyAskForAFreshCode() {
+    fun testLaterOpensOnlyAskForAFreshCode() {
         val s = ServerSession()
         var starts = 0
         s.urlForOpen(start = { starts++; """{"port":4242,"code":"c1"}""" }, newCode = { "x" })
@@ -25,8 +22,7 @@ class ServerSessionTest {
         assertEquals(1, starts)
     }
 
-    @Test
-    fun reopenAfterRestartUsesFreshCode() {
+    fun testReopenAfterRestartUsesFreshCode() {
         // Process 1 opened the page with code c1, then the process died.
         val first = ServerSession()
         first.urlForOpen(start = { """{"port":4242,"code":"c1"}""" }, newCode = { "" })
@@ -42,8 +38,7 @@ class ServerSessionTest {
         assertEquals("http://127.0.0.1:5151/?launch=c9", url)
     }
 
-    @Test
-    fun emptyCodeFallsBackToStart() {
+    fun testEmptyCodeFallsBackToStart() {
         val s = ServerSession()
         s.urlForOpen(start = { """{"port":4242,"code":"c1"}""" }, newCode = { "" })
         var starts = 0
@@ -52,22 +47,27 @@ class ServerSessionTest {
         assertEquals("http://127.0.0.1:4242/?launch=c3", url)
     }
 
-    @Test
-    fun startErrorsBecomeStartFailed() {
+    fun testStartErrorsBecomeStartFailed() {
         val s = ServerSession()
-        val e = assertThrows(StartFailed::class.java) {
-            s.urlForOpen(start = { """{"error":"the notes folder is a system folder"}""" }, newCode = { "" })
-        }
+        val e = startFails(s) { """{"error":"the notes folder is a system folder"}""" }
         assertEquals("the notes folder is a system folder", e.message)
         assertEquals(0, s.port)
-        assertThrows(StartFailed::class.java) { s.urlForOpen(start = { null }, newCode = { "" }) }
-        assertThrows(StartFailed::class.java) { s.urlForOpen(start = { "garbage" }, newCode = { "" }) }
-        assertThrows(StartFailed::class.java) { s.urlForOpen(start = { """{"port":0,"code":"a"}""" }, newCode = { "" }) }
-        assertThrows(StartFailed::class.java) { s.urlForOpen(start = { """{"port":4242,"code":""}""" }, newCode = { "" }) }
+        startFails(s) { null }
+        startFails(s) { "garbage" }
+        startFails(s) { """{"port":0,"code":"a"}""" }
+        startFails(s) { """{"port":4242,"code":""}""" }
     }
 
-    @Test
-    fun codeIsUrlEncoded() {
+    fun testCodeIsUrlEncoded() {
         assertEquals("http://127.0.0.1:1/?launch=a%2Bb%26c", ServerSession.launchUrl(1, "a+b&c"))
+    }
+
+    private fun startFails(s: ServerSession, start: () -> String?): StartFailed {
+        try {
+            s.urlForOpen(start = start, newCode = { "" })
+        } catch (e: StartFailed) {
+            return e
+        }
+        throw AssertionError("expected StartFailed")
     }
 }

@@ -1,11 +1,9 @@
 package com.mytinylibrary.app
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import junit.framework.TestCase
 
-class ShellUrlsTest {
+/** Pure JVM logic, run on the emulator by the platform JUnit 3 runner (no extra libraries). */
+class ShellUrlsTest : TestCase() {
     private val port = 41234
     private val origin = "http://127.0.0.1:$port"
     private val ticket = "0123456789abcdef0123456789abcdef"
@@ -13,14 +11,12 @@ class ShellUrlsTest {
     private fun main(url: String) = ShellUrls.classify(url, true, port)
     private fun frame(url: String) = ShellUrls.classify(url, false, port)
 
-    @Test
-    fun ourOriginIsInApp() {
+    fun testOurOriginIsInApp() {
         assertEquals(Action.InApp, main("$origin/?launch=abc"))
         assertEquals(Action.InApp, main("$origin/relaunch"))
     }
 
-    @Test
-    fun anotherPortOrHostIsExternal() {
+    fun testAnotherPortOrHostIsExternal() {
         assertEquals(Action.External("http://127.0.0.1:9999/"), main("http://127.0.0.1:9999/"))
         assertEquals(Action.External("http://localhost:$port/"), main("http://localhost:$port/"))
         assertEquals(Action.External("https://127.0.0.1:$port/"), main("https://127.0.0.1:$port/"))
@@ -28,14 +24,12 @@ class ShellUrlsTest {
         assertEquals(Action.External("http://127.0.0.1:$port@evil.example/"), main("http://127.0.0.1:$port@evil.example/"))
     }
 
-    @Test
-    fun webLinksAreExternal() {
+    fun testWebLinksAreExternal() {
         assertEquals(Action.External("https://example.com"), main("https://example.com"))
         assertEquals(Action.External("http://example.com/a?b=c"), main("http://example.com/a?b=c"))
     }
 
-    @Test
-    fun otherSchemesAreBlocked() {
+    fun testOtherSchemesAreBlocked() {
         assertEquals(Action.Block, main("javascript:alert(1)"))
         assertEquals(Action.Block, main("intent://scan/#Intent;scheme=zxing;end"))
         assertEquals(Action.Block, main("file:///data/data/com.mytinylibrary.app/files/data/settings.json"))
@@ -44,8 +38,7 @@ class ShellUrlsTest {
         assertEquals(Action.Block, main("not a url"))
     }
 
-    @Test
-    fun pdfCommandInMainFrame() {
+    fun testPdfCommandInMainFrame() {
         assertEquals(Action.Pdf("받은 파일/a b.pdf", 3), main("mtl://pdf?path=%EB%B0%9B%EC%9D%80%20%ED%8C%8C%EC%9D%BC%2Fa%20b.pdf&page=3"))
         assertEquals(Action.Pdf("a+b.pdf", 0), main("mtl://pdf?path=a%2Bb.pdf"))
         assertEquals(Action.Pdf("x.pdf", 0), main("mtl://pdf?path=x.pdf&page=-2"))
@@ -53,13 +46,11 @@ class ShellUrlsTest {
         assertEquals(Action.Block, main("mtl://pdf?path=%E0%A4%A"))
     }
 
-    @Test
-    fun subframePdfIsBlocked() {
+    fun testSubframePdfIsBlocked() {
         assertEquals(Action.Block, frame("mtl://pdf?path=x.pdf"))
     }
 
-    @Test
-    fun keepScreenOn() {
+    fun testKeepScreenOn() {
         assertEquals(Action.KeepScreenOn(true), main("mtl://keep-screen-on?on=1"))
         assertEquals(Action.KeepScreenOn(false), main("mtl://keep-screen-on?on=0"))
         assertEquals(Action.Block, main("mtl://keep-screen-on?on=yes"))
@@ -67,8 +58,7 @@ class ShellUrlsTest {
         assertEquals(Action.Block, main("mtl://other?x=1"))
     }
 
-    @Test
-    fun subframeOnlyForTheHtmlViewer() {
+    fun testSubframeOnlyForTheHtmlViewer() {
         assertEquals(Action.InApp, frame("$origin/view/$ticket/x.html"))
         assertEquals(Action.InApp, frame("$origin/view/$ticket/%ED%95%9C.html"))
         assertEquals(Action.Block, frame("$origin/api/notes"))
@@ -80,14 +70,12 @@ class ShellUrlsTest {
         assertEquals(Action.Block, frame("javascript:alert(1)"))
     }
 
-    @Test
-    fun noPortMeansNothingIsOurs() {
+    fun testNoPortMeansNothingIsOurs() {
         assertEquals(Action.External("$origin/"), ShellUrls.classify("$origin/", true, 0))
         assertFalse(ShellUrls.allowRequest("$origin/", 0))
     }
 
-    @Test
-    fun requestsStayOnOurOrigin() {
+    fun testRequestsStayOnOurOrigin() {
         assertTrue(ShellUrls.allowRequest("$origin/assets/index.js", port))
         assertTrue(ShellUrls.allowRequest("$origin/api/notes?kinds=all", port))
         assertTrue(ShellUrls.allowRequest("data:image/png;base64,AAAA", port))

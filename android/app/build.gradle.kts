@@ -56,9 +56,5 @@ android {
     }
 }
 
-dependencies {
-    // Nothing beyond the Kotlin stdlib that AGP's built-in Kotlin adds by itself.
-    // JVM unit tests (src/test) need JUnit 4, which is NOT on the approved list yet
-    // (docs/security/2026-12-24-android-reader-deps.md). Waiting for approval:
-    // testImplementation("junit:junit:4.13.2")
-}
+// No dependencies: only the Kotlin stdlib that AGP's built-in Kotlin adds by itself. All tests
+// (pure-logic and smoke) are in src/androidTest on the platform JUnit 3 runner, so no JUnit jar.
