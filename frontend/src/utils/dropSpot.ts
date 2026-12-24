@@ -302,6 +302,12 @@ export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
   return diffChange(md, joinSegs(out, nl));
 }
 
+/** Changes that remove all marker lines and put one marker line at the very top of the note
+ *  (offset 0), followed by the note's line break. */
+export function placeDropSpotAtTopChanges(md: string): TextChange[] {
+  return diffChange(md, `${DROP_SPOT_MARK}${eol(md)}${stripDropSpots(md)}`);
+}
+
 /** Changes that remove every marker line outside fences. */
 export function removeDropSpotChanges(md: string): TextChange[] {
   return diffChange(md, stripDropSpots(md));

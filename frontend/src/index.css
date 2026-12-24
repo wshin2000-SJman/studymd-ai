@@ -316,6 +316,31 @@
 .mtl-drop-spot__remove:focus-visible {
   opacity: 1;
 }
+.mtl-drop-spot__face {
+  cursor: grab;
+  touch-action: none;
+}
+/* No marker line yet: the pin waits at the end of the note, a little fainter. */
+.mtl-drop-spot--virtual {
+  opacity: 0.7;
+}
+.mtl-drop-spot--virtual:hover {
+  opacity: 1;
+}
+/* While the pin is dragged: the line it would land under. */
+.mtl-drop-spot-indicator {
+  position: fixed;
+  z-index: 60;
+  height: 2px;
+  pointer-events: none;
+  background: rgb(var(--c-accent-400));
+  box-shadow: 0 0 0 1px rgb(var(--c-accent-400) / 0.3);
+}
+body.mtl-drop-spot-dragging,
+body.mtl-drop-spot-dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}
 
 /* Clip part ("부분 스크랩") — picking line blocks in an AI answer. */
 .mtl-clip-guide {

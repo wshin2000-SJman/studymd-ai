@@ -6,6 +6,7 @@ import {
   findDropSpot,
   hasDropSpot,
   insertAtDropSpot,
+  placeDropSpotAtTopChanges,
   placeDropSpotChanges,
   removeDropSpotChanges,
   stripDropSpots,
@@ -293,4 +294,28 @@ test('insertAtDropSpot: a cut-off code answer does not swallow the note below', 
 test('tidySnippet: a snippet starting on a nested item keeps its levels', () => {
   assert.equal(tidySnippet('\n    - a1\n    - a2\n- B\n'), '- a1\n- a2\n- B');
   assert.equal(tidySnippet('  - a1\n    - deep'), '- a1\n  - deep');
+});
+
+test('placeDropSpotAtTopChanges: marker line at the very top', () => {
+  const md = 'a\n\nb\n';
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\na\n\nb\n`);
+});
+
+test('placeDropSpotAtTopChanges: an existing marker moves to the top', () => {
+  const md = `a\n${M}\nb`;
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\na\nb`);
+});
+
+test('placeDropSpotAtTopChanges: CRLF note gets a CRLF marker line', () => {
+  const md = 'a\r\nb\r\n';
+  assert.equal(applyChanges(md, placeDropSpotAtTopChanges(md)), `${M}\r\na\r\nb\r\n`);
+});
+
+test('placeDropSpotAtTopChanges: already at the top changes nothing', () => {
+  assert.deepEqual(placeDropSpotAtTopChanges(`${M}\na`), []);
+});
+
+test('placeDropSpotChanges: CRLF note keeps every other line byte-identical', () => {
+  const md = 'a\r\n\r\nb\r\n';
+  assert.equal(applyChanges(md, placeDropSpotChanges(md, 0)), `a\r\n${M}\r\n\r\nb\r\n`);
 });
