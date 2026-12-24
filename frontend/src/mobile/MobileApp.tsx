@@ -23,6 +23,7 @@ import EditScreen from './EditScreen.tsx';
 import TrashScreen from './TrashScreen.tsx';
 import HistoryScreen from './HistoryScreen.tsx';
 import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
+import ReviewBar from './ReviewBar.tsx';
 import RecoveryPrompt from './RecoveryPrompt.tsx';
 import { phoneJournal, postponedDrafts, readNoteForDraft, recoveryQueue, removeDraft } from './noteStore.ts';
 import './mobile.css';
@@ -126,20 +127,33 @@ export default function MobileApp() {
     };
   }, []);
 
-  /** PDFs open in the shell's own viewer at the page they were left on; no reader screen. */
-  const openPdfFile = useCallback(async (path: string) => {
-    if (!inShell()) {
-      setNotice(t().mobilePdfOnPhone);
-      return;
-    }
-    const positions = await getPositions(localToday()).catch(() => ({}) as Record<string, { page: number | null }>);
-    if (openPdf(path, positions[path]?.page ?? 0) === 'not-in-shell') setNotice(t().mobilePdfOnPhone);
+  /** A due PDF handed to the shell from the review card: rated when its viewer closes. */
+  const [pendingReview, setPendingReview] = useState<string | null>(null);
+  const pendingReviewRef = useRef<string | null>(null);
+  const setPending = useCallback((path: string | null) => {
+    pendingReviewRef.current = path;
+    setPendingReview(path);
   }, []);
+  const [pdfRateOpen, setPdfRateOpen] = useState<string | null>(null);
+
+  /** PDFs open in the shell's own viewer at the page they were left on; no reader screen. */
+  const openPdfFile = useCallback(
+    async (path: string, fromReview?: boolean) => {
+      if (!inShell()) {
+        setNotice(t().mobilePdfOnPhone);
+        return;
+      }
+      const positions = await getPositions(localToday()).catch(() => ({}) as Record<string, { page: number | null }>);
+      if (openPdf(path, positions[path]?.page ?? 0) === 'not-in-shell') setNotice(t().mobilePdfOnPhone);
+      else setPending(fromReview ? path : null);
+    },
+    [setPending]
+  );
 
   const go = useCallback(
     (s: Screen) => {
       if (s.kind === 'reader' && s.fileKind === 'pdf') {
-        void openPdfFile(s.path);
+        void openPdfFile(s.path, s.fromReview);
         return;
       }
       const next = push(stackRef.current, s);
@@ -150,16 +164,16 @@ export default function MobileApp() {
   );
 
   /**
-   * A rating from the review bar: saved, then the next due item opens in place of this one, or
-   * the library when none is left. A file that is gone (409) is noted and skipped.
+   * A rating from the review bar (reader, or the sheet after a PDF closed): saved, then the next
+   * due item opens (a PDF goes to the shell again), or the library shows when none is left. A
+   * file that is gone (409) is noted and skipped.
    */
-  const rateCurrent = useCallback(
-    async (rating: ReviewRating): Promise<void> => {
+  const rateReviewOf = useCallback(
+    async (path: string, rating: ReviewRating, fromPdf: boolean): Promise<void> => {
       const cur = stackRef.current[stackRef.current.length - 1];
-      if (cur?.kind !== 'reader') return;
       const today = localToday();
       try {
-        await rateReview(cur.path, rating, today);
+        await rateReview(path, rating, today);
       } catch (err) {
         const status = getErrorStatus(err);
         if (status === 409) setNotice(t().reviewFileGone);
@@ -169,22 +183,38 @@ export default function MobileApp() {
           return;
         }
       }
+      if (fromPdf) {
+        setPdfRateOpen(null);
+        setPending(null);
+      }
       let next: { path: string; kind: string } | undefined;
       try {
-        next = (await getReview(today)).due.find((i) => i.path !== cur.path && i.kind !== 'pdf');
+        next = (await getReview(today)).due.find((i) => i.path !== path);
       } catch {
         next = undefined;
       }
       if (stackRef.current[stackRef.current.length - 1] !== cur) return; // the user went elsewhere meanwhile
-      if (next) {
-        setStackNow(replaceTop(stackRef.current, { kind: 'reader', path: next.path, fileKind: fileKindOf(next.path), fromReview: true }));
-      } else {
+      const nextKind = next ? fileKindOf(next.path) : null;
+      if (next && nextKind && nextKind !== 'pdf') {
+        const screen: Screen = { kind: 'reader', path: next.path, fileKind: nextKind, fromReview: true };
+        setStackNow(fromPdf ? push(stackRef.current, screen) : replaceTop(stackRef.current, screen));
+        return;
+      }
+      if (!fromPdf) {
         const r = back(stackRef.current);
         setStackNow(r.handled ? r.stack : ROOT);
-        setLibTick((n) => n + 1);
       }
+      setLibTick((n) => n + 1);
+      if (next) void openPdfFile(next.path, true);
     },
-    [setStackNow]
+    [setStackNow, setPending, openPdfFile]
+  );
+  const rateCurrent = useCallback(
+    async (rating: ReviewRating): Promise<void> => {
+      const cur = stackRef.current[stackRef.current.length - 1];
+      if (cur?.kind === 'reader') await rateReviewOf(cur.path, rating, false);
+    },
+    [rateReviewOf]
   );
 
   /** The edit screen leaves (its text is safe), then `next` opens if given. */
@@ -200,6 +230,11 @@ export default function MobileApp() {
     () =>
       installBridge({
         back: goBack,
+        pdfClosed: (p) => {
+          // Only the PDF handed over from the review card gets the rating sheet.
+          if (pendingReviewRef.current === p.path) setPdfRateOpen(p.path);
+          else setPending(null);
+        },
         open: (path) => {
           const next: Screen = { kind: 'reader', path, fileKind: fileKindOf(path) };
           const top = stackRef.current[stackRef.current.length - 1];
@@ -208,7 +243,7 @@ export default function MobileApp() {
           else go(next);
         },
       }),
-    [goBack, go]
+    [goBack, go, setPending]
   );
 
   // Saves, renames and deletes that couldn't keep an earlier version say so once per run.
@@ -321,6 +356,24 @@ export default function MobileApp() {
         />
       ) : null}
       {recovery}
+      {pdfRateOpen && pendingReview === pdfRateOpen ? (
+        <div className="mtl-sheet__backdrop" data-testid="pdf-review-sheet">
+          <div className="mtl-sheet" role="dialog" aria-label={m.reviewBarLabel} onClick={(e) => e.stopPropagation()}>
+            <p className="mtl-sheet__title">{pdfRateOpen.split('/').pop()}</p>
+            <ReviewBar busy={false} onRate={(r) => void rateReviewOf(pdfRateOpen, r, true)} />
+            <button
+              type="button"
+              className="mtl-mobile__btn mtl-mobile__btn--wide"
+              onClick={() => {
+                setPdfRateOpen(null);
+                setPending(null);
+              }}
+            >
+              {m.mobileClose}
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

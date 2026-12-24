@@ -25,7 +25,8 @@ interface Props {
   subtitle?: string;
   /** Greyed and not tappable. */
   missing?: boolean;
-  onOpen: () => void;
+  /** Not needed for a missing row. */
+  onOpen?: () => void;
   onMore?: () => void;
 }
 
@@ -68,7 +69,7 @@ export default function FileRow({ path, title, kind, subtitle, missing, onOpen, 
             longPressed.current = false;
             return;
           }
-          onOpen();
+          onOpen?.();
         }}
       >
         <span className="mtl-row__icon" aria-hidden>

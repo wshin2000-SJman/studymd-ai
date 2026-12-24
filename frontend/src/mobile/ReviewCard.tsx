@@ -40,7 +40,7 @@ export default function ReviewCard({
         {missing.map((i) => {
           const kind = kindOf(i.kind, i.path);
           return (
-            <FileRow key={i.path} path={i.path} title={displayName('', i.path, kind)} kind={kind} missing onOpen={() => {}} />
+            <FileRow key={i.path} path={i.path} title={displayName('', i.path, kind)} kind={kind} missing />
           );
         })}
       </ul>

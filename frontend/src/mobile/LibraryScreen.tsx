@@ -165,8 +165,8 @@ export default function LibraryScreen({
             notes={noteByPath}
             onOpen={(i) => {
               const k = kindOf(i.kind, i.path);
-              // PDFs go to the shell's viewer (no rating bar there).
-              go({ kind: 'reader', path: i.path, fileKind: k, fromReview: k !== 'pdf' });
+              // A PDF goes to the shell's viewer; the rating sheet comes when it closes.
+              go({ kind: 'reader', path: i.path, fileKind: k, fromReview: true });
             }}
           />
           {forgotten ? (

@@ -49,7 +49,7 @@ DAY5 = "2026-03-14"
 
 def seed():
     write_bytes("crlf.md", BOM_CRLF)
-    for name in ("star-a", "star-b", "ren", "gone", "vanish"):
+    for name in ("star-a", "star-b", "star-c", "ren", "gone", "vanish"):
         write(f"{name}.md", f"# {name}\n\ntext of {name}\n")
     write("page.html", HTML)
     write_bytes("pic.png", PNG)
@@ -254,7 +254,7 @@ def main():
 
         set_day(DAY1)
         assert page.evaluate("new Date().getDate()") == 10
-        for name in ("star-a", "star-b", "vanish", "gone"):
+        for name in ("star-a", "star-b", "star-c", "vanish", "gone"):
             star(f"{name}.md")
         assert card().count() == 0, "review card visible with nothing due"
 
@@ -264,19 +264,19 @@ def main():
         os.remove(path("gone.md"))
         set_day(DAY2)
         card().wait_for(timeout=8000)
-        pump(lambda: due_rows().count() == 3, 5, "three due rows")
+        pump(lambda: due_rows().count() == 4, 5, "four due rows")
         assert due_rows().first.locator(".mtl-row__sub").inner_text() == "1일 전에 봤어요"
         gone = card().locator('li[data-path="gone.md"]')
         assert gone.count() == 1 and gone.get_attribute("data-missing") == "1", "missing entry not shown greyed"
         assert "파일을 찾을 수 없음" in gone.inner_text()
         assert gone.locator(".mtl-row__main").is_disabled(), "missing entry is tappable"
         assert not small_targets(), f"small targets with the review card: {small_targets()}"
-        ok("review card lists 3 due items (1일 전에 봤어요) and a greyed, untappable missing one")
+        ok("review card lists 4 due items (1일 전에 봤어요) and a greyed, untappable missing one")
 
         seen = []
         saw_gone_notice = False
         due_rows().first.locator(".mtl-row__main").click()
-        for _ in range(6):
+        for _ in range(8):
             page.wait_for_selector('[data-testid="reader"]')
             bar = page.locator('[data-testid="review-bar"]')
             bar.wait_for(timeout=5000)
@@ -295,21 +295,26 @@ def main():
                 saw_gone_notice = True
             elif title == "star-a.md":
                 bar.locator('[data-rating="remember"]').click()
+            elif title == "star-b.md":
+                bar.locator('[data-rating="fuzzy"]').click()
             else:
                 bar.locator('[data-rating="know"]').click()
             page.wait_for_timeout(600)
             if on_library():
                 break
         assert on_library(), f"still in the reader after {seen}"
-        assert sorted(seen) == ["star-a.md", "star-b.md", "vanish.md"], seen
+        assert sorted(seen) == ["star-a.md", "star-b.md", "star-c.md", "vanish.md"], seen
         assert saw_gone_notice
         pump(lambda: due_rows().count() == 0, 5, "no due rows after the last rating")
         r = api("GET", f"/api/review?today={DAY2}")["body"]
         assert not [i for i in r["due"] if i["path"] in ("star-a.md", "star-b.md")], r["due"]
         a = [i for i in r["all"] if i["path"] == "star-a.md"]
         assert a and a[0]["step"] == 1 and a[0]["due"] == DAY5, a
-        assert not [i for i in r["all"] if i["path"] == "star-b.md"], "know left star-b in the list"
-        ok("case review_flow (star on day 1, day 2 card, remember -> due in 3 days, know -> removed, 409 notice, back to the library)")
+        assert not [i for i in r["all"] if i["path"] == "star-c.md"], "know left star-c in the list"
+        b = [i for i in r["all"] if i["path"] == "star-b.md"]
+        assert b and b[0]["step"] == 0 and b[0]["due"] == DAY3, f"fuzzy should come back tomorrow: {b}"
+        assert not [i for i in r["due"] if i["path"] == "star-b.md"], "fuzzy item still due today"
+        ok("case review_flow (star on day 1, day 2 card, remember -> due in 3 days, fuzzy -> tomorrow, know -> removed, 409 notice, back to the library)")
 
         # ---------------------------------------------------------------- rename_keeps_review
         star("ren.md")
@@ -327,6 +332,50 @@ def main():
         assert card().locator('li[data-path="ren.md"]').count() == 0
         ok("case rename_keeps_review (renamed starred note stays due under its new name)")
 
+        # ---------------------------------------------------------------- pdf review (shell hand-off)
+        # Pretend to be the Android shell (user agent has MTLAndroid): the PDF row then hands off
+        # to the shell (an mtl:// address Chromium ignores), and the shell reports the viewer closing.
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'userAgent', { get: () => 'Mozilla/5.0 (Linux; Android 14) MTLAndroid/1.0' });"
+        )
+        r = api("PUT", "/api/review/item", {"path": "doc.pdf", "today": DAY3})
+        assert r["status"] == 200, r
+        set_day(DAY5)
+        card().wait_for(timeout=8000)
+        pump(lambda: card().locator('li[data-path="doc.pdf"]:not([data-missing])').count() == 1, 5, "pdf due")
+        card().locator('li[data-path="doc.pdf"] .mtl-row__main').click()
+        page.wait_for_timeout(800)
+        assert page.locator('[data-testid="reader"]').count() == 0, "a PDF opened a reader"
+        assert page.locator('[data-testid="pdf-review-sheet"]').count() == 0, "sheet before the viewer closed"
+        # A different file closing clears the pending rating: no sheet, even for doc.pdf afterwards.
+        page.evaluate("window.mtlPdfClosed({ path: 'other.pdf', page: 9 })")
+        page.evaluate("window.mtlPdfClosed({ path: 'doc.pdf', page: 1 })")
+        page.wait_for_timeout(500)
+        assert page.locator('[data-testid="pdf-review-sheet"]').count() == 0, "sheet for a PDF that was not handed over"
+        card().locator('li[data-path="doc.pdf"] .mtl-row__main').click()
+        page.wait_for_timeout(500)
+        page.evaluate("window.mtlPdfClosed({ path: 'doc.pdf', page: 2 })")
+        page.wait_for_selector('[data-testid="pdf-review-sheet"]')
+        pos = api("GET", f"/api/positions?today={DAY5}")["body"]
+        pump(lambda: api("GET", f"/api/positions?today={DAY5}")["body"].get("doc.pdf", {}).get("page") == 2, 5, "page 2 saved")
+        page.locator('[data-testid="pdf-review-sheet"] [data-rating="remember"]').click()
+        # The next due note opens in the reader with the rating bar (oldest due first).
+        page.wait_for_selector('[data-testid="reader"]')
+        page.wait_for_selector('[data-testid="review-bar"]')
+        assert page.locator(".mtl-mobile__title").first.inner_text() in ("ren2.md", "star-a.md", "star-b.md"), page.locator(".mtl-mobile__title").first.inner_text()
+        assert page.locator('[data-testid="pdf-review-sheet"]').count() == 0
+        r = api("GET", f"/api/review?today={DAY5}")["body"]
+        d = [i for i in r["all"] if i["path"] == "doc.pdf"]
+        assert d and d[0]["step"] == 1, d
+        assert not [i for i in r["due"] if i["path"] == "doc.pdf"], r
+        for _ in range(5):
+            if on_library():
+                break
+            page.locator('[data-rating="know"]').click()
+            page.wait_for_timeout(700)
+        assert on_library(), page.locator('body').inner_text()[:300]
+        ok("case review_pdf (hand-off, closing the viewer saves page 2 and shows the rating sheet, next due note opens)")
+
         assert not errors, f"page errors: {errors}"
         browser.close()
     print("ALL OK")
@@ -336,5 +385,8 @@ if __name__ == "__main__":
     try:
         main()
     except AssertionError as e:
+        import traceback
+
+        traceback.print_exc()
         print(f"FAIL {e}")
         sys.exit(1)
