@@ -951,6 +951,9 @@ pub struct ConfigManager {
     /// The phone app could not use the notes folder the user picked, so `default_notes_dir` is a
     /// stand-in: `notes_dir_fallback` keeps answering (with "" = unknown) however the settings file reads.
     forced_fallback: bool,
+    /// Phone app: the folder the app passes in wins over the `notes_dir` stored in settings.json
+    /// on every start (there is no settings screen to change it).
+    app_owns_notes_dir: bool,
 }
 
 impl ConfigManager {
@@ -968,6 +971,7 @@ impl ConfigManager {
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
             forced_fallback: false,
+            app_owns_notes_dir: false,
         }
     }
 
@@ -1000,6 +1004,7 @@ impl ConfigManager {
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
             forced_fallback: dirs.notes_fallback,
+            app_owns_notes_dir: true,
         }
     }
 
@@ -1052,6 +1057,7 @@ impl ConfigManager {
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
             forced_fallback: false,
+            app_owns_notes_dir: false,
         }
     }
 
@@ -1228,6 +1234,9 @@ impl ConfigManager {
             }
         }
         settings.migrate_legacy_base();
+        if self.app_owns_notes_dir {
+            settings.notes_dir = self.default_notes_dir.to_string_lossy().to_string();
+        }
 
         // A configured folder that can't be used falls back to the default folder; the UI is
         // told (see `notes_dir_fallback`). Only the default folder is ever created here, and
@@ -1834,6 +1843,7 @@ mod tests {
             reset_notice: std::sync::Mutex::new(None),
             fallback_from: RwLock::new(None),
             forced_fallback: false,
+            app_owns_notes_dir: false,
         };
         let s = AppSettings::default_with_notes_dir(Path::new("/tmp/n"));
         let v = serde_json::to_value(cm.to_public(&s)).unwrap();

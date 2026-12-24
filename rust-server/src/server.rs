@@ -362,14 +362,17 @@ async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     }
     #[cfg(feature = "mobile")]
     let _ = &headers;
-    let settings = state.config.load();
-    Json(serde_json::json!({
-        "status": "ok",
-        "provider": settings.provider,
-        "model": settings.model,
-        "engine": ENGINE_NAME
-    }))
-    .into_response()
+    #[allow(unused_mut)]
+    let mut body = serde_json::json!({ "status": "ok", "engine": ENGINE_NAME });
+    #[cfg(feature = "desktop")]
+    {
+        let settings = state.config.load();
+        body["provider"] = settings.provider.into();
+        body["model"] = settings.model.into();
+    }
+    #[cfg(feature = "mobile")]
+    let _ = &state;
+    Json(body).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -855,7 +858,6 @@ pub(crate) mod tests {
         assert!(!ct_eq(b"abc", b"ab"));
     }
 
-    #[cfg(feature = "desktop")]
     #[test]
     fn launch_query_param() {
         assert_eq!(query_param(Some("launch=xyz&a=1"), "launch").as_deref(), Some("xyz"));

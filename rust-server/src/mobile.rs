@@ -40,6 +40,8 @@ impl MobileHandle {
 /// Starts the server on the current tokio runtime and returns at once; the caller owns the runtime.
 pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
     applog::install_panic_hook();
+    // Before the settings are read, so their warnings reach the log.
+    applog::init(&dirs.data_dir);
     let config = tokio::task::spawn_blocking(move || {
         let config = ConfigManager::for_mobile(&dirs);
         for attempt in 0..5 {
@@ -57,7 +59,6 @@ pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
     if !config.data_dir.is_dir() {
         return Err(format!("could not create the data folder: {}", config.data_dir.display()));
     }
-    applog::init(&config.data_dir);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -118,9 +119,13 @@ mod tests {
 
     /// One plain HTTP/1.1 request to the running server; returns (status, body).
     async fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
+        http_with(port, method, path, body, "").await
+    }
+
+    async fn http_with(port: u16, method: &str, path: &str, body: &str, token: &str) -> (u16, String) {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\nSec-Fetch-Site: same-origin\r\nX-StudyMD-Token: {token}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).await.unwrap();
@@ -182,5 +187,36 @@ mod tests {
         cm.load();
         cm.load();
         assert!(cm.notes_dir_fallback().is_some(), "still reported after the settings were read");
+    }
+
+    /// Starts the server, trades a launch code for the session token, returns `/api/capabilities`.
+    async fn capabilities_of(handle: &MobileHandle) -> serde_json::Value {
+        let body = format!(r#"{{"code":"{}"}}"#, handle.new_launch_code());
+        let (status, text) = http(handle.port, "POST", "/api/session", &body).await;
+        assert_eq!(status, 200, "{text}");
+        let token = serde_json::from_str::<serde_json::Value>(&text).unwrap()["token"].as_str().unwrap().to_string();
+        let (status, text) = http_with(handle.port, "GET", "/api/capabilities", "", &token).await;
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_folder_the_app_passes_wins_on_every_start() {
+        let t = TmpDir::new();
+        let data = t.0.join("phone-data");
+        let a = t.0.join("notes-a");
+        let b = t.0.join("notes-b");
+        let first = run_mobile(MobileDirs { data_dir: data.clone(), notes_dir: a.clone(), notes_fallback: true }).await.unwrap();
+        let caps = capabilities_of(&first).await;
+        assert_eq!(caps["notes_dir"], a.to_string_lossy().as_ref());
+        assert_eq!(caps["notes_fallback"], true, "the fallback flag reaches the page");
+        // Next start: permission granted, the app passes another folder.
+        assert!(data.join("settings.json").is_file(), "the first start saved its folder");
+        let second = run_mobile(MobileDirs { data_dir: data.clone(), notes_dir: b.clone(), notes_fallback: false }).await.unwrap();
+        let caps = capabilities_of(&second).await;
+        assert_eq!(caps["notes_dir"], b.to_string_lossy().as_ref());
+        assert_eq!(caps["notes_fallback"], false);
+        let cm = ConfigManager::for_mobile(&MobileDirs { data_dir: data, notes_dir: b.clone(), notes_fallback: false });
+        assert_eq!(cm.load().notes_dir, b.to_string_lossy());
     }
 }
