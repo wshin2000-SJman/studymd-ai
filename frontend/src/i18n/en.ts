@@ -593,4 +593,17 @@ export const en: typeof ko = {
   editToolRedo: 'Redo',
   editLeftKeptDraft: 'The unsaved text is kept. It will be offered when you open this note for editing again.',
   editTypedWhileLeaving: 'The text changed while saving. It will be saved shortly; tap back again.',
+  syncTitle: 'Google Drive Sync',
+  syncSubtitle: 'Syncs only the MyTinyLibrary folder created by this app (drive.file scope). Files uploaded directly via Drive web are not synced.',
+  syncNotConfigured: 'Google OAuth client ID (MTL_GOOGLE_CLIENT_ID) is not configured yet.',
+  syncConnect: 'Connect Google Drive',
+  syncConnecting: 'Finish signing in from your browser, then click Refresh status.',
+  syncConnectedAs: (email: string | null) => (email ? `Connected: ${email}` : 'Connected to Google Drive'),
+  syncNow: 'Sync now',
+  syncSyncing: 'Syncing…',
+  syncDisconnect: 'Disconnect',
+  syncRefreshStatus: 'Refresh status',
+  syncLastAt: (when: string) => `Last synced: ${when}`,
+  syncSummary: (up: number, down: number, conflicts: number) =>
+    `Uploaded ${up} · Downloaded ${down}${conflicts > 0 ? ` · Conflict copies ${conflicts}` : ''}`,
 };

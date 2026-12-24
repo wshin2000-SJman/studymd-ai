@@ -32,6 +32,7 @@ mod presence;
 #[cfg(feature = "mobile")]
 pub mod review;
 pub mod server;
+pub mod sync;
 mod trash;
 mod uistate;
 
