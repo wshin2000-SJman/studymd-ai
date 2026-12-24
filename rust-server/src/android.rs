@@ -19,7 +19,8 @@ fn read(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
     })
 }
 
-/// Runs `f`; a panic (debug builds: the release profile aborts, and the panic hook has logged it) becomes an error JSON.
+/// Runs `f`; in debug builds a panic becomes an error JSON. Release builds use `panic = "abort"`:
+/// there the panic hook logs it and the process aborts, so Kotlin sees a crash, not an error JSON.
 fn guarded(f: impl FnOnce() -> String) -> String {
     catch_unwind(AssertUnwindSafe(f))
         .unwrap_or_else(|_| mobile::path_result_json(Err("internal error (see the log)".to_string())))

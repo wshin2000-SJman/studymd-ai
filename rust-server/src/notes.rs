@@ -1566,6 +1566,15 @@ fn not_a_note() -> Response {
     )
 }
 
+/// An existing note for writing, history and restore: `.md` and `.markdown` open under their own
+/// name; html and pdf files are refused.
+fn resolve_existing_note_file(note_path: &str, root: &Path) -> Result<PathBuf, Response> {
+    match resolve_existing_file_path(note_path, root)? {
+        (p, FileKind::Md) => Ok(p),
+        _ => Err(not_a_note()),
+    }
+}
+
 fn read_note_at(root: &Path, note_path: String) -> Response {
     let target = match resolve_existing_file_path(&note_path, root) {
         Ok((p, FileKind::Md)) => p,
@@ -1664,7 +1673,7 @@ pub async fn update_note(
 }
 
 fn update_note_at(root: &Path, note_path: String, req: UpdateNoteRequest) -> Response {
-    let target = match resolve_existing_note_path(&note_path, root) {
+    let target = match resolve_existing_note_file(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1789,7 +1798,7 @@ pub async fn list_history(State(state): State<Arc<AppState>>, Query(q): Query<Hi
 }
 
 fn list_history_at(root: &Path, note_path: String) -> Response {
-    let target = match resolve_existing_note_path(&note_path, root) {
+    let target = match resolve_existing_note_file(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1810,7 +1819,7 @@ pub async fn read_version(State(state): State<Arc<AppState>>, Query(q): Query<Hi
 }
 
 fn read_version_at(root: &Path, note_path: String, id: String) -> Response {
-    let target = match resolve_existing_note_path(&note_path, root) {
+    let target = match resolve_existing_note_file(&note_path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1842,7 +1851,7 @@ fn restore_version_at(root: &Path, req: RestoreRequest) -> Response {
             return root_changed_resp();
         }
     }
-    let target = match resolve_existing_note_path(&req.path, root) {
+    let target = match resolve_existing_note_file(&req.path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1940,7 +1949,7 @@ fn snapshot_note_at(root: &Path, req: SnapshotRequest) -> Response {
                 .into_response();
         }
     }
-    let target = match resolve_existing_note_path(&req.path, root) {
+    let target = match resolve_existing_note_file(&req.path, root) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -3274,6 +3283,32 @@ mod tests {
         assert!(!r.p().join("h.markdown").exists());
         // A plain name still gets `.md`.
         assert_eq!(resolve_existing_file_path("n", r.p()).unwrap().0, r.p().join("n.md"));
+    }
+
+    #[tokio::test]
+    async fn markdown_extension_files_save_and_have_history() {
+        let r = Root::new();
+        fs::write(r.p().join("f.markdown"), "one").unwrap();
+        let old = crate::history::snapshot(r.p(), "f.markdown", b"zero").unwrap();
+        let id = old.file_name().unwrap().to_string_lossy().to_string();
+        let req = serde_json::from_value(serde_json::json!({"content": "two", "force": true})).unwrap();
+        let (st, body) = parts(update_note_at(r.p(), "f.markdown".into(), req)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(fs::read_to_string(r.p().join("f.markdown")).unwrap(), "two");
+        assert!(!r.p().join("f.markdown.md").exists());
+        let (st, body) = parts(list_history_at(r.p(), "f.markdown".into())).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(!body["versions"].as_array().unwrap().is_empty());
+        let (st, body) = parts(read_version_at(r.p(), "f.markdown".into(), id.clone())).await;
+        assert_eq!((st, body["content"].as_str()), (StatusCode::OK, Some("zero")));
+        let req = serde_json::from_value(serde_json::json!({"path": "f.markdown", "id": id})).unwrap();
+        let (st, body) = parts(restore_version_at(r.p(), req)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(fs::read_to_string(r.p().join("f.markdown")).unwrap(), "zero");
+        // An html page is not a note.
+        fs::write(r.p().join("p.html"), "<p>x</p>").unwrap();
+        let req = serde_json::from_value(serde_json::json!({"content": "x"})).unwrap();
+        assert_eq!(parts(update_note_at(r.p(), "p.html".into(), req)).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     #[cfg(not(feature = "mobile"))]

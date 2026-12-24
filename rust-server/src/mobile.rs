@@ -39,9 +39,14 @@ impl MobileHandle {
 
 /// Starts the server on the current tokio runtime and returns at once; the caller owns the runtime.
 pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
-    applog::install_panic_hook();
-    // Before the settings are read, so their warnings reach the log.
-    applog::init(&dirs.data_dir);
+    // Once per process (every test calls this): a second hook would chain onto the first, and the
+    // log must stay where the first call pointed it. Before the settings are read, so their
+    // warnings reach the log.
+    static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+    LOG_ONCE.call_once(|| {
+        applog::install_panic_hook();
+        applog::init(&dirs.data_dir);
+    });
     let config = tokio::task::spawn_blocking(move || {
         let config = ConfigManager::for_mobile(&dirs);
         for attempt in 0..5 {

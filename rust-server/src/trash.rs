@@ -246,7 +246,7 @@ fn restored_name(path: &str, folder: bool, n: u32) -> String {
         let name_start = path.rfind('/').map_or(0, |i| i + 1);
         if let Some(dot) = path[name_start..].rfind('.') {
             let (stem, ext) = path.split_at(name_start + dot);
-            let known = [".md", ".html", ".htm", ".pdf"].iter().any(|k| ext.eq_ignore_ascii_case(k));
+            let known = [".md", ".markdown", ".html", ".htm", ".pdf"].iter().any(|k| ext.eq_ignore_ascii_case(k));
             if known && !stem[name_start..].is_empty() {
                 return format!("{stem}{suffix}{ext}");
             }
@@ -686,6 +686,8 @@ mod tests {
         assert!(n == "a/b (restored).md" || n == "a/b (복원됨).md", "{n}");
         let n = restored_name("a/b.md", false, 3);
         assert!(n.ends_with(" 3).md"), "{n}");
+        let n = restored_name("a/b.markdown", false, 1);
+        assert!(n == "a/b (restored).markdown" || n == "a/b (복원됨).markdown", "{n}");
         let n = restored_name("dir", true, 2);
         assert!(n.starts_with("dir (") && n.ends_with(" 2)"), "{n}");
     }

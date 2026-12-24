@@ -32,7 +32,7 @@ cd "$ROOT/rust-server"
 rustup target list --installed | grep -qx "$TARGET" || rustup target add "$TARGET"
 # The crate is an rlib everywhere else; only this build makes the shared library.
 cargo rustc --lib --crate-type cdylib --locked --release --no-default-features --features mobile \
-  --target "$TARGET" -- -C link-arg=-Wl,-soname,libmtl.so
+  --target "$TARGET" -- -C link-arg=-Wl,-soname,libmtl.so -C link-arg=-Wl,-z,max-page-size=16384
 
 SO="$ROOT/rust-server/target/$TARGET/release/libmy_tiny_library.so"
 DEST="$ROOT/android/app/src/main/jniLibs/$ABI"

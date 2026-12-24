@@ -57,7 +57,11 @@ impl ViewTickets {
 
     /// The folder of a live ticket (not used up: the page loads many files with it).
     pub fn folder_of(&self, ticket: &str) -> Option<PathBuf> {
-        let now = Instant::now();
+        self.folder_of_at(ticket, Instant::now())
+    }
+
+    /// [`folder_of`](Self::folder_of) at a given moment (tests move the clock forward).
+    pub(crate) fn folder_of_at(&self, ticket: &str, now: Instant) -> Option<PathBuf> {
         let mut g = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         g.retain(|(_, _, made)| now.saturating_duration_since(*made) <= TICKET_TTL);
         // Look at every entry (no early exit), so timing does not tell how far a guess got.
@@ -68,17 +72,6 @@ impl ViewTickets {
             }
         }
         found
-    }
-
-    /// Test clock: makes a ticket `by` older.
-    #[cfg(test)]
-    pub fn backdate(&self, ticket: &str, by: Duration) {
-        let mut g = self.entries.lock().unwrap();
-        for (t, _, made) in g.iter_mut() {
-            if t == ticket {
-                *made = made.checked_sub(by).expect("clock too young to backdate");
-            }
-        }
     }
 }
 
@@ -388,8 +381,11 @@ mod tests {
         let (prefix, url) = view_prefix(&app, &token, "page.html").await;
         assert_eq!(fetch(&app, &url).await.status(), StatusCode::OK);
         let ticket = prefix.trim_start_matches("/view/").trim_end_matches('/');
-        state.view_tickets.backdate(ticket, Duration::from_secs(601));
-        let resp = fetch(&app, &url).await;
+        let now = Instant::now();
+        assert!(state.view_tickets.folder_of_at(ticket, now + Duration::from_secs(599)).is_some());
+        assert!(state.view_tickets.folder_of_at(ticket, now + Duration::from_secs(601)).is_none());
+        // Expired and unknown tickets answer the same way.
+        let resp = fetch(&app, &format!("/view/{}/page.html", "0".repeat(32))).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert!(resp.headers().get("x-frame-options").is_none());
         assert_eq!(

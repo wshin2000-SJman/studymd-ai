@@ -63,6 +63,12 @@ jobs:
         working-directory: rust-server
         run: cargo test --locked --no-default-features --features mobile
 
+      - name: Check the Android build
+        working-directory: rust-server
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check --locked --target aarch64-linux-android --no-default-features --features mobile --lib
+
   # The only place the #[cfg(windows)] code is compiled and the Windows (case-insensitive file name) tests run.
   windows:
     name: Windows - Rust tests

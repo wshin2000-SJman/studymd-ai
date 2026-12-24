@@ -715,7 +715,7 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
     let notes_dir = state.config.load().notes_dir;
     Json(serde_json::json!({
         "mobile": cfg!(feature = "mobile"),
-        "pdf": false,
+        "pdf": cfg!(feature = "mobile"),
         "ai": cfg!(feature = "desktop"),
         "plugins": cfg!(feature = "desktop"),
         "notes_dir": notes_dir,
@@ -2424,7 +2424,7 @@ pub(crate) mod tests {
         assert_eq!(body["mobile"], cfg!(feature = "mobile"));
         assert_eq!(body["ai"], cfg!(feature = "desktop"));
         assert_eq!(body["plugins"], cfg!(feature = "desktop"));
-        assert_eq!(body["pdf"], false);
+        assert_eq!(body["pdf"], cfg!(feature = "mobile"));
         assert_eq!(body["notes_fallback"], false);
         assert!(body["notes_dir"].as_str().is_some_and(|d| !d.is_empty()), "{body}");
         // Needs the token like every other API route.
