@@ -64,6 +64,10 @@ function historyForRequest(messages: ChatMessage[]): { role: 'user' | 'assistant
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+/** Button rows under an answer: opaque so text never shows through, stuck to the list bottom while the answer is on screen. */
+const STICKY_ROW =
+  'sticky bottom-0 z-10 mt-1.5 flex w-full items-center gap-1.5 bg-slate-950 pb-1 pt-1.5 shadow-[0_-6px_6px_-4px_rgba(2,6,23,0.9)]';
+
 interface ClipHandlers {
   start: (id: string) => void;
   pick: (id: string, index: number) => void;
@@ -273,7 +277,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         </div>
 
         {message.role === 'assistant' && message.content && !message.isError && clip && (
-          <div className="sticky bottom-0 z-10 border-t border-slate-800/60 bg-slate-950/95 pt-1.5 mt-1.5 flex w-full items-center gap-1.5">
+          <div className={STICKY_ROW}>
             <button
               type="button"
               onClick={putClip}
@@ -296,7 +300,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
         )}
 
         {message.role === 'assistant' && message.content && !message.isError && !clip && (
-          <div className="sticky bottom-0 z-10 border-t border-slate-800/60 bg-slate-950/95 pt-1.5 mt-1.5 flex w-full items-center gap-1.5">
+          <div className={STICKY_ROW}>
             <button
               type="button"
               onClick={() => onAddWhole(message.id, message.content)}
