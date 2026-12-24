@@ -1,4 +1,5 @@
 /** Talks to the Android shell (WebView). Outside the shell these calls are harmless. */
+import { localToday, putPosition } from '../api/client.ts';
 
 declare global {
   interface Window {
@@ -6,6 +7,8 @@ declare global {
     mtlBack?: () => boolean;
     /** The shell opens a file it received (share sheet / "open with"). */
     mtlOpen?: (path: string) => void;
+    /** The shell's PDF viewer closed: remember the page it was on. */
+    mtlPdfClosed?: (arg: unknown) => void;
   }
 }
 
@@ -33,12 +36,29 @@ export function setKeepScreenOn(on: boolean): void {
   navigateShell('mtl://keep-screen-on?on=' + (on ? '1' : '0'));
 }
 
+/** The `{path, page}` the shell sends when its PDF viewer closes, or null when it is not that. */
+export function parsePdfClosed(arg: unknown): { path: string; page: number } | null {
+  if (!arg || typeof arg !== 'object') return null;
+  const { path, page } = arg as { path?: unknown; page?: unknown };
+  if (typeof path !== 'string' || path === '') return null;
+  if (typeof page !== 'number' || !Number.isInteger(page) || page < 0) return null;
+  return { path, page };
+}
+
+function pdfClosed(arg: unknown): void {
+  const p = parsePdfClosed(arg);
+  if (!p) return;
+  void putPosition({ path: p.path, pos: 0, page: p.page, today: localToday() }).catch(() => {});
+}
+
 /** Installs the shell hooks; returns a function that removes them. */
 export function installBridge(handlers: { back: () => boolean; open: (path: string) => void }): () => void {
   window.mtlBack = handlers.back;
   window.mtlOpen = handlers.open;
+  window.mtlPdfClosed = pdfClosed;
   return () => {
     delete window.mtlBack;
     delete window.mtlOpen;
+    delete window.mtlPdfClosed;
   };
 }

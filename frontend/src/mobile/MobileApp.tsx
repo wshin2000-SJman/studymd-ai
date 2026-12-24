@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/index.ts';
 import { back, push, ROOT, type Screen } from './nav.ts';
-import { installBridge } from './bridge.ts';
+import { inShell, installBridge, openPdf } from './bridge.ts';
+import { getPositions, localToday } from '../api/client.ts';
 import LibraryScreen from './LibraryScreen.tsx';
+import ReaderScreen from './ReaderScreen.tsx';
 import SearchScreen from './SearchScreen.tsx';
 import SettingsScreen from './SettingsScreen.tsx';
 import './mobile.css';
@@ -49,31 +51,67 @@ export default function MobileApp() {
     return r.handled;
   }, []);
 
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const id = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
+  /** PDFs open in the shell's own viewer at the page they were left on; no reader screen. */
+  const openPdfFile = useCallback(async (path: string) => {
+    if (!inShell()) {
+      setNotice(t().mobilePdfOnPhone);
+      return;
+    }
+    const positions = await getPositions(localToday()).catch(() => ({}) as Record<string, { page: number | null }>);
+    if (openPdf(path, positions[path]?.page ?? 0) === 'not-in-shell') setNotice(t().mobilePdfOnPhone);
+  }, []);
+
+  const go = useCallback(
+    (s: Screen) => {
+      if (s.kind === 'reader' && s.fileKind === 'pdf') {
+        void openPdfFile(s.path);
+        return;
+      }
+      const next = push(stackRef.current, s);
+      stackRef.current = next;
+      setStack(next);
+    },
+    [openPdfFile]
+  );
+
   useEffect(
     () =>
       installBridge({
         back: goBack,
-        open: (path) => {
-          const next = push(stackRef.current, { kind: 'reader', path, fileKind: fileKindOf(path) });
-          stackRef.current = next;
-          setStack(next);
-        },
+        open: (path) => go({ kind: 'reader', path, fileKind: fileKindOf(path) }),
       }),
-    [goBack]
+    [goBack, go]
   );
-
-  const go = useCallback((s: Screen) => {
-    const next = push(stackRef.current, s);
-    stackRef.current = next;
-    setStack(next);
-  }, []);
 
   const top = stack[stack.length - 1] ?? ROOT[0];
   const m = t();
   // Later tasks replace the placeholder body per screen kind.
 
+  const noticeBar = notice ? (
+    <div className="mtl-mobile__notice" role="status" data-testid="mobile-notice">
+      {notice}
+    </div>
+  ) : null;
+
+  if (top.kind === 'reader' && top.fileKind !== 'pdf') {
+    return (
+      <div className="mtl-mobile" data-testid="mobile-app">
+        {noticeBar}
+        <ReaderScreen key={top.path} path={top.path} fileKind={top.fileKind} go={go} onBack={() => goBack()} />
+      </div>
+    );
+  }
+
   return (
     <div className="mtl-mobile" data-testid="mobile-app">
+      {noticeBar}
       <header className="mtl-mobile__bar">
         {stack.length > 1 || (top.kind === 'library' && top.folder) ? (
           <button type="button" className="mtl-mobile__btn" aria-label={m.mobileBack} onClick={() => goBack()}>

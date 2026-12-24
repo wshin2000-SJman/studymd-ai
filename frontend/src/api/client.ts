@@ -334,7 +334,7 @@ export async function getPositions(today: string): Promise<Record<string, Positi
   return apiJson(`/api/positions?today=${encodeURIComponent(today)}`, { cache: 'no-store' });
 }
 
-export async function putPosition(p: { path: string; pos: number; page?: number; today: string }): Promise<void> {
+export async function putPosition(p: { path: string; pos: number; page?: number | null; today: string }): Promise<void> {
   await apiJson<unknown>('/api/positions', { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(p) });
 }
 
@@ -648,8 +648,16 @@ export async function listTrash(): Promise<TrashItem[]> {
 }
 
 /** Restores to the original path, or to "<name> (restored n)" when that is taken. */
-export async function restoreTrashItem(id: string): Promise<{ path: string; kind: 'note' | 'folder'; renamed: boolean }> {
-  return apiJson<{ path: string; kind: 'note' | 'folder'; renamed: boolean }>('/api/trash/restore', {
+export interface TrashRestored {
+  path: string;
+  kind: 'note' | 'folder';
+  renamed: boolean;
+  /** What came back (older servers leave it out: a note or a folder, as `kind` says). */
+  file_kind?: 'md' | 'html' | 'pdf' | 'folder';
+}
+
+export async function restoreTrashItem(id: string): Promise<TrashRestored> {
+  return apiJson<TrashRestored>('/api/trash/restore', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id }),
