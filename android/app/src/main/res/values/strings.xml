@@ -4,6 +4,7 @@
     <string name="app_name" translatable="false">My Tiny Library</string>
     <string name="loading">Opening…</string>
     <string name="start_failed">The library could not open.\n%1$s</string>
+    <string name="page_crashed">The page stopped working. Close other apps to free memory, then try again.</string>
     <string name="retry">Try again</string>
     <string name="perm_title">All files access</string>
     <string name="perm_body">To keep your notes in Documents/MyTinyLibrary, where the Files app and a USB cable can see them, the app needs \"All files access\". It only uses that folder.\n\nWithout it, your notes are kept in the app\'s own folder.</string>

@@ -2,6 +2,7 @@
 <resources>
     <string name="loading">여는 중…</string>
     <string name="start_failed">라이브러리를 열지 못했습니다.\n%1$s</string>
+    <string name="page_crashed">화면이 멈췄습니다. 다른 앱을 닫아 메모리를 비운 뒤 다시 시도해 주세요.</string>
     <string name="retry">다시 시도</string>
     <string name="perm_title">모든 파일 접근</string>
     <string name="perm_body">노트를 파일 앱과 USB 케이블로 볼 수 있는 Documents/MyTinyLibrary 폴더에 두려면 \"모든 파일 접근\" 권한이 필요합니다. 앱은 이 폴더만 씁니다.\n\n허용하지 않으면 노트는 앱 전용 폴더에 저장됩니다.</string>

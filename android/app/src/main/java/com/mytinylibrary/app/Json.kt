@@ -17,7 +17,7 @@ object Json {
                 '\n' -> b.append("\\n")
                 '\r' -> b.append("\\r")
                 '\t' -> b.append("\\t")
-                ' ', ' ' -> b.append(String.format("\\u%04x", c.code))
+                '\u2028', '\u2029' -> b.append(String.format("\\u%04x", c.code))
                 else -> if (c < ' ') b.append(String.format("\\u%04x", c.code)) else b.append(c)
             }
         }

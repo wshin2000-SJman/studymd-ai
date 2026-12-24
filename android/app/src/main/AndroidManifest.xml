@@ -27,6 +27,11 @@
         android:theme="@style/Theme.MTL"
         tools:targetApi="36">
 
+        <!-- Do not send WebView usage metrics to Google. -->
+        <meta-data
+            android:name="android.webkit.WebView.MetricsOptOut"
+            android:value="true" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"

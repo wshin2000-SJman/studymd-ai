@@ -22,7 +22,7 @@ class JsonTest : TestCase() {
     }
 
     fun testQuoteRoundTrips() {
-        val s = "a\"b\\c\nd\u0001e f/한"
+        val s = "a\"b\\c\nd\u0001e\u2028f/한"
         val q = Json.quote(s)
         assertEquals("\"a\\\"b\\\\c\\nd\\u0001e\\u2028f/한\"", q)
         assertEquals(mapOf("k" to s), Json.parseFlat("{\"k\":$q}"))

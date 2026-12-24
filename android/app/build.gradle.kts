@@ -28,6 +28,9 @@ android {
     namespace = "com.mytinylibrary.app"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
+    // Keep in step with NDK_VERSION in .github/workflows/android.yml (preinstalled on the runner),
+    // so AGP never downloads another NDK.
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         applicationId = "com.mytinylibrary.app"
@@ -63,6 +66,14 @@ android {
             if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+
+    // libmtl.so is built and stripped by cargo already: keep it as it is, so AGP does not need
+    // an NDK of its own to strip it again.
+    packaging {
+        jniLibs {
+            keepDebugSymbols += "**/libmtl.so"
         }
     }
 

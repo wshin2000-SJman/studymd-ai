@@ -56,6 +56,10 @@ class MainActivity : Activity() {
         @Volatile
         var runningNotesDir: File? = null
 
+        /** Fresh pages after a crashed page renderer, in this process (main thread only). */
+        private var rendererRestarts = 0
+        private const val MAX_RENDERER_RESTARTS = 3
+
         const val PREFS = "shell"
         const val KEY_ASKED_ALL_FILES = "asked_all_files"
         private const val REQ_PDF = 1
@@ -64,6 +68,8 @@ class MainActivity : Activity() {
         private const val PAGE_CALL_DELAY_MS = 250L
         private const val MAX_SHARED_TEXT_BYTES = 5 * 1024 * 1024
         private const val MAX_RECEIVED_FILE_BYTES = 200L * 1024 * 1024
+        /** Shared text larger than this is not kept across a restart (the saved state must stay small). */
+        private const val MAX_SAVED_TEXT_BYTES = 100 * 1024
         private const val STATE_PENDING = "pendingIntents"
         private const val INCOMING = "incoming"
     }
@@ -93,7 +99,7 @@ class MainActivity : Activity() {
 
         // Leftovers of a copy cut off when an earlier process died mid-import (first activity of
         // this process only: a finished activity's worker may still be copying).
-        if (session.port == 0 && !starting) worker.execute { File(cacheDir, INCOMING).listFiles()?.forEach { it.delete() } }
+        if (session.port == 0) worker.execute { File(cacheDir, INCOMING).listFiles()?.forEach { it.delete() } }
 
         // After a restore the launch intent was already taken; only what was still waiting comes back.
         if (savedInstanceState == null) {
@@ -111,8 +117,15 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (pendingIntents.isNotEmpty()) outState.putParcelableArrayList(STATE_PENDING, ArrayList(pendingIntents))
+        // A large shared text would make the saved state too big for Android (it can crash the app):
+        // such a share is dropped here and has to be shared again.
+        val keep = pendingIntents.filter { savedTextBytes(it) <= MAX_SAVED_TEXT_BYTES }
+        if (keep.isNotEmpty()) outState.putParcelableArrayList(STATE_PENDING, ArrayList(keep))
     }
+
+    /** Rough size (UTF-16 bytes) of the intent's shared text. */
+    private fun savedTextBytes(intent: Intent): Int =
+        (intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.length ?: 0) * 2
 
     private fun savedPendingIntents(state: Bundle): List<Intent> =
         if (Build.VERSION.SDK_INT >= 33) {
@@ -209,7 +222,8 @@ class MainActivity : Activity() {
         retryButton = Button(this)
         retryButton.setText(R.string.retry)
         retryButton.visibility = View.GONE
-        retryButton.setOnClickListener { startServer() }
+        // After the page renderer gave up, a fresh activity (and WebView) is the way back.
+        retryButton.setOnClickListener { if (webViewGone) recreate() else startServer() }
         statusBox.addView(statusText, LinearLayout.LayoutParams(WRAP, WRAP))
         statusBox.addView(retryButton, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(16) })
         root.addView(statusBox, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -219,7 +233,7 @@ class MainActivity : Activity() {
         statusText.text = text
         retryButton.visibility = if (canRetry) View.VISIBLE else View.GONE
         statusBox.visibility = View.VISIBLE
-        webView.visibility = View.INVISIBLE
+        if (!webViewGone) webView.visibility = View.INVISIBLE
     }
 
     // ---- storage permission ----
@@ -395,9 +409,15 @@ class MainActivity : Activity() {
             WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            // The page's renderer died: start over with a fresh page (and launch code).
+            // The page's renderer died: start over with a fresh page (and launch code), at most
+            // MAX_RENDERER_RESTARTS times per process; after that the status screen with Retry.
             dropWebView()
-            recreate()
+            if (rendererRestarts < MAX_RENDERER_RESTARTS) {
+                rendererRestarts++
+                recreate()
+            } else {
+                showStatus(getString(R.string.page_crashed), canRetry = true)
+            }
             return true
         }
     }

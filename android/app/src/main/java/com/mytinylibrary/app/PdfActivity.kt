@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.text.InputType
+import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -46,6 +47,7 @@ class PdfActivity : Activity() {
         const val EXTRA_NOTES_DIR = "notesDir"
         const val EXTRA_PATH = "path"
         const val EXTRA_PAGE = "page"
+        private const val STATE_PAGE = "currentPage"
     }
 
     private var pfd: ParcelFileDescriptor? = null
@@ -88,7 +90,10 @@ class PdfActivity : Activity() {
         }
         val renderer: PdfRenderer = opened ?: return closeUnreadable()
         relPath = rel
-        val start = intent.getIntExtra(EXTRA_PAGE, 0).coerceIn(0, sizes.size - 1)
+        // After a dark-mode switch (or any restart by the system) the page on screen wins over the
+        // page the screen was opened at.
+        val saved = savedInstanceState?.getInt(STATE_PAGE, -1) ?: -1
+        val start = (if (saved >= 0) saved else intent.getIntExtra(EXTRA_PAGE, 0)).coerceIn(0, sizes.size - 1)
         currentPage = start
 
         val root = LinearLayout(this)
@@ -146,6 +151,11 @@ class PdfActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { finish() }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_PAGE, currentPage)
     }
 
     @Deprecated("Android 12 and older only; 13+ uses the OnBackInvokedCallback")
@@ -244,7 +254,7 @@ private class PdfPagesView(
     private val failedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.DKGRAY
         textAlign = Paint.Align.CENTER
-        textSize = 16 * resources.displayMetrics.scaledDensity
+        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 16f, resources.displayMetrics)
     }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
