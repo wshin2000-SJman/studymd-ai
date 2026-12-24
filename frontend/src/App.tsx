@@ -1665,6 +1665,12 @@ export default function App() {
           })
         );
         removeFolderChatHistory(folderPath);
+        // An open HTML file inside the deleted folder: close its viewer.
+        const openHtml = htmlPathRef.current;
+        if (openHtml && openHtml.startsWith(`${folderPath}/`)) {
+          htmlPathRef.current = null;
+          setHtmlPath(null);
+        }
         if (affectsActive && activeNotePathRef.current === activeAtStart) {
           afterSwitchRef.current.push(() => removeFolderChatHistory(folderPath));
         }
