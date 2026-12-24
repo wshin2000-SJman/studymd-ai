@@ -1,13 +1,13 @@
 import { EditorState, StateField, type Text, type Transaction } from '@codemirror/state';
 import { Decoration, EditorView, type DecorationSet, type WidgetType } from '@codemirror/view';
-import { findDropSpot, isMathDelimiterLine } from '../utils/dropSpot.ts';
+import { findDropSpotWithMode, isMathDelimiterLine, type DropSpotMode } from '../utils/dropSpot.ts';
 
 /**
  * The editor's drop pin as a state field, without any DOM (so node tests can run it). The widget
  * itself comes from `makeWidget`: `virtual` is true when the note has no marker line; `readOnly`
  * when the note can't be changed (the pin is shown but can't be dragged or removed).
  */
-export type DropSpotWidgetFactory = (virtual: boolean, readOnly: boolean) => WidgetType;
+export type DropSpotWidgetFactory = (virtual: boolean, readOnly: boolean, mode: DropSpotMode) => WidgetType;
 
 const FENCE_LINE_RE = /^\s*(```|~~~)/;
 const MARK_TEXT = 'mtl-drop-spot';
@@ -28,12 +28,16 @@ function docHasMarkText(doc: Text): boolean {
 function build(state: EditorState, makeWidget: DropSpotWidgetFactory, markText: boolean): DecorationSet {
   const doc = state.doc;
   const readOnly = state.readOnly;
-  const spot = markText ? findDropSpot(doc.toString()) : null;
+  const spot = markText ? findDropSpotWithMode(doc.toString()) : null;
   if (spot) {
-    return Decoration.set([Decoration.replace({ widget: makeWidget(false, readOnly), block: true }).range(spot.from, spot.to)]);
+    return Decoration.set([
+      Decoration.replace({ widget: makeWidget(false, readOnly, spot.mode), block: true }).range(spot.from, spot.to),
+    ]);
   }
   if (readOnly) return Decoration.none;
-  return Decoration.set([Decoration.widget({ widget: makeWidget(true, false), block: true, side: 1 }).range(doc.length)]);
+  return Decoration.set([
+    Decoration.widget({ widget: makeWidget(true, false, 'child'), block: true, side: 1 }).range(doc.length),
+  ]);
 }
 
 /** Whole lines touched by `tr` (old and new side), passed to `check` until it says yes. */

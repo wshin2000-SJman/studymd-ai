@@ -6,6 +6,8 @@ import {
   dropSpotLanding,
   moveDropSpotChanges,
   removeDropSpotChanges,
+  toggleDropSpotModeChanges,
+  type DropSpotMode,
 } from '../utils/dropSpot.ts';
 import { dropSpotField } from './dropSpotField.ts';
 
@@ -174,24 +176,33 @@ class DropSpotWidget extends WidgetType {
     readonly lang: Lang,
     readonly virtual: boolean,
     readonly readOnly: boolean,
+    readonly mode: DropSpotMode,
   ) {
     super();
   }
   eq(other: DropSpotWidget): boolean {
-    return other.lang === this.lang && other.virtual === this.virtual && other.readOnly === this.readOnly;
+    return (
+      other.lang === this.lang &&
+      other.virtual === this.virtual &&
+      other.readOnly === this.readOnly &&
+      other.mode === this.mode
+    );
   }
   toDOM(view: EditorView): HTMLElement {
     const tr = t();
     const root = document.createElement('div');
     root.className = this.virtual ? 'mtl-drop-spot mtl-drop-spot--virtual' : 'mtl-drop-spot';
+    const bindDrag = (el: HTMLElement) => {
+      if (this.readOnly) {
+        el.style.cursor = 'default';
+      } else {
+        el.title = tr.dropSpotDragHint;
+        el.addEventListener('pointerdown', (e) => startDrag(view, e));
+      }
+    };
     const face = document.createElement('span');
     face.className = 'mtl-drop-spot__face';
-    if (this.readOnly) {
-      face.style.cursor = 'default';
-    } else {
-      face.title = tr.dropSpotDragHint;
-      face.addEventListener('pointerdown', (e) => startDrag(view, e));
-    }
+    bindDrag(face);
     const img = document.createElement('img');
     img.src = logo;
     img.alt = '';
@@ -200,9 +211,38 @@ class DropSpotWidget extends WidgetType {
     const bubble = document.createElement('span');
     bubble.className = 'mtl-drop-spot__bubble';
     bubble.textContent = tr.dropSpotBubble;
+    bindDrag(bubble);
     const line = document.createElement('span');
     line.className = 'mtl-drop-spot__line';
+    bindDrag(line);
     root.append(face, bubble, line);
+    if (!this.virtual) {
+      const modeLabel = this.mode === 'same' ? tr.dropSpotModeSame : tr.dropSpotModeChild;
+      const modeTitle = this.mode === 'same' ? tr.dropSpotModeSameTitle : tr.dropSpotModeChildTitle;
+      if (this.readOnly) {
+        const badge = document.createElement('span');
+        badge.className = 'mtl-drop-spot__mode';
+        badge.dataset.mode = this.mode;
+        badge.textContent = modeLabel;
+        badge.title = modeTitle;
+        badge.style.cursor = 'default';
+        root.append(badge);
+      } else {
+        const modeBtn = document.createElement('button');
+        modeBtn.type = 'button';
+        modeBtn.className = 'mtl-drop-spot__mode';
+        modeBtn.dataset.mode = this.mode;
+        modeBtn.textContent = modeLabel;
+        modeBtn.setAttribute('aria-label', modeTitle);
+        modeBtn.title = modeTitle;
+        modeBtn.addEventListener('mousedown', (e) => e.preventDefault());
+        modeBtn.addEventListener('click', () => {
+          const changes = toggleDropSpotModeChanges(view.state.doc.toString());
+          if (changes.length) view.dispatch({ changes, userEvent: 'input' });
+        });
+        root.append(modeBtn);
+      }
+    }
     if (!this.virtual && !this.readOnly) {
       const remove = document.createElement('button');
       remove.type = 'button';
@@ -227,5 +267,5 @@ class DropSpotWidget extends WidgetType {
 /** A fresh field per call, so a language switch (reconfigure) rebuilds the widget text. */
 export function dropSpotExtension(): Extension {
   const lang = getLang();
-  return dropSpotField((virtual, readOnly) => new DropSpotWidget(lang, virtual, readOnly));
+  return dropSpotField((virtual, readOnly, mode) => new DropSpotWidget(lang, virtual, readOnly, mode));
 }

@@ -75,3 +75,12 @@ test('preview and hasDropSpot agree: the real marker after an ignored one is dra
     assert.equal(previewPins(md), 1, md);
   }
 });
+
+test('same-level marker sets data-mode=same on the drop-spot div', () => {
+  const out = run([{ type: 'html', value: '<!-- mtl-drop-spot:same -->' }]);
+  assert.equal(out[0].type, 'mtlDropSpot');
+  assert.deepEqual((out[0] as { data?: unknown }).data, {
+    hName: 'div',
+    hProperties: { className: ['mtl-drop-spot'], 'data-mode': 'same' },
+  });
+});

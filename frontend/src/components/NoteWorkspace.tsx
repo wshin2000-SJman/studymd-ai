@@ -46,6 +46,7 @@ import {
   applyChanges,
   moveDropSpotChanges,
   removeDropSpotChanges,
+  toggleDropSpotModeChanges,
   type TextChange,
 } from '../utils/dropSpot';
 import { mapOffset, type PreviewDropTarget } from '../utils/previewDrop';
@@ -618,6 +619,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
     [applyDropSpotEdit]
   );
   const resetDropSpot = useCallback(() => applyDropSpotEdit(removeDropSpotChanges), [applyDropSpotEdit]);
+  const toggleDropSpotMode = useCallback(() => applyDropSpotEdit(toggleDropSpotModeChanges), [applyDropSpotEdit]);
 
   // Read the footnotes through a ref: a new callback on every keystroke would make
   // the preview (memoised on this prop) parse the whole note again while typing.
@@ -1173,6 +1175,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   showVirtualDropSpot={!readOnly}
                   onMoveDropSpot={readOnly ? undefined : moveDropSpot}
                   onResetDropSpot={readOnly ? undefined : resetDropSpot}
+                  onToggleDropSpotMode={readOnly ? undefined : toggleDropSpotMode}
                 />
               </ErrorBoundary>
             </article>
