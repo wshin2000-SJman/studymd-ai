@@ -268,10 +268,15 @@ function dropSpotSlot(lines: string[], idx: number): { line: number; above: bool
   return settle(end);
 }
 
-/** Changes that remove all marker lines (with their line break) and add one new marker line
- *  right after the block holding `cursor` (see dropSpotSlot). */
-export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
-  const nl = eol(md);
+interface DropSpotPlan {
+  segs: Seg[];
+  /** Indexes into `segs` of the lines kept (every line but the old markers outside fences). */
+  kept: number[];
+  /** Line (an index into `kept`) the new marker goes next to; -1 when no line is kept. */
+  slot: { line: number; above: boolean; blankBefore?: boolean };
+}
+
+function planDropSpot(md: string, cursor: number): DropSpotPlan {
   const segs = segments(md);
   const mask = computeFenceMask(md);
   let idx = 0;
@@ -288,6 +293,14 @@ export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
   if (keptIdx === -1) keptIdx = kept.length - 1;
   const lines = kept.map((i) => segs[i].text);
   const slot = keptIdx === -1 ? { line: -1, above: false } : dropSpotSlot(lines, keptIdx);
+  return { segs, kept, slot };
+}
+
+/** Changes that remove all marker lines (with their line break) and add one new marker line
+ *  right after the block holding `cursor` (see dropSpotSlot). */
+export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
+  const nl = eol(md);
+  const { segs, kept, slot } = planDropSpot(md, cursor);
   const out: Seg[] = [];
   const mark: Seg = { text: DROP_SPOT_MARK, brk: nl, start: 0 };
   if (slot.line === -1) out.push(mark);
@@ -295,11 +308,25 @@ export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
     if (k === slot.line && slot.above) out.push(mark);
     out.push(segs[segIdx]);
     if (k === slot.line && !slot.above) {
-      if ('blankBefore' in slot && slot.blankBefore) out.push({ text: '', brk: nl, start: 0 });
+      if (slot.blankBefore) out.push({ text: '', brk: nl, start: 0 });
       out.push(mark);
     }
   });
   return diffChange(md, joinSegs(out, nl));
+}
+
+/**
+ * Where `placeDropSpotChanges(md, cursor)` puts the marker line, as an offset in `md`: the start of
+ * the line the marker will sit above, or `md.length` when it goes after the last line. Used to
+ * draw the drop line while the pin is dragged, so it shows the snapped place (after a whole list,
+ * table, fence...) rather than the line under the pointer.
+ */
+export function dropSpotLandingOffset(md: string, cursor: number): number {
+  const { segs, kept, slot } = planDropSpot(md, cursor);
+  if (slot.line === -1) return 0;
+  const seg = segs[kept[slot.line]];
+  if (slot.above) return seg.start;
+  return seg.brk ? seg.start + seg.text.length + seg.brk.length : md.length;
 }
 
 /** Changes that remove all marker lines and put one marker line at the very top of the note

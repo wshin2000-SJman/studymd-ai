@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyChanges,
   applyDropSpotAnswer,
+  dropSpotLandingOffset,
   findDropSpot,
   hasDropSpot,
   insertAtDropSpot,
@@ -318,4 +319,30 @@ test('placeDropSpotAtTopChanges: already at the top changes nothing', () => {
 test('placeDropSpotChanges: CRLF note keeps every other line byte-identical', () => {
   const md = 'a\r\n\r\nb\r\n';
   assert.equal(applyChanges(md, placeDropSpotChanges(md, 0)), `a\r\n${M}\r\n\r\nb\r\n`);
+});
+
+test('dropSpotLandingOffset: matches where placeDropSpotChanges puts the marker', () => {
+  const cases: [string, string][] = [
+    ['a\nb\n\nc\n', 'a'],
+    ['intro\n\n- x\n- y\n  more\n\nafter\n', '- x'],
+    ['t\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nz\n', '| 1'],
+    ['p\n\n```\ncode\nmore\n```\n\nq\n', 'code'],
+    ['p\n\n$$\nx^2\n$$\nq\n', 'x^2'],
+    ['# H\npara\n', '# H'],
+  ];
+  for (const [md, at] of cases) {
+    const placed = applyChanges(md, placeDropSpotChanges(md, md.indexOf(at)));
+    assert.equal(dropSpotLandingOffset(md, md.indexOf(at)), placed.indexOf(M), `${JSON.stringify(md)} at ${at}`);
+  }
+});
+
+test('dropSpotLandingOffset: after the last line without a break -> md.length', () => {
+  assert.equal(dropSpotLandingOffset('a\nb', 3), 3);
+});
+
+test('dropSpotLandingOffset: an old marker is ignored when finding the slot', () => {
+  const md = `- x\n${M}\n- y\n\nz\n`;
+  const placed = applyChanges(md, placeDropSpotChanges(md, 0));
+  // The old marker line is removed, so offsets after it shift by its length.
+  assert.equal(dropSpotLandingOffset(md, 0) - (M.length + 1), placed.indexOf(M));
 });
