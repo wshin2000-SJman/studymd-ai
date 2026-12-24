@@ -69,5 +69,23 @@ def exists(rel):
     return os.path.exists(path(rel))
 
 
+def fresh_link(timeout=30):
+    """A new single-use launch link from the running host (a second tab needs its own token)."""
+    req = os.path.join(WORK, "req-link")
+    out = req + ".link"
+    if os.path.exists(out):
+        os.remove(out)
+    open(req, "w").close()
+    end = time.time() + timeout
+    while time.time() < end:
+        if os.path.exists(out):
+            with open(out) as f:
+                link = f.read().strip()
+            if link:
+                return link
+        time.sleep(0.2)
+    raise AssertionError("no fresh launch link from the host")
+
+
 def ok(msg):
     print(f"ok  {msg}", flush=True)

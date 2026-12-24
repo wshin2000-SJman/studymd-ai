@@ -4,7 +4,8 @@ Checks: opening the editor and going back without typing sends no PUT; typing is
 1 s after typing stops; a note changed on disk gives the conflict sheet on the next save, the
 back gesture stays while it is open, and "Keep both" keeps both texts; the toolbar edits and
 saves; new folder, rename (html keeps its extension), move, delete to trash, restore, and a
-rename from the reader that the open screen follows.
+rename from the reader that the open screen follows; text typed while saves fail survives the
+page being closed and comes back through the recovery prompt of a fresh launch.
 
 The server only answers to Host 127.0.0.1, so a small TCP forwarder in this container passes
 the bytes to the Mac. Env: MTL_PORT, MTL_LAUNCH_URL, NOTES_DIR, WORK
@@ -15,7 +16,10 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from lib import LAUNCH, PORT, exists, ok, path, read, start_forwarder, write
+import glob
+import json
+
+from lib import LAUNCH, PORT, WORK, exists, fresh_link, ok, path, read, start_forwarder, write
 
 
 def main():
@@ -264,6 +268,43 @@ def main():
         pump(lambda: not exists("box/again.md"), 5, "delete from reader")
         pump(lambda: page.locator('[data-testid="reader"]').count() == 0, 5, "reader closed")
         ok("trash from the reader menu closes the reader")
+        home()
+
+        # 6. phone_drafts_journal: saves fail (PUT blocked), the page is closed without saving,
+        #    a fresh launch shows "저장하지 못한 글" and restores the text into the note.
+        def server_drafts():
+            out = {}
+            for f in glob.glob(os.path.join(WORK, "data", "drafts", "*.json")):
+                try:
+                    with open(f, encoding="utf-8") as fh:
+                        d = json.load(fh)
+                    out[d.get("path")] = d.get("text")
+                except (OSError, ValueError):
+                    pass
+            return out
+
+        block = lambda url: "/api/note?path=journal.md" in url  # noqa: E731
+        page.route(block, lambda r: r.abort() if r.request.method == "PUT" else r.continue_())
+        open_editor("journal.md")
+        type_at_end(" + typed on the phone")
+        # Route handlers run only inside Playwright waits (CLAUDE.md): pump, not time.sleep.
+        pump(lambda: server_drafts().get("journal.md") == "journal base + typed on the phone", 15, "server draft written")
+        assert read("journal.md") == b"journal base", "the blocked save reached the disk"
+        page.wait_for_timeout(500)
+        page.close()
+        page = ctx.new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(fresh_link())
+        page.wait_for_load_state("load")
+        page.wait_for_selector('[data-testid="mobile-app"]')
+        dlg = page.locator('[data-testid="draft-recovery"]')
+        dlg.wait_for(timeout=15000)
+        assert "journal" in dlg.inner_text(), dlg.inner_text()
+        dlg.locator('[data-testid="draft-restore"]').click()
+        pump(lambda: read("journal.md") == b"journal base + typed on the phone", 10, "draft restored into the note")
+        pump(lambda: page.locator('[data-testid="draft-recovery"]').count() == 0, 10, "prompt closed")
+        pump(lambda: "journal.md" not in server_drafts(), 10, "server draft removed after restoring")
+        ok("case phone_drafts_journal (blocked saves, page closed, fresh launch -> recovery prompt -> restored)")
 
         assert not errors, f"page errors: {errors}"
         browser.close()

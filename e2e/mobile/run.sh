@@ -16,7 +16,7 @@ IMAGE="${PLAYWRIGHT_IMAGE:-sj-monolith-test:py312-node}"
 # 1. Frontend (node runs in Docker), then the phone host (embeds frontend/dist).
 if [ -z "${SKIP_BUILD:-}" ]; then
   docker run --rm -v "$REPO/frontend":/app -v "$NM_VOLUME":/app/node_modules -w /app node:22-alpine \
-    sh -c 'npm ci --ignore-scripts >/dev/null 2>&1; npm run build >/dev/null'
+    sh -c 'npm ci --ignore-scripts >/tmp/npm-ci.log 2>&1 || { cat /tmp/npm-ci.log; exit 1; }; npm run build >/dev/null'
   "$CARGO" build --release --no-default-features --features mobile --bin mtl-mobile-host \
     --manifest-path "$REPO/rust-server/Cargo.toml" >/dev/null
 fi
@@ -30,6 +30,7 @@ seed_edit() {
   printf 'tools' > "$N/tools.md"
   printf 'base' > "$N/landed.md"
   printf '<!doctype html><title>p</title><p>page</p>' > "$N/page.html"
+  printf 'journal base' > "$N/journal.md"
 }
 seed_browser() { :; } # browser_check.py writes its own fixture library
 
@@ -42,7 +43,8 @@ run_check() {
   local N="$WORK/notes"
   echo "== $name check, work dir: $WORK"
   "$seed" "$N"
-  "$HOST_BIN" --data-dir "$WORK/data" --notes-dir "$N" >"$WORK/host.log" 2>&1 &
+  # A check asks for a second tab's link by creating $WORK/req-link (lib.fresh_link).
+  "$HOST_BIN" --data-dir "$WORK/data" --notes-dir "$N" --link-request-file "$WORK/req-link" >"$WORK/host.log" 2>&1 &
   local HOST_PID=$!
   local LAUNCH=""
   for _ in $(seq 1 60); do
