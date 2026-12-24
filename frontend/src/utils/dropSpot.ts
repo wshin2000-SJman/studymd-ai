@@ -316,17 +316,19 @@ export function placeDropSpotChanges(md: string, cursor: number): TextChange[] {
 }
 
 /**
- * Where `placeDropSpotChanges(md, cursor)` puts the marker line, as an offset in `md`: the start of
- * the line the marker will sit above, or `md.length` when it goes after the last line. Used to
- * draw the drop line while the pin is dragged, so it shows the snapped place (after a whole list,
- * table, fence...) rather than the line under the pointer.
+ * Where `placeDropSpotChanges(md, cursor)` puts the marker line: `offset` in `md` is the start of
+ * the line the marker will sit above, or `md.length` when it goes after the last line.
+ * `blankBefore`: a blank line is added first (an HTML block ending the note), so the marker sits one
+ * line lower. Used to draw the drop line while the pin is dragged, so it shows the snapped place
+ * (after a whole list, table, fence...) rather than the line under the pointer.
  */
-export function dropSpotLandingOffset(md: string, cursor: number): number {
+export function dropSpotLanding(md: string, cursor: number): { offset: number; blankBefore: boolean } {
   const { segs, kept, slot } = planDropSpot(md, cursor);
-  if (slot.line === -1) return 0;
+  if (slot.line === -1) return { offset: 0, blankBefore: false };
   const seg = segs[kept[slot.line]];
-  if (slot.above) return seg.start;
-  return seg.brk ? seg.start + seg.text.length + seg.brk.length : md.length;
+  const blankBefore = Boolean(slot.blankBefore);
+  if (slot.above) return { offset: seg.start, blankBefore };
+  return { offset: seg.brk ? seg.start + seg.text.length + seg.brk.length : md.length, blankBefore };
 }
 
 /** Changes that remove all marker lines and put one marker line at the very top of the note

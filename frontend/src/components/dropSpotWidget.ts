@@ -3,7 +3,7 @@ import { EditorView, WidgetType } from '@codemirror/view';
 import logo from '../assets/logo-192.png';
 import { getLang, t, type Lang } from '../i18n/index.ts';
 import {
-  dropSpotLandingOffset,
+  dropSpotLanding,
   placeDropSpotAtTopChanges,
   placeDropSpotChanges,
   removeDropSpotChanges,
@@ -28,14 +28,30 @@ function dropTargetAt(view: EditorView, x: number, y: number): DropTarget | null
   return view.posAtCoords({ x, y }, false);
 }
 
-/** Screen y of the line the marker would land on for `target` (see dropSpotLandingOffset). */
-function landingY(view: EditorView, doc: string, target: DropTarget): number {
-  if (target === 'top') return view.documentTop + view.lineBlockAt(0).top;
-  const at = dropSpotLandingOffset(doc, target);
-  // After the last line when that line has no break: below it; otherwise above the line at `at`.
+/** Where the marker would land for `target`: worked out once per hovered line (it reads the whole note). */
+interface Landing {
+  offset: number;
+  blankBefore: boolean;
+  top: boolean;
+}
+
+function landingFor(doc: string, target: DropTarget): Landing {
+  if (target === 'top') return { offset: 0, blankBefore: false, top: true };
+  return { ...dropSpotLanding(doc, target), top: false };
+}
+
+/** Screen y of the drop line for `landing`; cheap, so it is redrawn on every move and scroll
+ *  (line heights may change during a drag, e.g. while images load). */
+function landingY(view: EditorView, landing: Landing): number {
+  const doc = view.state.doc;
+  if (landing.top) return view.documentTop + view.lineBlockAt(0).top;
+  const at = Math.min(landing.offset, doc.length);
+  // After a last line without a break: below it (one more line down when a blank line comes first);
+  // otherwise above the line at `at`.
   const block = view.lineBlockAt(at);
-  const below = at === doc.length && (doc.length === 0 || doc[doc.length - 1] !== '\n');
-  return view.documentTop + (below ? block.bottom : block.top);
+  const below = at === doc.length && (doc.length === 0 || doc.sliceString(doc.length - 1) !== '\n');
+  if (!below) return view.documentTop + block.top;
+  return view.documentTop + block.bottom + (landing.blankBefore ? view.defaultLineHeight : 0);
 }
 
 /** Starts a pointer drag of the pin; dropping over the editor moves the marker line there. */
@@ -50,10 +66,11 @@ function startDrag(view: EditorView, down: PointerEvent): void {
   let dragging = false;
   let target: DropTarget | null = null;
   let frame = 0;
-  // The landing line is worked out once per hovered line, not per pointer move (big notes).
+  // The landing place is worked out once per hovered line, not per pointer move (big notes);
+  // its screen position is recomputed every time.
   let landingKey: string | null = null;
   let landingDoc = view.state.doc;
-  let landingDocY = 0;
+  let landing: Landing | null = null;
   const indicator = document.createElement('div');
   indicator.className = 'mtl-drop-spot-indicator';
 
@@ -64,16 +81,16 @@ function startDrag(view: EditorView, down: PointerEvent): void {
       return;
     }
     const key = target === 'top' ? 'top' : String(view.state.doc.lineAt(target).number);
-    if (key !== landingKey || view.state.doc !== landingDoc) {
+    if (!landing || key !== landingKey || view.state.doc !== landingDoc) {
       landingKey = key;
       landingDoc = view.state.doc;
-      landingDocY = landingY(view, view.state.doc.toString(), target) - view.documentTop;
+      landing = landingFor(view.state.doc.toString(), target);
     }
     const content = view.contentDOM.getBoundingClientRect();
     indicator.style.display = 'block';
     indicator.style.left = `${content.left}px`;
     indicator.style.width = `${content.width}px`;
-    indicator.style.top = `${view.documentTop + landingDocY - 1}px`;
+    indicator.style.top = `${landingY(view, landing) - 1}px`;
   };
   /** Scrolls while the pointer is near the editor's top or bottom edge. */
   const autoScroll = () => {
@@ -83,7 +100,10 @@ function startDrag(view: EditorView, down: PointerEvent): void {
     let step = 0;
     if (lastY < box.top + AUTOSCROLL_EDGE) step = -Math.ceil(((box.top + AUTOSCROLL_EDGE - lastY) / AUTOSCROLL_EDGE) * AUTOSCROLL_MAX_STEP);
     else if (lastY > box.bottom - AUTOSCROLL_EDGE) step = Math.ceil(((lastY - (box.bottom - AUTOSCROLL_EDGE)) / AUTOSCROLL_EDGE) * AUTOSCROLL_MAX_STEP);
+    // Out of the edge zone or already at the limit: stop; the next pointer move starts it again.
     if (step === 0) return;
+    const sc = view.scrollDOM;
+    if (step < 0 ? sc.scrollTop <= 0 : sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 1) return;
     step = Math.max(-AUTOSCROLL_MAX_STEP, Math.min(AUTOSCROLL_MAX_STEP, step));
     view.scrollDOM.scrollTop += step; // the scroll listener redraws the indicator
     frame = requestAnimationFrame(autoScroll);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyChanges,
   applyDropSpotAnswer,
-  dropSpotLandingOffset,
+  dropSpotLanding,
   findDropSpot,
   hasDropSpot,
   insertAtDropSpot,
@@ -321,7 +321,7 @@ test('placeDropSpotChanges: CRLF note keeps every other line byte-identical', ()
   assert.equal(applyChanges(md, placeDropSpotChanges(md, 0)), `a\r\n${M}\r\n\r\nb\r\n`);
 });
 
-test('dropSpotLandingOffset: matches where placeDropSpotChanges puts the marker', () => {
+test('dropSpotLanding: matches where placeDropSpotChanges puts the marker', () => {
   const cases: [string, string][] = [
     ['a\nb\n\nc\n', 'a'],
     ['intro\n\n- x\n- y\n  more\n\nafter\n', '- x'],
@@ -332,17 +332,28 @@ test('dropSpotLandingOffset: matches where placeDropSpotChanges puts the marker'
   ];
   for (const [md, at] of cases) {
     const placed = applyChanges(md, placeDropSpotChanges(md, md.indexOf(at)));
-    assert.equal(dropSpotLandingOffset(md, md.indexOf(at)), placed.indexOf(M), `${JSON.stringify(md)} at ${at}`);
+    assert.equal(dropSpotLanding(md, md.indexOf(at)).offset, placed.indexOf(M), `${JSON.stringify(md)} at ${at}`);
   }
 });
 
-test('dropSpotLandingOffset: after the last line without a break -> md.length', () => {
-  assert.equal(dropSpotLandingOffset('a\nb', 3), 3);
+test('dropSpotLanding: after the last line without a break -> md.length', () => {
+  assert.deepEqual(dropSpotLanding('a\nb', 3), { offset: 3, blankBefore: false });
 });
 
-test('dropSpotLandingOffset: an old marker is ignored when finding the slot', () => {
+test('dropSpotLanding: an old marker is ignored when finding the slot', () => {
   const md = `- x\n${M}\n- y\n\nz\n`;
   const placed = applyChanges(md, placeDropSpotChanges(md, 0));
   // The old marker line is removed, so offsets after it shift by its length.
-  assert.equal(dropSpotLandingOffset(md, 0) - (M.length + 1), placed.indexOf(M));
+  assert.equal(dropSpotLanding(md, 0).offset - (M.length + 1), placed.indexOf(M));
+});
+
+test('dropSpotLanding: an HTML block ending the note gets a blank line before the marker', () => {
+  const md = 'p\n\n<details>\nx\n</details>';
+  const landing = dropSpotLanding(md, md.indexOf('x'));
+  assert.deepEqual(landing, { offset: md.length, blankBefore: true });
+  const placed = applyChanges(md, placeDropSpotChanges(md, md.indexOf('x')));
+  assert.equal(placed, `${md}\n\n${M}`);
+  // The marker sits one blank line below the note's last line.
+  assert.equal(placed.indexOf(M), landing.offset + 2);
+  assert.equal(dropSpotLanding('a\n\nb\n', 0).blankBefore, false);
 });
