@@ -299,11 +299,22 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
     }
   }, [askConflict, keepBoth, m, path, reloadFromDisk, setEditLocked]);
 
+  /** A file the shell asked to open while the conflict sheet was up: opened after the answer. */
+  const waitingNextRef = useRef<Screen | null>(null);
+  const requestLeaveRef = useRef<((next?: Screen) => boolean) | null>(null);
   const resolveConflict = useCallback((choice: ConflictChoice) => {
     setConflictOpen(false);
     const resolve = conflictResolveRef.current;
     conflictResolveRef.current = null;
     resolve?.(choice);
+    const waiting = waitingNextRef.current;
+    if (waiting) {
+      waitingNextRef.current = null;
+      // The answered save finishes first (it keeps or reloads the text), then leave + open.
+      void phoneSaveQueue.idle().then(() => {
+        if (aliveRef.current) requestLeaveRef.current?.(waiting);
+      });
+    }
   }, []);
 
   /** Saves the editor text (one save at a time, in the phone-wide queue). */
@@ -510,15 +521,20 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
    */
   const leaveKeepingDraft = useCallback(
     async (next?: Screen) => {
-      const d = currentDraft();
-      const kept = d !== null && hasUnsavedEdits();
+      const unsaved = hasUnsavedEdits();
+      // No draft source (e.g. the root id is unknown) but unsaved edits: journal the editor text
+      // anyway, so it is never dropped silently.
+      const d =
+        currentDraft() ??
+        (unsaved ? { rootId: rootIdRef.current ?? '', path, text: contentRef.current, baseHash: baseHashRef.current } : null);
+      const kept = d !== null && unsaved;
       if (kept && d) await phoneJournal.write(d, { force: true });
       await phoneJournal.idle();
       loadedRef.current = false; // nothing more to save from this screen
       if (kept) notifyRef.current(m.editLeftKeptDraft);
       onLeave(next);
     },
-    [currentDraft, hasUnsavedEdits, m, onLeave]
+    [currentDraft, hasUnsavedEdits, m, onLeave, path]
   );
 
   // Leaving (back button, back gesture, a file opened from the shell): only once the text is
@@ -530,6 +546,12 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
     (next?: Screen): boolean => {
       if (next) nextRef.current = next;
       if (leavingRef.current) return true;
+      if (next && conflictResolveRef.current) {
+        // The conflict sheet is waiting for an answer: keep the open request until it is given.
+        nextRef.current = undefined;
+        waitingNextRef.current = next;
+        return true;
+      }
       leavingRef.current = true;
       void (async () => {
         try {
@@ -570,6 +592,7 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
     [clearAutoSave, hasUnsavedEdits, leaveKeepingDraft, m, onLeave]
   );
 
+  requestLeaveRef.current = requestLeave;
   useEffect(() => {
     setLeaveGuard(requestLeave);
     return () => setLeaveGuard(null);

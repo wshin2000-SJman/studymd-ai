@@ -22,3 +22,18 @@ test('scrollTopFor is the inverse and clamps', () => {
   assert.equal(scrollTopFor(Number.NaN, 2000, 1000), 0);
   assert.equal(scrollTopFor(0.5, 800, 1000), 0);
 });
+
+test('positionSavesDone waits for tracked saves, even failed ones', async () => {
+  const { trackPositionSave, positionSavesDone } = await import('../src/mobile/readerPos.ts');
+  let release!: () => void;
+  let done = false;
+  trackPositionSave(new Promise<void>((r) => (release = r)));
+  trackPositionSave(Promise.reject(new Error('x')));
+  const waiting = positionSavesDone().then(() => (done = true));
+  await Promise.resolve();
+  assert.equal(done, false);
+  release();
+  await waiting;
+  assert.equal(done, true);
+  await positionSavesDone(); // nothing pending: resolves at once
+});

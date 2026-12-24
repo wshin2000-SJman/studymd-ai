@@ -44,7 +44,12 @@ async function boot(): Promise<void> {
   // storage, the first API call below does). Any failure (old server, network) = desktop UI.
   let mobile = false;
   try {
-    mobile = (await getCapabilities()).mobile === true;
+    // Never a blank page: no answer within 3 s counts as a failure (= desktop UI).
+    mobile =
+      (await Promise.race([
+        getCapabilities(),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('capabilities timeout')), 3000)),
+      ])).mobile === true;
   } catch {
     mobile = false;
   }

@@ -51,3 +51,11 @@ test('missing files are not offered', () => {
   const files = [f('a.md', OLD)];
   assert.equal(pickForgotten(files, { 'a.md': { opened: '2026-01-01', missing_since: '2026-06-01' } }, TODAY, null), null);
 });
+
+test('entries whose dates do not parse are never picked', () => {
+  const files = [f('bad.md', 'garbage'), f('ok.md', OLD)];
+  assert.equal(pickForgotten(files, {}, TODAY, null), 'ok.md');
+  assert.equal(pickForgotten([f('bad.md', 'garbage')], {}, TODAY, null), null);
+  assert.equal(pickForgotten([f('a.md', OLD)], { 'a.md': { opened: 'nonsense' } }, TODAY, null), null);
+  assert.equal(pickForgotten([f('a.md', OLD)], {}, 'not-a-date', null), null);
+});

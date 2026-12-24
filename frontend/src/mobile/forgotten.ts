@@ -29,13 +29,15 @@ export function pickForgotten(
   shown: { day: string; path: string } | null
 ): string | null {
   const t = dayNumber(today);
+  if (Number.isNaN(t)) return null;
   const candidates = files
     .filter((f) => {
       const pos = positions[f.path];
       if (pos?.missing_since) return false;
       // Edited recently (e.g. on the desktop) means not forgotten, whatever the last open was.
-      if (!f.updated_at || t - dayNumber(f.updated_at) < DAYS) return false;
-      if (pos && t - dayNumber(pos.opened) < DAYS) return false;
+      // `!(x >= DAYS)` so a date that does not parse (NaN) is never picked.
+      if (!f.updated_at || !(t - dayNumber(f.updated_at) >= DAYS)) return false;
+      if (pos && !(t - dayNumber(pos.opened) >= DAYS)) return false;
       return true;
     })
     .map((f) => f.path)

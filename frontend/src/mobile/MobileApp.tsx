@@ -66,6 +66,22 @@ export default function MobileApp() {
     setStack(next);
   }, []);
 
+  /** A due PDF handed to the shell from the review card: rated when its viewer closes. */
+  const [pendingReview, setPendingReview] = useState<string | null>(null);
+  const pendingReviewRef = useRef<string | null>(null);
+  const setPending = useCallback((path: string | null) => {
+    pendingReviewRef.current = path;
+    setPendingReview(path);
+  }, []);
+  const [pdfRateOpen, setPdfRateOpen] = useState<string | null>(null);
+  const pdfRateOpenRef = useRef<string | null>(null);
+  pdfRateOpenRef.current = pdfRateOpen;
+
+  const closePdfRate = useCallback(() => {
+    setPdfRateOpen(null);
+    setPending(null);
+  }, [setPending]);
+
   /** One step back, no questions asked. */
   const popScreen = useCallback((): boolean => {
     const r = back(stackRef.current);
@@ -81,10 +97,15 @@ export default function MobileApp() {
 
   /** Back button / back gesture. True = handled (also while the edit screen stays to save). */
   const goBack = useCallback((): boolean => {
+    // The PDF rating sheet is on top of the screen: back closes it first.
+    if (pdfRateOpenRef.current) {
+      closePdfRate();
+      return true;
+    }
     const top = stackRef.current[stackRef.current.length - 1];
     if (top?.kind === 'edit' && leaveGuardRef.current) return leaveGuardRef.current();
     return popScreen();
-  }, [popScreen]);
+  }, [popScreen, closePdfRate]);
 
   // Lists are drawn again after a file change (the key of the library screen).
   const [libTick, setLibTick] = useState(0);
@@ -127,15 +148,6 @@ export default function MobileApp() {
     };
   }, []);
 
-  /** A due PDF handed to the shell from the review card: rated when its viewer closes. */
-  const [pendingReview, setPendingReview] = useState<string | null>(null);
-  const pendingReviewRef = useRef<string | null>(null);
-  const setPending = useCallback((path: string | null) => {
-    pendingReviewRef.current = path;
-    setPendingReview(path);
-  }, []);
-  const [pdfRateOpen, setPdfRateOpen] = useState<string | null>(null);
-
   /** PDFs open in the shell's own viewer at the page they were left on; no reader screen. */
   const openPdfFile = useCallback(
     async (path: string, fromReview?: boolean) => {
@@ -145,6 +157,8 @@ export default function MobileApp() {
       }
       const positions = await getPositions(localToday()).catch(() => ({}) as Record<string, { page: number | null }>);
       if (openPdf(path, positions[path]?.page ?? 0) === 'not-in-shell') setNotice(t().mobilePdfOnPhone);
+      // No "viewer opened" signal comes back from the shell: pending is set right after the call
+      // and cleared by the next open/close of a PDF.
       else setPending(fromReview ? path : null);
     },
     [setPending]
@@ -193,7 +207,11 @@ export default function MobileApp() {
       } catch {
         next = undefined;
       }
-      if (stackRef.current[stackRef.current.length - 1] !== cur) return; // the user went elsewhere meanwhile
+      if (stackRef.current[stackRef.current.length - 1] !== cur) {
+        // The user went elsewhere meanwhile: no next item, just show the new state when back.
+        setLibTick((n) => n + 1);
+        return;
+      }
       const nextKind = next ? fileKindOf(next.path) : null;
       if (next && nextKind && nextKind !== 'pdf') {
         const screen: Screen = { kind: 'reader', path: next.path, fileKind: nextKind, fromReview: true };
@@ -357,17 +375,14 @@ export default function MobileApp() {
       ) : null}
       {recovery}
       {pdfRateOpen && pendingReview === pdfRateOpen ? (
-        <div className="mtl-sheet__backdrop" data-testid="pdf-review-sheet">
+        <div className="mtl-sheet__backdrop" data-testid="pdf-review-sheet" onClick={closePdfRate}>
           <div className="mtl-sheet" role="dialog" aria-label={m.reviewBarLabel} onClick={(e) => e.stopPropagation()}>
             <p className="mtl-sheet__title">{pdfRateOpen.split('/').pop()}</p>
             <ReviewBar busy={false} onRate={(r) => void rateReviewOf(pdfRateOpen, r, true)} />
             <button
               type="button"
               className="mtl-mobile__btn mtl-mobile__btn--wide"
-              onClick={() => {
-                setPdfRateOpen(null);
-                setPending(null);
-              }}
+              onClick={closePdfRate}
             >
               {m.mobileClose}
             </button>

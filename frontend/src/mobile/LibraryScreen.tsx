@@ -18,6 +18,7 @@ import FileRow, { displayName, kindOf } from './FileRow.tsx';
 import FileActionSheet, { type FileChange, type SheetTarget } from './FileActionSheet.tsx';
 import NotesFolderBanner, { folderErrorMessage } from './NotesFolderBanner.tsx';
 import ReviewCard from './ReviewCard.tsx';
+import { positionSavesDone } from './readerPos.ts';
 import { loadMobileSettings } from './settings.ts';
 import { FORGOTTEN_SHOWN_KEY, pickForgotten } from './forgotten.ts';
 
@@ -69,6 +70,8 @@ export default function LibraryScreen({
     let alive = true;
     (async () => {
       try {
+        // Coming back from the reader: its position save (= "opened") may still be on its way.
+        await positionSavesDone();
         const [list, folders, positions, caps, review] = await Promise.all([
           listNotesInfo({ kinds: 'all' }),
           listFolders().catch(() => [] as string[]),

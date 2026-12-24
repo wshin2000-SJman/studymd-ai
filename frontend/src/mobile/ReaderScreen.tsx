@@ -25,7 +25,7 @@ import { kindOf, type FileKind } from './FileRow.tsx';
 import { loadMobileSettings, type TextSize } from './settings.ts';
 import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
 import ReviewBar from './ReviewBar.tsx';
-import { scrollFraction, scrollTopFor } from './readerPos.ts';
+import { scrollFraction, scrollTopFor, trackPositionSave } from './readerPos.ts';
 
 const FONT_SIZE: Record<TextSize, string> = { s: '15px', m: '17px', l: '19px', xl: '22px' };
 /** Wait this long after scrolling stops before saving the position. */
@@ -104,7 +104,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
     saveTimer.current = null;
     const pos = fractionRef.current;
     if (pos === null) return;
-    void putPosition({ path, pos, page: null, today: localToday() }).catch(() => {});
+    trackPositionSave(putPosition({ path, pos, page: null, today: localToday() }));
   }, [path]);
 
   // Restore once, after the text is first drawn (and once more if late styles/math moved it).
@@ -120,6 +120,10 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
       if (top === el.scrollTop) return; // no scroll event would come
       restoreScroll.current = true;
       el.scrollTop = top;
+      // A clamped restore may fire no scroll event: do not let the flag swallow a later save.
+      window.setTimeout(() => {
+        restoreScroll.current = false;
+      }, 300);
     };
     const raf = requestAnimationFrame(apply);
     const late = window.setTimeout(apply, 500);

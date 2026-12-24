@@ -60,7 +60,11 @@ export function installBridge(handlers: {
   pdfClosed?: (p: { path: string; page: number }) => void;
 }): () => void {
   window.mtlBack = handlers.back;
-  window.mtlOpen = handlers.open;
+  window.mtlOpen = (path) => {
+    // The shell is outside our control: only a non-empty string is a path.
+    if (typeof path !== 'string' || path === '') return;
+    handlers.open(path);
+  };
   window.mtlPdfClosed = (arg) => pdfClosed(arg, handlers.pdfClosed);
   return () => {
     delete window.mtlBack;

@@ -2300,7 +2300,7 @@ export default function App() {
                   <span className="shrink-0 text-[11px] text-slate-500">{tr.htmlReadOnly}</span>
                 </header>
                 <div className="relative min-h-0 flex-1">
-                  <Suspense fallback={null}>
+                  <Suspense fallback={<div className="p-4 text-sm text-slate-500">{tr.htmlLoading}</div>}>
                     <HtmlViewer key={htmlPath} path={htmlPath} />
                   </Suspense>
                 </div>
