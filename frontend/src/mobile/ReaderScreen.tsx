@@ -11,6 +11,7 @@ import {
   putPosition,
   removeReview,
   type PositionEntry,
+  type ReviewRating,
 } from '../api/client.ts';
 import { RichMarkdown } from '../components/RichMarkdown.tsx';
 import HtmlViewer from '../components/HtmlViewer.tsx';
@@ -23,6 +24,7 @@ import type { Screen } from './nav.ts';
 import { kindOf, type FileKind } from './FileRow.tsx';
 import { loadMobileSettings, type TextSize } from './settings.ts';
 import FileActionSheet, { type FileChange } from './FileActionSheet.tsx';
+import ReviewBar from './ReviewBar.tsx';
 import { scrollFraction, scrollTopFor } from './readerPos.ts';
 
 const FONT_SIZE: Record<TextSize, string> = { s: '15px', m: '17px', l: '19px', xl: '22px' };
@@ -38,13 +40,15 @@ interface Props {
   onBack: () => void;
   onChanged: (c: FileChange) => void;
   notify: (text: string) => void;
+  /** Set while reviewing: shows the rating bar. */
+  onRate?: (rating: ReviewRating) => Promise<void>;
 }
 
 /**
  * Reading screen for a note (Markdown) or an HTML file. It never saves the note: editing is the
  * ✏️ button (edit screen). Remembers where you were as a scroll fraction (PUT /api/positions).
  */
-export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, notify }: Props) {
+export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, notify, onRate }: Props) {
   const m = useT();
   const today = localToday();
   const [settings] = useState(loadMobileSettings);
@@ -53,6 +57,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
   const [starred, setStarred] = useState<boolean | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [sheet, setSheet] = useState<'menu' | 'info' | null>(null);
+  const [rating, setRating] = useState(false);
   const linksOn = useLinksFeature();
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -211,6 +216,19 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
     }
   }, [starred, path, showMessage, m]);
 
+  const rate = useCallback(
+    async (r: ReviewRating) => {
+      if (!onRate) return;
+      setRating(true);
+      try {
+        await onRate(r);
+      } finally {
+        setRating(false);
+      }
+    },
+    [onRate]
+  );
+
   const title = path.split('/').pop() || path;
   const kindLabel = fileKind === 'md' ? m.mobileKindMd : m.mobileKindHtml;
 
@@ -281,6 +299,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
           )}
         </div>
       )}
+      {onRate ? <ReviewBar busy={rating} onRate={(r) => void rate(r)} /> : null}
       {sheet === 'menu' ? (
         <FileActionSheet
           target={{ type: 'file', path, kind: fileKind }}

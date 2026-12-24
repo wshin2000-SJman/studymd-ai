@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/index.ts';
-import { back, dropFromStack, push, renameInStack, ROOT, type Screen } from './nav.ts';
+import { back, dropFromStack, push, renameInStack, replaceTop, ROOT, type Screen } from './nav.ts';
 import { inShell, installBridge, openPdf } from './bridge.ts';
-import { getPositions, listDrafts, localToday, serverDraftStore, setHistoryWarningHandler } from '../api/client.ts';
+import {
+  getErrorStatus,
+  getPositions,
+  getReview,
+  listDrafts,
+  localToday,
+  rateReview,
+  serverDraftStore,
+  setHistoryWarningHandler,
+  type ReviewRating,
+} from '../api/client.ts';
 import { scanDrafts } from '../utils/drafts.ts';
 import { idbDraftStore } from '../utils/draftStoreIdb.ts';
 import LibraryScreen from './LibraryScreen.tsx';
@@ -139,6 +149,44 @@ export default function MobileApp() {
     [openPdfFile]
   );
 
+  /**
+   * A rating from the review bar: saved, then the next due item opens in place of this one, or
+   * the library when none is left. A file that is gone (409) is noted and skipped.
+   */
+  const rateCurrent = useCallback(
+    async (rating: ReviewRating): Promise<void> => {
+      const cur = stackRef.current[stackRef.current.length - 1];
+      if (cur?.kind !== 'reader') return;
+      const today = localToday();
+      try {
+        await rateReview(cur.path, rating, today);
+      } catch (err) {
+        const status = getErrorStatus(err);
+        if (status === 409) setNotice(t().reviewFileGone);
+        else if (status !== 404) {
+          // 404: no longer in the list (rated elsewhere), carry on with the next one.
+          setNotice(t().reviewRateFailed((err as Error).message));
+          return;
+        }
+      }
+      let next: { path: string; kind: string } | undefined;
+      try {
+        next = (await getReview(today)).due.find((i) => i.path !== cur.path && i.kind !== 'pdf');
+      } catch {
+        next = undefined;
+      }
+      if (stackRef.current[stackRef.current.length - 1] !== cur) return; // the user went elsewhere meanwhile
+      if (next) {
+        setStackNow(replaceTop(stackRef.current, { kind: 'reader', path: next.path, fileKind: fileKindOf(next.path), fromReview: true }));
+      } else {
+        const r = back(stackRef.current);
+        setStackNow(r.handled ? r.stack : ROOT);
+        setLibTick((n) => n + 1);
+      }
+    },
+    [setStackNow]
+  );
+
   /** The edit screen leaves (its text is safe), then `next` opens if given. */
   const leaveEdit = useCallback(
     (next?: Screen) => {
@@ -209,6 +257,7 @@ export default function MobileApp() {
           onBack={() => goBack()}
           onChanged={applyChange}
           notify={notify}
+          onRate={top.fromReview ? rateCurrent : undefined}
         />
         {recovery}
       </div>

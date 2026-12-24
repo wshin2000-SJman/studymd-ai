@@ -4,30 +4,22 @@ import {
   getCapabilities,
   getErrorStatus,
   getPositions,
+  getReview,
   listFolders,
   listNotesInfo,
   localToday,
   type Capabilities,
   type PositionEntry,
+  type ReviewList,
 } from '../api/client.ts';
 import type { NoteSummary } from '../types.ts';
 import type { Screen } from './nav.ts';
 import FileRow, { displayName, kindOf } from './FileRow.tsx';
 import FileActionSheet, { type FileChange, type SheetTarget } from './FileActionSheet.tsx';
 import NotesFolderBanner, { folderErrorMessage } from './NotesFolderBanner.tsx';
+import ReviewCard from './ReviewCard.tsx';
 import { loadMobileSettings } from './settings.ts';
 import { FORGOTTEN_SHOWN_KEY, pickForgotten } from './forgotten.ts';
-
-/** Today's review card slot. Task 12 fills it in; hidden while there is nothing to review. */
-function ReviewCard({ count }: { count: number }) {
-  const m = useT();
-  if (count <= 0) return null;
-  return (
-    <button type="button" className="mtl-card" data-testid="review-card">
-      {m.mobileReviewCard(count)}
-    </button>
-  );
-}
 
 function readShown(): { day: string; path: string } | null {
   try {
@@ -43,6 +35,7 @@ interface Data {
   folders: string[];
   positions: Record<string, PositionEntry>;
   caps: Capabilities | null;
+  review: ReviewList | null;
 }
 
 function open(file: { path: string; kind?: string }, go: (s: Screen) => void) {
@@ -76,13 +69,14 @@ export default function LibraryScreen({
     let alive = true;
     (async () => {
       try {
-        const [list, folders, positions, caps] = await Promise.all([
+        const [list, folders, positions, caps, review] = await Promise.all([
           listNotesInfo({ kinds: 'all' }),
           listFolders().catch(() => [] as string[]),
           getPositions(today).catch(() => ({}) as Record<string, PositionEntry>),
           getCapabilities().catch(() => null),
+          folder ? Promise.resolve(null) : getReview(today).catch(() => null),
         ]);
-        if (alive) setData({ notes: list.notes, folders, positions, caps });
+        if (alive) setData({ notes: list.notes, folders, positions, caps, review });
       } catch (err) {
         if (!alive) return;
         const banner = getErrorStatus(err) === 503 ? folderErrorMessage(err) : null;
@@ -165,7 +159,16 @@ export default function LibraryScreen({
           <button type="button" className="mtl-search" onClick={() => go({ kind: 'search' })} data-testid="search-field">
             {m.mobileSearchPlaceholder}
           </button>
-          <ReviewCard count={0} />
+          <ReviewCard
+            due={data.review?.due ?? []}
+            missing={data.review?.missing ?? []}
+            notes={noteByPath}
+            onOpen={(i) => {
+              const k = kindOf(i.kind, i.path);
+              // PDFs go to the shell's viewer (no rating bar there).
+              go({ kind: 'reader', path: i.path, fileKind: k, fromReview: k !== 'pdf' });
+            }}
+          />
           {forgotten ? (
             <section className="mtl-card" data-testid="forgotten-card">
               <h2 className="mtl-h2">{m.mobileForgottenTitle}</h2>

@@ -1,6 +1,7 @@
 export type Screen =
   | { kind: 'library'; folder?: string }
-  | { kind: 'reader'; path: string; fileKind: 'md' | 'html' | 'pdf' }
+  /** `fromReview`: opened from the review card; the reader shows the rating bar. */
+  | { kind: 'reader'; path: string; fileKind: 'md' | 'html' | 'pdf'; fromReview?: boolean }
   | { kind: 'edit'; path: string }
   | { kind: 'search' }
   | { kind: 'settings' }

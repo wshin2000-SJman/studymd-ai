@@ -1,0 +1,340 @@
+"""Phone library, reader, html sandbox and review mode (runs in the Playwright container, see run.sh).
+
+Chromium at 393x851 with touch, against the phone host server (`mtl-mobile-host`). The fixture
+library is written here: a CRLF + BOM note, an html file with an image, an inline script, a
+`fetch('https://example.com')`, a `parent.document` access and a sessionStorage read, and a PDF.
+
+Named cases (each prints `case <name>` when it passes):
+  phone_layout_has_no_small_targets, open_and_back_sends_no_put, back_order,
+  html_sandbox_blocks_network_and_token, review_flow, rename_keeps_review
+Env: MTL_PORT, MTL_LAUNCH_URL, NOTES_DIR, WORK (see lib.py)
+"""
+import json
+import sys
+import time
+
+from playwright.sync_api import sync_playwright
+
+from lib import LAUNCH, PORT, VIEWPORT, exists, ok, path, read, start_forwarder, write, write_bytes
+
+# 1x1 red PNG.
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+    "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+)
+BOM_CRLF = b"\xef\xbb\xbfWindows note\r\nline two\r\nline three"
+
+HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sandbox</title></head>
+<body>
+<p id="txt">before</p>
+<img id="pic" src="pic.png" width="40" height="40" alt="pic">
+<pre id="out"></pre>
+<script>
+document.getElementById('txt').textContent = 'after';
+var out = {};
+try { void parent.document.title; out.parent = 'reached'; } catch (e) { out.parent = 'blocked'; }
+try { out.token = sessionStorage.getItem('mtl_session_token'); out.ss = 'reached'; } catch (e) { out.ss = 'blocked'; }
+fetch('https://example.com').then(function () { out.fetch = 'reached'; }, function () { out.fetch = 'blocked'; })
+  .then(function () { document.getElementById('out').textContent = JSON.stringify(out); });
+</script>
+</body></html>
+"""
+
+DAY1 = "2026-03-10"
+DAY2 = "2026-03-11"
+DAY3 = "2026-03-12"
+DAY5 = "2026-03-14"
+
+
+def seed():
+    write_bytes("crlf.md", BOM_CRLF)
+    for name in ("star-a", "star-b", "ren", "gone", "vanish"):
+        write(f"{name}.md", f"# {name}\n\ntext of {name}\n")
+    write("page.html", HTML)
+    write_bytes("pic.png", PNG)
+    write_bytes("doc.pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+
+
+def main():
+    seed()
+    start_forwarder(PORT, "host.docker.internal")
+    puts = []  # every PUT /api/note
+    external = []  # every request that left for another site
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        ctx = browser.new_context(viewport=VIEWPORT, has_touch=True, is_mobile=True, locale="ko-KR")
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("request", lambda r: puts.append(r.url) if r.method == "PUT" and "/api/note?" in r.url else None)
+        page.on("request", lambda r: external.append(r.url) if "example.com" in r.url else None)
+
+        def pump(cond, timeout, what):
+            end = time.time() + timeout
+            while time.time() < end:
+                v = cond()
+                if v:
+                    return v
+                page.wait_for_timeout(100)
+            raise AssertionError(f"timed out waiting for: {what}")
+
+        def row(rel):
+            return page.locator(f'[data-testid="files"] li[data-path="{rel}"]')
+
+        def on_library():
+            return page.locator('[data-testid="open-trash"]').count() > 0
+
+        def home():
+            for _ in range(10):
+                if on_library():
+                    page.wait_for_selector('[data-testid="files"]')
+                    return
+                page.evaluate("window.mtlBack && window.mtlBack()")
+                page.wait_for_timeout(300)
+            raise AssertionError("could not get back to the library")
+
+        def open_reader(rel):
+            row(rel).locator(".mtl-row__main").click()
+            page.wait_for_selector('[data-testid="reader"]')
+
+        def api(method, url, body=None):
+            return page.evaluate(
+                """async ([m, u, b]) => {
+                  const t = sessionStorage.getItem('mtl_session_token');
+                  const h = { 'X-StudyMD-Token': t };
+                  if (b) h['Content-Type'] = 'application/json';
+                  const r = await fetch(u, { method: m, headers: h, body: b ? JSON.stringify(b) : undefined });
+                  return { status: r.status, body: await r.json().catch(() => null) };
+                }""",
+                [method, url, body],
+            )
+
+        def small_targets():
+            """Buttons and links of the screen itself that are smaller than 44x44 (page text links excluded)."""
+            return page.evaluate(
+                """() => {
+                  const bad = [];
+                  for (const el of document.querySelectorAll('button, a[href], input, select, [role="button"]')) {
+                    if (el.closest('article, .markdown-body, .cm-content')) continue;
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    if (r.width === 0 || r.height === 0 || s.visibility === 'hidden' || s.display === 'none') continue;
+                    if (el.type === 'hidden') continue;
+                    if (r.width < 43.5 || r.height < 43.5) {
+                      bad.push((el.getAttribute('aria-label') || el.textContent || el.tagName).trim().slice(0, 30)
+                        + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+                    }
+                  }
+                  return bad;
+                }"""
+            )
+
+        # ---------------------------------------------------------------- start
+        page.goto(LAUNCH)
+        page.wait_for_load_state("load")
+        page.wait_for_selector('[data-testid="mobile-app"]')
+        page.wait_for_selector('[data-testid="files"] li[data-path="crlf.md"]')
+        assert row("doc.pdf").count() == 1 and row("page.html").count() == 1, "fixture files not listed"
+
+        # ---------------------------------------------------------------- phone_layout_has_no_small_targets
+        found = {}
+        found["library"] = small_targets()
+        row("crlf.md").locator(".mtl-row__more").click()
+        page.wait_for_selector('[data-testid="file-sheet"]')
+        found["library file menu"] = small_targets()
+        page.keyboard.press("Escape")
+        page.locator('[data-testid="file-sheet"]').click(position={"x": 5, "y": 5})
+        page.wait_for_selector('[data-testid="file-sheet"]', state="detached")
+        open_reader("crlf.md")
+        page.wait_for_selector('[data-testid="reader-body"] article')
+        found["reader"] = small_targets()
+        page.get_by_role("button", name="더 보기").click()
+        page.wait_for_selector('[data-testid="file-sheet"]')
+        found["reader menu"] = small_targets()
+        page.locator('[data-testid="file-sheet"]').click(position={"x": 5, "y": 5})
+        page.wait_for_selector('[data-testid="file-sheet"]', state="detached")
+        page.get_by_role("button", name="편집").click()
+        page.wait_for_selector('[data-testid="edit-screen"] .cm-content')
+        found["edit"] = small_targets()
+        page.evaluate("window.mtlBack()")
+        page.wait_for_selector('[data-testid="reader"]')
+        home()
+        open_reader("page.html")
+        page.wait_for_selector('[data-testid="html-viewer"]')
+        page.wait_for_selector("iframe")
+        found["html reader"] = small_targets()
+        home()
+        found = {k: v for k, v in found.items() if v}
+        assert not found, f"small touch targets: {found}"
+        ok("case phone_layout_has_no_small_targets (library, menus, reader, edit, html reader)")
+
+        # ---------------------------------------------------------------- open_and_back_sends_no_put
+        before = read("crlf.md")
+        puts.clear()
+        open_reader("crlf.md")
+        pump(lambda: "Windows note" in page.locator('[data-testid="reader-body"]').inner_text(), 5, "reader text")
+        text = page.locator('[data-testid="reader-body"]').inner_text()
+        assert "﻿" not in text and "\r" not in text, repr(text)
+        page.get_by_role("button", name="편집").click()
+        page.wait_for_selector('[data-testid="edit-screen"] .cm-content')
+        page.wait_for_timeout(2500)  # past the 2 s draft timer and the autosave delay
+        page.locator('[data-testid="edit-back"]').click()
+        page.wait_for_selector('[data-testid="reader"]')
+        page.wait_for_timeout(500)
+        page.get_by_role("button", name="뒤로").first.click()
+        page.wait_for_selector('[data-testid="open-trash"]')
+        page.wait_for_timeout(800)
+        assert puts == [], f"PUT /api/note sent: {puts}"
+        assert read("crlf.md") == before, "the CRLF/BOM file changed"
+        ok("case open_and_back_sends_no_put (CRLF + BOM note opened in reader and editor, bytes unchanged)")
+
+        # ---------------------------------------------------------------- back_order
+        open_reader("crlf.md")
+        page.get_by_role("button", name="편집").click()
+        page.wait_for_selector('[data-testid="edit-screen"] .cm-content')
+        assert page.evaluate("window.mtlBack()") is True
+        page.wait_for_selector('[data-testid="reader"]')
+        assert page.locator('[data-testid="edit-screen"]').count() == 0, "edit -> back did not leave the editor"
+        assert page.evaluate("window.mtlBack()") is True
+        page.wait_for_selector('[data-testid="open-trash"]')
+        assert page.locator('[data-testid="reader"]').count() == 0, "reader -> back did not reach the library"
+        assert page.evaluate("window.mtlBack()") is False, "mtlBack at the library root must return false"
+        assert on_library(), "root back left the library"
+        ok("case back_order (edit -> reader -> library; mtlBack() is false at the root)")
+
+        # ---------------------------------------------------------------- PDF row (outside the shell)
+        row("doc.pdf").locator(".mtl-row__main").click()
+        page.wait_for_selector('[data-testid="mobile-notice"]')
+        assert "PDF는 휴대폰 앱에서 열립니다" in page.locator('[data-testid="mobile-notice"]').inner_text()
+        assert page.locator('[data-testid="reader"]').count() == 0, "a PDF opened a reader outside the shell"
+        ok("PDF row outside the shell shows the notice and opens nothing")
+        page.wait_for_selector('[data-testid="mobile-notice"]', state="detached", timeout=8000)
+
+        # ---------------------------------------------------------------- html_sandbox_blocks_network_and_token
+        open_reader("page.html")
+        page.wait_for_selector("iframe")
+        frame = page.frame_locator("iframe")
+        pump(lambda: frame.locator("#out").inner_text().strip().startswith("{"), 10, "the page's own result")
+        assert frame.locator("#txt").inner_text() == "after", "the inline script did not run"
+        result = json.loads(frame.locator("#out").inner_text())
+        assert result["fetch"] == "blocked", f"fetch to example.com was not blocked: {result}"
+        assert result["parent"] == "blocked", f"parent.document was reachable: {result}"
+        assert result["ss"] == "blocked", f"sessionStorage was reachable: {result}"
+        token = page.evaluate("sessionStorage.getItem('mtl_session_token')")
+        assert token and token not in json.dumps(result), "the session token leaked into the page"
+        assert page.evaluate("sessionStorage.getItem('mtl_session_token')") == token, "app token changed"
+        pump(lambda: frame.locator("#pic").evaluate("e => e.complete && e.naturalWidth > 0"), 5, "image loaded")
+        assert not external, f"a request left for example.com: {external}"
+        ok("case html_sandbox_blocks_network_and_token (script ran, fetch/parent/sessionStorage blocked, image loaded)")
+        home()
+
+        # ---------------------------------------------------------------- review: at a fixed day
+        def card():
+            return page.locator('[data-testid="review-card"]')
+
+        def due_rows():
+            return card().locator("li[data-path]:not([data-missing])")
+
+        def set_day(day, reload=True):
+            page.clock.set_fixed_time(f"{day}T12:00:00")
+            if reload:
+                page.reload()
+                page.wait_for_load_state("load")
+                page.wait_for_selector('[data-testid="files"]')
+
+        def star(rel):
+            open_reader(rel)
+            btn = page.locator('[data-testid="reader-star"]')
+            pump(lambda: btn.is_enabled(), 5, "star button enabled")
+            assert btn.get_attribute("aria-pressed") == "false"
+            btn.click()
+            pump(lambda: btn.get_attribute("aria-pressed") == "true", 5, "starred")
+            home()
+
+        set_day(DAY1)
+        assert page.evaluate("new Date().getDate()") == 10
+        for name in ("star-a", "star-b", "vanish", "gone"):
+            star(f"{name}.md")
+        assert card().count() == 0, "review card visible with nothing due"
+
+        # ---------------------------------------------------------------- review_flow
+        import os
+
+        os.remove(path("gone.md"))
+        set_day(DAY2)
+        card().wait_for(timeout=8000)
+        pump(lambda: due_rows().count() == 3, 5, "three due rows")
+        assert due_rows().first.locator(".mtl-row__sub").inner_text() == "1일 전에 봤어요"
+        gone = card().locator('li[data-path="gone.md"]')
+        assert gone.count() == 1 and gone.get_attribute("data-missing") == "1", "missing entry not shown greyed"
+        assert "파일을 찾을 수 없음" in gone.inner_text()
+        assert gone.locator(".mtl-row__main").is_disabled(), "missing entry is tappable"
+        assert not small_targets(), f"small targets with the review card: {small_targets()}"
+        ok("review card lists 3 due items (1일 전에 봤어요) and a greyed, untappable missing one")
+
+        seen = []
+        saw_gone_notice = False
+        due_rows().first.locator(".mtl-row__main").click()
+        for _ in range(6):
+            page.wait_for_selector('[data-testid="reader"]')
+            bar = page.locator('[data-testid="review-bar"]')
+            bar.wait_for(timeout=5000)
+            title = page.locator(".mtl-mobile__title").first.inner_text()
+            assert title not in seen, f"{title} opened twice"
+            seen.append(title)
+            labels = [b.inner_text() for b in bar.locator("button").all()]
+            assert labels == ["😊 잘 기억나요", "🤔 가물가물해요", "✅ 이제 다 알아요"], labels
+            assert all(h >= 44 for h in bar.locator("button").evaluate_all("els => els.map(e => e.getBoundingClientRect().height)"))
+            assert not small_targets(), small_targets()
+            if title == "vanish.md":
+                os.remove(path("vanish.md"))
+                bar.locator('[data-rating="remember"]').click()
+                page.wait_for_selector('[data-testid="mobile-notice"]')
+                assert "찾을 수 없" in page.locator('[data-testid="mobile-notice"]').inner_text()
+                saw_gone_notice = True
+            elif title == "star-a.md":
+                bar.locator('[data-rating="remember"]').click()
+            else:
+                bar.locator('[data-rating="know"]').click()
+            page.wait_for_timeout(600)
+            if on_library():
+                break
+        assert on_library(), f"still in the reader after {seen}"
+        assert sorted(seen) == ["star-a.md", "star-b.md", "vanish.md"], seen
+        assert saw_gone_notice
+        pump(lambda: due_rows().count() == 0, 5, "no due rows after the last rating")
+        r = api("GET", f"/api/review?today={DAY2}")["body"]
+        assert not [i for i in r["due"] if i["path"] in ("star-a.md", "star-b.md")], r["due"]
+        a = [i for i in r["all"] if i["path"] == "star-a.md"]
+        assert a and a[0]["step"] == 1 and a[0]["due"] == DAY5, a
+        assert not [i for i in r["all"] if i["path"] == "star-b.md"], "know left star-b in the list"
+        ok("case review_flow (star on day 1, day 2 card, remember -> due in 3 days, know -> removed, 409 notice, back to the library)")
+
+        # ---------------------------------------------------------------- rename_keeps_review
+        star("ren.md")
+        row("ren.md").locator(".mtl-row__more").click()
+        page.locator('[data-testid="action-rename"]').click()
+        page.locator('[data-testid="name-input"]').fill("ren2")
+        page.locator('[data-testid="name-ok"]').click()
+        pump(lambda: exists("ren2.md") and not exists("ren.md"), 5, "rename on disk")
+        r = api("GET", f"/api/review?today={DAY3}")["body"]
+        paths = [i["path"] for i in r["all"]]
+        assert "ren2.md" in paths and "ren.md" not in paths, paths
+        set_day(DAY3)
+        card().wait_for(timeout=8000)
+        pump(lambda: card().locator('li[data-path="ren2.md"]:not([data-missing])').count() == 1, 5, "renamed note in the card")
+        assert card().locator('li[data-path="ren.md"]').count() == 0
+        ok("case rename_keeps_review (renamed starred note stays due under its new name)")
+
+        assert not errors, f"page errors: {errors}"
+        browser.close()
+    print("ALL OK")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AssertionError as e:
+        print(f"FAIL {e}")
+        sys.exit(1)
