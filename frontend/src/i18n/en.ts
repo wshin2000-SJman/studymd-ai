@@ -608,4 +608,7 @@ export const en: typeof ko = {
   syncLastAt: (when: string) => `Last synced: ${when}`,
   syncSummary: (up: number, down: number, conflicts: number) =>
     `Uploaded ${up} · Downloaded ${down}${conflicts > 0 ? ` · Conflict copies ${conflicts}` : ''}`,
+  syncNameClashes: (names: string) =>
+    `Some files were not synced because their names differ only in upper/lower case or in how Hangul is composed. Rename one of each pair: ${names}`,
+  syncFreshStart: 'The notes folder changed or one side was empty, so both sides were filled in again and nothing was deleted.',
 };

@@ -108,6 +108,26 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease
 
+      # Debug APKs are not shrunk, so the emulator tests never see what R8 removes from the
+      # release APK. Rust finds HttpBridge.send by name over JNI: it must survive R8.
+      - name: Check JNI entry points survive R8
+        run: |
+          set -euo pipefail
+          RELEASE_APK=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          DEXDUMP="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/dexdump"
+          WORK="$(mktemp -d)"
+          unzip -q -o "${RELEASE_APK}" 'classes*.dex' -d "${WORK}"
+          DUMP="${WORK}/dump.txt"
+          for dex in "${WORK}"/classes*.dex; do "${DEXDUMP}" "${dex}" >> "${DUMP}"; done
+          # Method headers look like "(in Lcom/mytinylibrary/app/HttpBridge;)", then name, then type.
+          grep -A2 -F '(in Lcom/mytinylibrary/app/HttpBridge;)' "${DUMP}" > "${WORK}/bridge.txt" || true
+          if ! grep -A1 -E "name +: 'send'" "${WORK}/bridge.txt" > "${WORK}/send.txt" \
+            || ! grep -qE "type +: '\(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;\[B\)Ljava/lang/String;'" "${WORK}/send.txt"; then
+            echo "::error::R8 removed or renamed HttpBridge.send(String, String, String, byte[]) in the release APK (see android/app/proguard-rules.pro)" >&2
+            exit 1
+          fi
+          echo "HttpBridge.send is present in the release APK"
+
       - name: Check ABIs and APK size
         run: |
           set -euo pipefail

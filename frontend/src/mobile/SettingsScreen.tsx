@@ -283,6 +283,10 @@ export default function SettingsScreen({ onSynced }: { onSynced?: () => void } =
               : ''}
           </p>
         ) : null}
+        {syncStatus?.last_summary?.fresh_start ? <p>{m.syncFreshStart}</p> : null}
+        {syncStatus?.last_summary?.name_clashes && syncStatus.last_summary.name_clashes.length > 0 ? (
+          <p role="status">{m.syncNameClashes(syncStatus.last_summary.name_clashes.join(', '))}</p>
+        ) : null}
         {syncError ? <p role="alert">{syncError}</p> : null}
       </section>
       <section className="mtl-setting">

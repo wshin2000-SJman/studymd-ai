@@ -606,4 +606,7 @@ export const ko = {
   syncLastAt: (when: string) => `마지막 동기화: ${when}`,
   syncSummary: (up: number, down: number, conflicts: number) =>
     `올림 ${up} · 받음 ${down}${conflicts > 0 ? ` · 충돌 사본 ${conflicts}` : ''}`,
+  syncNameClashes: (names: string) =>
+    `이름이 대소문자나 한글 입력 방식만 다른 파일이 있어 동기화하지 않았습니다. 한쪽 파일 이름을 바꿔 주세요: ${names}`,
+  syncFreshStart: '노트 폴더가 바뀌었거나 한쪽이 비어 있어서, 아무것도 지우지 않고 양쪽을 다시 채웠습니다.',
 };
