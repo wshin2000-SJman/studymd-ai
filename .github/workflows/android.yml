@@ -2,9 +2,10 @@ name: Android
 
 # PR: build the frontend, both phone servers (libmtl.so) and the debug APK, run the shell's tests on
 # an emulator (API 34 x86_64; minSdk stays 29, see the emulator step), and check the size of the arm64-v8a release APK (unsigned, no secrets).
-# Tag v*: build the signed arm64-v8a APK and attach it to the release that release.yml creates.
-# Run by hand (workflow_dispatch): the same signed build without attaching it (a dry run; without the
-# four signing secrets it stops at once with "secrets missing"). docs/android-signing.md.
+# Tag v*: run the tests, build the arm64-v8a APK unsigned, sign it in a separate job that runs no
+# build code (environment `android-signing`), and attach it to the release that release.yml creates.
+# Run by hand (workflow_dispatch): the same tested, signed build without attaching it (a dry run;
+# without the four signing secrets the sign job stops with "secrets missing"). docs/android-signing.md.
 on:
   pull_request:
     paths:
@@ -211,35 +212,56 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # A tag build used to ship without any test (audit A4): the release jobs below wait for these.
+  release-tests:
+    name: Tests before the release build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      # rust-server/build.rs needs frontend/dist/index.html, so build the frontend first.
+      - name: Test & build frontend
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Test Rust server (desktop build)
+        working-directory: rust-server
+        run: cargo test --locked
+
+      - name: Test Rust server (mobile build, the one in the APK)
+        working-directory: rust-server
+        run: cargo test --locked --no-default-features --features mobile
+
+  # Builds the UNSIGNED release APK. npm, cargo and Gradle (third-party build code) run here, so this
+  # job never sees the signing keystore or its passwords (audit F4). The `sign` job does the signing.
   release-build:
-    name: Build the signed release APK
+    name: Build the release APK (unsigned)
+    needs: release-tests
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      # Before anything else: a release run without the signing secrets cannot succeed.
-      # Only whether each one is set is checked; no value is printed.
-      - name: Check the signing secrets
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          missing=""
-          [ -n "${ANDROID_KEYSTORE_B64:-}" ] || missing="${missing} ANDROID_KEYSTORE_B64"
-          [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || missing="${missing} ANDROID_KEYSTORE_PASSWORD"
-          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing="${missing} ANDROID_KEY_ALIAS"
-          [ -n "${ANDROID_KEY_PASSWORD:-}" ] || missing="${missing} ANDROID_KEY_PASSWORD"
-          if [ -n "${missing}" ]; then
-            echo "::error::Android signing secrets missing:${missing}. Add them first (docs/android-signing.md). Nothing was built." >&2
-            exit 1
-          fi
-          echo "All four signing secrets are set."
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -300,13 +322,88 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=${NDK}" >> "$GITHUB_ENV"
 
+      # The Google OAuth client is the desktop type: Google does not treat its "secret" as secret and
+      # every desktop build carries it too (docs/superpowers/specs/2026-12-24-google-drive-sync-design.md).
       - name: Build libmtl.so (arm64-v8a)
         env:
           MTL_GOOGLE_CLIENT_ID: ${{ secrets.MTL_GOOGLE_CLIENT_ID }}
           MTL_GOOGLE_CLIENT_SECRET: ${{ secrets.MTL_GOOGLE_CLIENT_SECRET }}
         run: scripts/android/build-rust.sh aarch64-linux-android
 
-      # Written to the runner's temp folder (outside the checkout), readable by this user only.
+      # MTL_KEYSTORE_FILE is not set, so Gradle makes app-release-unsigned.apk.
+      - name: Build release APK (arm64-v8a, unsigned)
+        working-directory: android
+        run: ./gradlew assembleRelease
+
+      # Same check as the PR job: Rust finds HttpBridge.send by name over JNI, so it must survive R8.
+      - name: Check JNI entry points survive R8
+        run: |
+          set -euo pipefail
+          RELEASE_APK=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          DEXDUMP="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/dexdump"
+          WORK="$(mktemp -d)"
+          unzip -q -o "${RELEASE_APK}" 'classes*.dex' -d "${WORK}"
+          DUMP="${WORK}/dump.txt"
+          for dex in "${WORK}"/classes*.dex; do "${DEXDUMP}" "${dex}" >> "${DUMP}"; done
+          grep -A2 -F '(in Lcom/mytinylibrary/app/HttpBridge;)' "${DUMP}" > "${WORK}/bridge.txt" || true
+          if ! grep -A1 -E "name +: 'send'" "${WORK}/bridge.txt" > "${WORK}/send.txt" \
+            || ! grep -qE "type +: '\(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;\[B\)Ljava/lang/String;'" "${WORK}/send.txt"; then
+            echo "::error::R8 removed or renamed HttpBridge.send(String, String, String, byte[]) in the release APK (see android/app/proguard-rules.pro)" >&2
+            exit 1
+          fi
+          echo "HttpBridge.send is present in the release APK"
+
+      - name: Upload the unsigned APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-unsigned-apk
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  # Signs the APK from release-build with the SDK's own zipalign and apksigner. No checkout and no
+  # third-party code runs in this job before the keystore is used (audit F4).
+  sign:
+    name: Sign the release APK
+    needs: release-build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: android-signing
+    steps:
+      # Only whether each one is set is checked; no value is printed.
+      - name: Check the signing secrets
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${ANDROID_KEYSTORE_B64:-}" ] || missing="${missing} ANDROID_KEYSTORE_B64"
+          [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || missing="${missing} ANDROID_KEYSTORE_PASSWORD"
+          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing="${missing} ANDROID_KEY_ALIAS"
+          [ -n "${ANDROID_KEY_PASSWORD:-}" ] || missing="${missing} ANDROID_KEY_PASSWORD"
+          if [ -n "${missing}" ]; then
+            echo "::error::Android signing secrets missing:${missing}. Add them first (docs/android-signing.md). Nothing was signed." >&2
+            exit 1
+          fi
+          echo "All four signing secrets are set."
+
+      - name: Download the unsigned APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-unsigned-apk
+          path: unsigned
+
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # Written to the runner's temp folder, readable by this user only.
       - name: Decode the keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -322,29 +419,42 @@ jobs:
             echo "::error::The decoded keystore is empty" >&2
             exit 1
           fi
-          echo "MTL_KEYSTORE_FILE=${KEYSTORE}" >> "$GITHUB_ENV"
 
-      - name: Build signed release APK (arm64-v8a)
-        working-directory: android
+      # zipalign -P 16: uncompressed native libraries on 16 KB page boundaries (as AGP does).
+      # apksigner picks the signature schemes from the APK's minSdk (v2/v3 for minSdk 29).
+      - name: Align and sign (apksigner)
         env:
           MTL_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           MTL_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           MTL_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease
-
-      - name: Verify signature, ABI and size
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          APK=android/app/build/outputs/apk/release/app-release.apk
-          if [ ! -f "${APK}" ]; then
-            echo "::error::No signed APK (${APK}); the build was not signed" >&2
-            ls -l android/app/build/outputs/apk/release/ >&2 || true
-            exit 1
-          fi
+          BT="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}"
+          mkdir -p signed
+          "${BT}/zipalign" -f -P 16 4 unsigned/app-release-unsigned.apk signed/aligned.apk
+          "${BT}/apksigner" sign \
+            --ks "${RUNNER_TEMP}/mtl-release.jks" \
+            --ks-pass env:MTL_KEYSTORE_PASSWORD \
+            --ks-key-alias "${MTL_KEY_ALIAS}" \
+            --key-pass env:MTL_KEY_PASSWORD \
+            --v4-signing-enabled false \
+            --out signed/app-release.apk signed/aligned.apk
+          rm -f signed/aligned.apk
+
+      - name: Delete the keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/mtl-release.jks"
+
+      - name: Verify signature, alignment, ABI and size
+        env:
+          VERSION: ${{ needs.release-build.outputs.version }}
+        run: |
+          set -euo pipefail
+          BT="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}"
+          APK=signed/app-release.apk
           # Prints the certificate's name and digests (public information, not the key).
-          "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/apksigner" verify --verbose --print-certs "${APK}"
+          "${BT}/apksigner" verify --verbose --print-certs "${APK}"
+          "${BT}/zipalign" -c -P 16 4 "${APK}" || { echo "::error::The signed APK is not aligned" >&2; exit 1; }
           unzip -l "${APK}" | grep -q "lib/arm64-v8a/libmtl.so" \
             || { echo "::error::The release APK has no lib/arm64-v8a/libmtl.so" >&2; exit 1; }
           if unzip -l "${APK}" | grep -q "lib/x86_64/"; then
@@ -361,10 +471,6 @@ jobs:
           cp "${APK}" "dist-android/MyTinyLibrary-${VERSION}-android.apk"
           (cd dist-android && sha256sum -- *)
 
-      - name: Delete the keystore
-        if: always()
-        run: rm -f "${RUNNER_TEMP}/mtl-release.jks"
-
       - name: Upload release APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -375,7 +481,7 @@ jobs:
 
   attach:
     name: Attach the APK to the release
-    needs: release-build
+    needs: [release-build, sign]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 45

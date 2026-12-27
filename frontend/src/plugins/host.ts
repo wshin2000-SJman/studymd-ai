@@ -1,10 +1,16 @@
 // What the app hands to each web plugin's `activate(host)`.
-// Plugins run in this page with full access; this object is the supported, stable surface.
+// Plugins run in this page with the app's full rights: their code can read the session token
+// (sessionStorage) and call any /api route, so a plugin can read and change every note and setting.
+// Only signed official plugins are installed for that reason. Accepting third-party plugins needs an
+// isolation design first (e.g. a sandboxed iframe talking through messages); see
+// docs/superpowers/specs/2026-12-22-plugin-framework-design.md section 4 and the 2026-12-28 audit F7.
+// This object is the supported, stable surface, not a security boundary.
 import { getLang, subscribe } from '../i18n/index.ts';
 import type { InstalledPlugin, NoteContent, VoiceSettings } from '../types.ts';
 import { loadIncludeNote } from '../utils/chatPrefs.ts';
 
-/** Calls plugins may make (they cannot reach /api themselves: every request needs the session token). */
+/** Supported calls for plugins (the session token header is added for them). Not a security boundary:
+ *  plugin code runs in this page and could read the token and call /api itself. */
 export interface HostApi {
   createNote(name: string, content: string): Promise<NoteContent>;
   saveNote(path: string, content: string, baseMtime: number): Promise<NoteContent>;

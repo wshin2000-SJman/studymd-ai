@@ -703,6 +703,27 @@ pub(crate) fn no_console_window(cmd: &mut Command) -> &mut Command {
     cmd.creation_flags(CREATE_NO_WINDOW)
 }
 
+/// Full path of a Windows system program in `<root>\System32`. `root` is `%SystemRoot%`; when it is
+/// missing or not an absolute path (`X:\…` or `\\server\…`), `C:\Windows` is used.
+/// Never start a Windows program by bare name: Windows looks in the app's own folder first, so an
+/// `icacls.exe` or `cmd.exe` downloaded next to the portable app would run instead (F6).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn system32_exe_from(root: Option<String>, exe: &str) -> PathBuf {
+    fn absolute(r: &str) -> bool {
+        let b = r.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+            || r.starts_with(r"\\")
+    }
+    let root = root.map(|r| r.trim().to_string()).filter(|r| absolute(r)).unwrap_or_else(|| r"C:\Windows".to_string());
+    PathBuf::from(root).join("System32").join(exe)
+}
+
+/// `system32_exe_from` with this computer's `%SystemRoot%`.
+#[cfg(windows)]
+pub(crate) fn system32_exe(exe: &str) -> PathBuf {
+    system32_exe_from(std::env::var("SystemRoot").ok(), exe)
+}
+
 /// Runs `icacls` and waits for it: call from blocking code (`spawn_blocking`), not an async task.
 #[cfg(windows)]
 fn apply_owner_only_acl(path: &Path) {
@@ -717,7 +738,7 @@ fn apply_owner_only_acl(path: &Path) {
         _ => user.to_string(),
     };
     let grant = format!("{principal}:F");
-    let result = no_console_window(&mut Command::new("icacls"))
+    let result = no_console_window(&mut Command::new(system32_exe("icacls.exe")))
         .arg(path)
         .args(["/inheritance:r", "/grant:r", grant.as_str()])
         .stdout(Stdio::null())
@@ -1512,6 +1533,23 @@ fn prune_settings_backups(path: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_programs_run_from_system32_by_full_path() {
+        // F6: a bare name would be looked up in the app's own folder first (Downloads).
+        let p = system32_exe_from(Some(r"D:\Win".into()), "icacls.exe");
+        assert_eq!(p, PathBuf::from(r"D:\Win").join("System32").join("icacls.exe"));
+        // Missing, empty, relative or odd values fall back to C:\Windows.
+        let fallback = PathBuf::from(r"C:\Windows").join("System32").join("cmd.exe");
+        for root in [None, Some(String::new()), Some("  ".into()), Some("Windows".into()), Some(r".\x".into()), Some("C:rel".into())] {
+            assert_eq!(system32_exe_from(root.clone(), "cmd.exe"), fallback, "{root:?}");
+        }
+        // UNC roots are absolute too.
+        assert_eq!(
+            system32_exe_from(Some(r"\\srv\win".into()), "cmd.exe"),
+            PathBuf::from(r"\\srv\win").join("System32").join("cmd.exe")
+        );
+    }
 
     #[test]
     fn welcome_note_has_english_first_then_korean() {
