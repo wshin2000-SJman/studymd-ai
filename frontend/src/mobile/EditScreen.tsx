@@ -40,7 +40,8 @@ import {
   toEditorText,
 } from '../utils/noteSafety.ts';
 import type { SaveResult } from '../utils/saveQueue.ts';
-import { adoptLandedSave, type UnansweredSave } from '../utils/noteSwitch.ts';
+import { adoptLandedSave, loadIfStillIdle, type UnansweredSave } from '../utils/noteSwitch.ts';
+import { retriesAfterSaveFailure, tooBigToSave } from '../utils/saveLimit.ts';
 import {
   askAgainWhenOpened,
   draftStores,
@@ -323,6 +324,7 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
       clearAutoSave();
       if (!loadedRef.current || readOnlyRef.current) return 'skipped';
       let failure: unknown = null;
+      let tooBig = false;
       const result = await phoneSaveQueue.enqueue(async (): Promise<SaveResult> => {
         if (!aliveRef.current && !hasUnsavedEdits()) return 'skipped';
         if (conflictResolveRef.current) return 'skipped';
@@ -355,6 +357,11 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
           const cur = currentDraft();
           if (cur) void phoneJournal.afterSave(cur, body);
           return 'saved';
+        }
+        // Over the server limit: don't send it at all (it would get 413 every time).
+        if (tooBigToSave(body)) {
+          tooBig = true;
+          return 'failed';
         }
         if (aliveRef.current) setStatus('saving');
         try {
@@ -397,10 +404,18 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
       }
       if (result !== 'failed') return result;
       // Keep the text that didn't reach the disk (IndexedDB too, the server may be gone).
-      journalNow(true);
+      // (Too big: written like the 2 s journal, not forced on every pause of a 5 MB text.)
+      journalNow(!tooBig);
       if (!aliveRef.current) return 'failed';
       setStatus('unsaved');
-      const code = getErrorStatus(failure);
+      const code = tooBig ? 413 : getErrorStatus(failure);
+      if (!retriesAfterSaveFailure(code)) {
+        // 413 (over 5 MB): no timed retries (`errors` stays). The text stays on screen and in
+        // the drafts; the next edit tries again (cheap: checked here first).
+        setMessage(m.noteTooBigToSave);
+        setStuck(true);
+        return 'failed';
+      }
       const text = (failure as Error).message || m.unknownError;
       if (code === 409) return handleConflict();
       if (code === 412 || code === 403) {
@@ -637,9 +652,24 @@ export default function EditScreen({ path, setLeaveGuard, onLeave, onReplacePath
 
   const onRestored = useCallback(
     (restoredPath: string, created: boolean) => {
-      if (!created && restoredPath === path && !hasUnsavedEdits()) void reloadFromDisk();
+      if (created || restoredPath !== path) return;
+      // Checked again right before showing: text typed while the note loads stays (audit L6;
+      // that text is on the old base, so its next save opens the conflict sheet).
+      const untouched = () => aliveRef.current && !hasUnsavedEdits();
+      void loadIfStillIdle({
+        idle: untouched,
+        fetch: async () => {
+          try {
+            return await getNote(path);
+          } catch (err) {
+            notifyRef.current(m.loadNoteFailed((err as Error).message));
+            return null;
+          }
+        },
+        show: showLoaded,
+      });
     },
-    [hasUnsavedEdits, path, reloadFromDisk]
+    [hasUnsavedEdits, m, path, showLoaded]
   );
 
   const title = (path.split('/').pop() || path).replace(/\.md$/i, '');

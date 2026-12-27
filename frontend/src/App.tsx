@@ -89,10 +89,11 @@ import {
 } from './utils/markdown';
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
+import { retriesAfterSaveFailure, tooBigToSave } from './utils/saveLimit';
 import { Presence, browserPresenceLock } from './utils/presence';
 import { PluginStartWatch, pluginsChanged, safeModeReason, withoutSafe, type SafeModeReason } from './utils/safeMode';
 import { pluginStartStorage, sharePluginStartCount } from './utils/pluginStart';
-import { adoptLandedSave, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
+import { adoptLandedSave, keepTextBeforeClosing, loadIfStillIdle, switchNote, type LeaveResult, type UnansweredSave } from './utils/noteSwitch';
 import { applyDropSpotAnswer, hasDropSpot, insertAtDropSpot, stripDropSpots } from './utils/dropSpot';
 import {
   copyNoteName,
@@ -187,6 +188,8 @@ export default function App() {
   const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveErrorCount, setSaveErrorCount] = useState(0);
+  // The open note is over the server limit (5 MB): saves wait for the text to change (audit L8).
+  const [saveTooBig, setSaveTooBig] = useState(false);
   const [saveBlocked, setSaveBlocked] = useState(false);
   const [autosaveNudge, setAutosaveNudge] = useState(0);
   const [conflictOpen, setConflictOpen] = useState(false);
@@ -268,6 +271,7 @@ export default function App() {
   // A rename/move/delete of this path is running: don't save to it meanwhile.
   const pathOpRef = useRef<string | null>(null);
   const saveErrorCountRef = useRef(0);
+  const saveTooBigRef = useRef(false);
   const conflictResolveRef = useRef<((choice: ConflictChoice) => void) | null>(null);
   const notesTruncatedRef = useRef(false);
 
@@ -276,6 +280,7 @@ export default function App() {
   activeNoteNameRef.current = activeNoteName;
   setLastNote(activeNotePath, content);
   saveErrorCountRef.current = saveErrorCount;
+  saveTooBigRef.current = saveTooBig;
 
   const clearAutoSaveTimer = useCallback(() => {
     if (autoSaveTimerRef.current !== null) {
@@ -588,6 +593,7 @@ export default function App() {
       rootIdRef.current = data.root_id;
       setBlocked(null);
       setSaveErrorCount(0);
+      setSaveTooBig(false);
       setNoteSessionKey((k) => k + 1);
     },
     [askAgainWhenOpened, resetContent, setBlocked, setReadOnly]
@@ -621,6 +627,7 @@ export default function App() {
     setReadOnly(false);
     setBlocked(null);
     setSaveErrorCount(0);
+    setSaveTooBig(false);
     setNoteSessionKey((k) => k + 1);
   }, [resetContent, setBlocked, setReadOnly]);
 
@@ -702,10 +709,17 @@ export default function App() {
       setFolders(folderList);
       if (statsData) setLibraryStats(statsData);
       if (selectFirstIfEmpty && list.length > 0) {
-        await loadNoteByPath(list[0].path);
+        // The waits above can be long (stats walk every note at start-up): a note or HTML file
+        // the user opened meanwhile, and any text typed into it, stays (audit M4).
+        const nothingOpen = () => !activeNotePathRef.current && !htmlPathRef.current;
+        await loadIfStillIdle({
+          idle: nothingOpen,
+          fetch: async () => (await fetchNoteToShow(list[0].path))?.data ?? null,
+          show: showLoadedNote,
+        });
       }
     },
-    [fetchNoteList, loadNoteByPath]
+    [fetchNoteList, fetchNoteToShow, showLoadedNote]
   );
 
   /** Asks the server again whether the notes folder can be used (updates the banner). */
@@ -889,6 +903,7 @@ export default function App() {
 
       let failure: unknown = null;
       let failedPath = '';
+      let tooBig = false;
       const result = await saveQueue.enqueue(async (): Promise<SaveResult> => {
         // Read the path at our turn: a rename/move that ran before us changed it.
         // (A rename/move/delete is itself a queue job, so none runs during this one.)
@@ -930,7 +945,14 @@ export default function App() {
         if (!options.force && body === lastSavedBodyRef.current) {
           markSaved(body);
           setSaveErrorCount(0);
+          setSaveTooBig(false);
           return 'skipped';
+        }
+        // Over the server limit: don't send it at all (it would get 413 every time).
+        if (tooBigToSave(body)) {
+          tooBig = true;
+          failedPath = targetPath;
+          return 'failed';
         }
 
         setIsSaving(true);
@@ -958,6 +980,7 @@ export default function App() {
             if (unansweredSaveRef.current?.path === targetPath) unansweredSaveRef.current = null;
             markSaved(body);
             setSaveErrorCount(0);
+            setSaveTooBig(false);
             // The draft is done when this text is all there is; newer typing is journaled
             // again on the new base, so a later recovery is not taken for a conflict.
             const cur = currentDraft();
@@ -980,8 +1003,17 @@ export default function App() {
 
       if (result !== 'failed') return result;
       // Keep the text that didn't reach the disk (the server may be gone: IndexedDB too).
-      if (sessionRef.current === session) journalNow(true);
-      const status = getErrorStatus(failure);
+      // (Too big: written like the 2 s journal, not forced on every pause of a 5 MB text.)
+      if (sessionRef.current === session) journalNow(!tooBig);
+      const status = tooBig ? 413 : getErrorStatus(failure);
+      if (!retriesAfterSaveFailure(status)) {
+        // 413 (over 5 MB): trying again never helps, so no timed retries. The text stays on
+        // screen and in the drafts; the next edit tries again (cheap: checked here first).
+        if (options.manual || !saveTooBigRef.current) showToast(t().noteTooBigToSave);
+        saveTooBigRef.current = true;
+        setSaveTooBig(true);
+        return 'failed';
+      }
       const message = (failure as Error).message || t().unknownError;
 
       if (status === 409) {
@@ -1389,12 +1421,20 @@ export default function App() {
     async (path: string) => {
       await refreshNotes(false).catch(() => {});
       if (activeNotePathRef.current === path) {
-        if (!hasUnsavedEdits()) await loadNoteByPath(path);
+        // Checked again right before showing: text typed while the note loads stays (audit L6).
+        // (That text is on the old base, so its next save asks about the conflict.)
+        const session = sessionRef.current;
+        await loadIfStillIdle({
+          idle: () =>
+            sessionRef.current === session && activeNotePathRef.current === path && !hasUnsavedEdits(),
+          fetch: async () => (await fetchNoteToShow(path))?.data ?? null,
+          show: showLoadedNote,
+        });
       } else {
         await handleSelectNote(path);
       }
     },
-    [handleSelectNote, hasUnsavedEdits, loadNoteByPath, refreshNotes]
+    [fetchNoteToShow, handleSelectNote, hasUnsavedEdits, refreshNotes, showLoadedNote]
   );
 
   const handleRecoveryRestore = useCallback(async () => {
@@ -1523,17 +1563,33 @@ export default function App() {
   const handleCreateNote = useCallback(
     async (name: string) => {
       try {
-        if (!(await ensureSavedBeforeLeave())) return;
-        const created = await createNote(name);
-        showLoadedNote(created);
+        const session = sessionRef.current;
+        let created: NoteContent | null = null;
+        // The same protection as switching notes: typing into the old note while the new one
+        // is being created is saved before the new note is shown (audit L5).
+        const shown = await switchNote({
+          save: saveBeforeLeave,
+          fetch: async () => {
+            loadAbortRef.current?.abort();
+            const controller = new AbortController();
+            loadAbortRef.current = controller;
+            created = await createNote(name);
+            return { data: created, signal: controller.signal };
+          },
+          isSameNote: () => sessionRef.current === session,
+          hasUnsavedEdits,
+          currentText: () => contentRef.current,
+          show: showLoadedNote,
+        });
+        if (!created) return; // stayed on the old note before anything was created
         await refreshNotes(false);
-        setMobileTab('note');
-        showToast(t().noteCreated(created.name));
+        if (shown) setMobileTab('note');
+        showToast(t().noteCreated((created as NoteContent).name));
       } catch (err) {
         showToast(t().createFailed((err as Error).message));
       }
     },
-    [ensureSavedBeforeLeave, refreshNotes, showLoadedNote, showToast]
+    [hasUnsavedEdits, refreshNotes, saveBeforeLeave, showLoadedNote, showToast]
   );
 
   /** Runs a rename/move/delete on `path` with saves to that path paused. */
@@ -2381,9 +2437,11 @@ export default function App() {
               saveProblem={
                 saveBlocked
                   ? tr.saveProblemBlocked
-                  : saveErrorCount > 0
-                    ? tr.saveProblemRetrying
-                    : null
+                  : saveTooBig
+                    ? tr.saveProblemTooBig
+                    : saveErrorCount > 0
+                      ? tr.saveProblemRetrying
+                      : null
               }
               readOnly={noteReadOnly}
               editLocked={editLocked}
@@ -2572,6 +2630,18 @@ export default function App() {
               setNotesFolder(notesFolderProblem(updated.notes_folder));
               try {
                 if (dirChanged) {
+                  clearAutoSaveTimer();
+                  // The note can't be saved any more (it belongs to the old notes folder):
+                  // text not on disk (save failed and "continue" chosen, or typed meanwhile) is
+                  // kept as a draft of the old folder and the user is told where it is (audit L7).
+                  const kept = await keepTextBeforeClosing({
+                    hasUnsavedEdits,
+                    keep: async () => {
+                      const d = currentDraft();
+                      if (d) await journal.write(d, { force: true });
+                    },
+                  });
+                  if (kept === 'kept') setStickyNotice(t().unsavedKeptForOldFolder);
                   clearAutoSaveTimer();
                   clearActiveNote();
                   // An open HTML file belongs to the old notes folder.
