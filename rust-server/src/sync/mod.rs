@@ -60,11 +60,39 @@ struct SyncStatusResp {
     last_sync_at: Option<String>,
     last_error: Option<String>,
     last_summary: Option<engine::SyncSummary>,
+    /// Google refused the saved sign-in: the user has to connect again.
+    reconnect_needed: bool,
+}
+
+fn reconnect_msg() -> String {
+    crate::tr!(
+        "Google 계정 연결이 끊겼어요(비밀번호를 바꿨거나 연결 허락을 거둔 경우 등). '다시 연결'을 눌러 Google에 한 번 더 로그인해 주세요.",
+        "The Google account connection has stopped working (for example the password changed or access was removed). Press \"Connect again\" and sign in to Google once more."
+    )
+}
+
+fn network_msg() -> String {
+    crate::tr!(
+        "인터넷 연결이 불안정해서 동기화를 끝내지 못했어요. 연결이 돌아오면 다시 해 볼게요.",
+        "The internet connection was too unstable to finish syncing. It will try again when the connection is back."
+    )
+}
+
+/// What the person sees for a failed pass (the full text goes to the app log).
+fn friendly_error(e: &str) -> (String, &'static str) {
+    if e == drive::RECONNECT_NEEDED {
+        (reconnect_msg(), "reconnect_needed")
+    } else if e.starts_with(engine::NETWORK_ERROR_PREFIX) {
+        (network_msg(), "network")
+    } else {
+        (e.to_string(), "failed")
+    }
 }
 
 pub async fn get_status(State(state): State<Arc<AppState>>) -> Response {
     let data_dir = &state.config.data_dir;
     let auth = drive::load_auth(data_dir);
+    let reconnect_needed = auth.as_ref().is_some_and(|a| a.needs_reconnect);
     let st = engine::load_state(data_dir);
     let last_error = state.sync.last_error.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let last_summary = state.sync.last_summary.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -75,8 +103,9 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Response {
         account_email: auth.and_then(|a| a.account_email),
         folder_name: engine::DRIVE_ROOT_FOLDER,
         last_sync_at: st.last_sync_at,
-        last_error,
+        last_error: if reconnect_needed { Some(reconnect_msg()) } else { last_error },
         last_summary,
+        reconnect_needed,
     })
     .into_response()
 }
@@ -220,7 +249,17 @@ pub async fn sync_now(
     Query(q): Query<SyncNowQuery>,
 ) -> Response {
     let poll_only = q.reason.as_deref() == Some("poll");
-    let _guard = state.sync.lock.lock().await;
+    // One pass at a time; a second request does not queue up behind a running one.
+    let Ok(_guard) = state.sync.lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "detail": crate::tr!("이미 동기화하는 중이에요.", "Sync is already running."),
+                "reason": "busy",
+            })),
+        )
+            .into_response();
+    };
     let Some(cfg) = drive::OAuthConfig::from_env() else {
         return err_resp(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -258,25 +297,33 @@ pub async fn sync_now(
                 applog::info(
                     "sync",
                     &format!(
-                        "sync ok: +{} up, +{} down, {} conflicts",
-                        summary.uploaded, summary.downloaded, summary.conflicts
+                        "sync ok: +{} up, +{} down, {} conflicts, {} failed",
+                        summary.uploaded, summary.downloaded, summary.conflicts, summary.failed
                     ),
                 );
             }
             Json(serde_json::json!({ "ok": true, "summary": summary })).into_response()
         }
         Err(e) => {
-            *state.sync.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+            let (msg, reason) = friendly_error(&e);
+            *state.sync.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
             applog::warn("sync", &format!("sync failed: {e}"));
-            err_resp(StatusCode::BAD_GATEWAY, e)
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "detail": msg, "reason": reason })),
+            )
+                .into_response()
         }
     }
 }
 
 pub async fn disconnect(State(state): State<Arc<AppState>>) -> Response {
+    // Waits for a running pass; every Drive request has a time limit, so this ends.
     let _guard = state.sync.lock.lock().await;
     drive::clear_auth(&state.config.data_dir);
-    let _ = std::fs::remove_file(state.config.data_dir.join(engine::SYNC_STATE_FILE));
+    // Kept aside, not deleted: connecting again to the same Drive folder takes it back, so
+    // files deleted in the meantime are not brought back.
+    engine::park_state(&state.config.data_dir);
     *state.sync.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *state.sync.last_summary.lock().unwrap_or_else(|p| p.into_inner()) = None;
     applog::info("sync", "disconnected from Google Drive");
