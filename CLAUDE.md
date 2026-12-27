@@ -75,3 +75,5 @@
 - 휴대폰 서버는 처음 받은 포트를 `<data_dir>/phone-port.txt`에 적고 다음부터 먼저 쓴다(비어 있지 않으면 아무 포트, 기억한 포트는 그대로). 웹 화면 저장소가 포트마다 따로 쌓이지 않게 하려는 것이다(점검 A5, 컴퓨터판 `home_port`와 같은 규칙).
 - PDF 화면은 첫 쪽 크기만 화면 스레드에서 읽고, 나머지 쪽 크기는 뒤에서 읽어 다르면 한 번만 다시 배치한다(수천 쪽 PDF의 "응답 없음", 점검 A6). `PdfRenderer`는 한 번에 한 쪽만 열 수 있으니 쪽을 여는 일은 모두 `lock` 안에서 한다.
 - Windows 제거 때 "설정과 API 키도 삭제"는 `settings.json`(예비 사본·임시 파일 포함)과 `sync_auth.json`만 지운다. 초안·복습 기록·대화 기록·플러그인·기록·`instance.json`은 남기고, 안내문에 직접 지울 폴더 경로를 보여 준다(점검 A3). 키·토큰을 담는 새 파일이 생기면 `installer/MyTinyLibrary.iss`의 `DeleteKeysAndTokens`에도 넣는다.
+- 노트 저장 상한 5MB는 두 곳에 있다: 서버 `notes::MAX_NOTE_BYTES`와 화면 `utils/saveLimit.ts`(`MAX_NOTE_BYTES`). 넘는 글은 보내지 않고 시간 재시도도 하지 않는다(413도 같음, "너무 큼" 안내, 글은 화면·보관본에 남음). 컴퓨터판 App과 휴대폰 EditScreen 둘 다(2026-12-28 점검 L8).
+- 기다린 뒤 열린 노트를 바꾸는 일(시작 때 첫 노트 열기, 되살린 노트 다시 불러오기)은 `utils/noteSwitch.ts`의 `loadIfStillIdle`로 한다: 불러오기 전과 보여 주기 직전에 "아직 아무것도 안 열었나/안 고쳤나"를 다시 본다. 다른 노트로 옮기는 일(새 노트 만들기 포함)은 `switchNote`(2026-12-28 점검 M4·L5·L6).

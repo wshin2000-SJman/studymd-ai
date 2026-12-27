@@ -78,3 +78,35 @@ export async function switchNote<T>(deps: SwitchNoteDeps<T>): Promise<boolean> {
   deps.show(loaded.data);
   return true;
 }
+
+/**
+ * Loads and shows a note only while the editor stays "idle" (nothing open at start-up, or the
+ * same untouched note for a reload). `idle` is checked before the load and again right before
+ * showing: a note the user opened, or text typed while the load was waiting, is never replaced
+ * (audit M4, L6). `fetch` gives null when the load failed or a newer one replaced it.
+ * Returns true when the loaded note is shown.
+ */
+export async function loadIfStillIdle<T>(deps: {
+  idle: () => boolean;
+  fetch: () => Promise<T | null>;
+  show: (data: T) => void;
+}): Promise<boolean> {
+  if (!deps.idle()) return false;
+  const data = await deps.fetch();
+  if (data === null || !deps.idle()) return false;
+  deps.show(data);
+  return true;
+}
+
+/**
+ * The open note is about to be closed for good with no way to save it any more (the notes
+ * folder changed): unsaved text is kept as a draft first, and only then closed (audit L7).
+ */
+export async function keepTextBeforeClosing(deps: {
+  hasUnsavedEdits: () => boolean;
+  keep: () => Promise<void>;
+}): Promise<'clean' | 'kept'> {
+  if (!deps.hasUnsavedEdits()) return 'clean';
+  await deps.keep();
+  return 'kept';
+}
