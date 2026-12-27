@@ -3,6 +3,9 @@
 ## 알아둔 함정
 - Python 백엔드는 v1.0.4에서 지웠다. 서버는 rust-server 하나다.
 - 이 맥에는 node가 없다. 화면 빌드·시험은 도커로 한다(`node:22-alpine`, node_modules는 도커 볼륨 `studymd-nm`을 `/app/node_modules`에 붙인다). Rust는 2026-12-21부터 맥에 있다(`~/.cargo/bin/cargo`, PATH에는 없음).
+- 화면 시험은 `npm test`(node --test)다. vitest는 없다: `npx vitest`는 인터넷에서 내려받아 실행하므로 쓰지 않는다. 타입 검사는 `./node_modules/.bin/tsc -b --noEmit`.
+- 동기화 기록(`sync_state.json`)은 노트 폴더 표식(`notes_root`)과 묶여 있다. 폴더가 다르거나 한쪽이 통째로 비면 지우지 않고 다시 채운다. 건너뛴 파일(50MB 초과·대소문자/한글 조합만 다른 이름)은 이전 기록을 그대로 둔다. 동기화 판단을 바꿀 때 "삭제로 읽히는 경우"를 시험으로 먼저 만든다(2026-12-28 점검 H1·H2).
+- Rust가 JNI로 이름으로 찾는 Kotlin 클래스·메서드는 `android/app/proguard-rules.pro`에 keep 규칙이 있어야 한다. 디버그 APK는 R8을 거치지 않아 가상 폰 시험으로는 못 잡는다(android.yml "Check JNI entry points survive R8"가 잡는다).
 - 맥에서 서버를 직접 띄우면(`.app` 밖) 노트·설정이 `rust-server/target/release/notes`·`data`에 생긴다. 시험 노트는 거기에 둔다.
 - KaTeX·highlight.js는 노트에 수식(`$`)이나 언어가 붙은 코드 블록이 있을 때만 불러온다(`markdownExtrasNeeded`). `vite.config.ts`의 markdown-vendor 묶음에 다시 넣지 않는다.
 - Rust 실행 파일 이름은 `MyTinyLibrary`다(`target/debug/MyTinyLibrary`). 패키지 이름 `my-tiny-library`가 아니다.
