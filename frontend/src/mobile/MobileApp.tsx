@@ -3,6 +3,7 @@ import { t } from '../i18n/index.ts';
 import { back, dropFromStack, push, renameInStack, replaceTop, ROOT, type Screen } from './nav.ts';
 import { inShell, installBridge, openPdf } from './bridge.ts';
 import {
+  getErrorBody,
   getErrorStatus,
   getPositions,
   getReview,
@@ -16,6 +17,7 @@ import {
   type ReviewRating,
 } from '../api/client.ts';
 import { scanDrafts } from '../utils/drafts.ts';
+import { SyncFailureWatch, outcomeOfError, outcomeOfSummary, type SyncNotice } from '../utils/syncFailures.ts';
 import { idbDraftStore } from '../utils/draftStoreIdb.ts';
 import LibraryScreen from './LibraryScreen.tsx';
 import ReaderScreen from './ReaderScreen.tsx';
@@ -124,18 +126,26 @@ export default function MobileApp() {
   const refreshLists = useCallback(() => setLibTick((n) => n + 1), []);
   const syncConnectedRef = useRef(false);
   const lastBgSyncRef = useRef(0);
+  // One notice when automatic sync keeps failing (3 in a row) or the Google sign-in was refused.
+  const syncWatchRef = useRef(new SyncFailureWatch());
+  const syncNoticeRef = useRef<(text: string) => void>(() => {});
   const runMobileBgSync = useCallback(
     async (reason?: 'poll') => {
       if (!syncConnectedRef.current || !navigator.onLine) return;
       lastBgSyncRef.current = Date.now();
+      let notice: SyncNotice;
       try {
         const { summary } = await triggerSyncNow(reason);
         if (summary.downloaded > 0 || summary.conflicts > 0 || summary.trashed_local > 0) {
           refreshLists();
         }
-      } catch {
-        // Offline or transient network error: stay quiet per spec.
+        notice = syncWatchRef.current.record(outcomeOfSummary(summary));
+      } catch (err) {
+        // A single failure is usually a passing network hiccup: retried on the next trigger.
+        notice = syncWatchRef.current.record(outcomeOfError(getErrorStatus(err), getErrorBody(err)));
       }
+      if (notice === 'failing') syncNoticeRef.current(t().syncAutoFailing);
+      else if (notice === 'reconnect') syncNoticeRef.current(t().syncAutoReconnect);
     },
     [refreshLists]
   );
@@ -186,6 +196,7 @@ export default function MobileApp() {
     return () => window.clearTimeout(id);
   }, [notice]);
   const notify = useCallback((text: string) => setNotice(text), []);
+  syncNoticeRef.current = notify;
 
   // Start-up: kept unsaved text of any note of the notes folder ("저장하지 못한 글").
   useEffect(() => {

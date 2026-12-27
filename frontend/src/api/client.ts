@@ -1017,6 +1017,10 @@ export interface SyncSummary {
   name_clashes?: string[];
   /** The pass ignored the old sync record (folder changed or one side empty) and deleted nothing. */
   fresh_start?: boolean;
+  /** Files that could not be synced this time (tried again next time). */
+  failed?: number;
+  /** Up to 50 of those files. */
+  failed_paths?: string[];
 }
 
 export interface SyncStatus {
@@ -1028,6 +1032,8 @@ export interface SyncStatus {
   last_sync_at: string | null;
   last_error: string | null;
   last_summary: SyncSummary | null;
+  /** Google no longer accepts the saved sign-in: show "Connect again". */
+  reconnect_needed?: boolean;
 }
 
 export async function getSyncStatus(): Promise<SyncStatus> {
@@ -1040,7 +1046,9 @@ export async function startGoogleDriveOAuth(): Promise<{ auth_url: string }> {
 
 export async function triggerSyncNow(reason?: 'poll'): Promise<{ ok: boolean; summary: SyncSummary }> {
   const path = reason ? `/api/sync/now?reason=${encodeURIComponent(reason)}` : '/api/sync/now';
-  return apiJson<{ ok: boolean; summary: SyncSummary }>(path, { method: 'POST' }, 120_000);
+  // The server limits every Drive request itself (1 min, 5 min per file); a first sync of a big
+  // library can take a while, so the window waits longer than an ordinary request.
+  return apiJson<{ ok: boolean; summary: SyncSummary }>(path, { method: 'POST' }, 600_000);
 }
 
 export async function disconnectGoogleDrive(): Promise<void> {

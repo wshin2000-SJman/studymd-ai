@@ -90,6 +90,7 @@ import {
 import { SaveQueue, type SaveResult } from './utils/saveQueue';
 import { Debouncer, LINKS_REFRESH_DEBOUNCE_MS, STATS_REFRESH_DEBOUNCE_MS } from './utils/debounce';
 import { retriesAfterSaveFailure, tooBigToSave } from './utils/saveLimit';
+import { SyncFailureWatch, outcomeOfError, outcomeOfSummary, type SyncNotice } from './utils/syncFailures';
 import { Presence, browserPresenceLock } from './utils/presence';
 import { PluginStartWatch, pluginsChanged, safeModeReason, withoutSafe, type SafeModeReason } from './utils/safeMode';
 import { pluginStartStorage, sharePluginStartCount } from './utils/pluginStart';
@@ -2117,19 +2118,26 @@ export default function App() {
     void recheckOpenNote();
   }, [recheckOpenNote, refreshNotes]);
 
+  // One notice when automatic sync keeps failing (3 in a row) or the Google sign-in was refused.
+  const syncWatchRef = useRef(new SyncFailureWatch());
   const runBackgroundSync = useCallback(
     async (reason?: 'poll') => {
       if (!syncConnectedRef.current || !navigator.onLine) return;
+      let notice: SyncNotice;
       try {
         const { summary } = await triggerSyncNow(reason);
         if (summary.downloaded > 0 || summary.conflicts > 0 || summary.trashed_local > 0) {
           handleSynced();
         }
-      } catch {
-        // Offline or transient network error: stay quiet per spec and retry on next trigger.
+        notice = syncWatchRef.current.record(outcomeOfSummary(summary));
+      } catch (err) {
+        // A single failure is usually a passing network hiccup: retried on the next trigger.
+        notice = syncWatchRef.current.record(outcomeOfError(getErrorStatus(err), getErrorBody(err)));
       }
+      if (notice === 'failing') showToast(t().syncAutoFailing);
+      else if (notice === 'reconnect') showToast(t().syncAutoReconnect);
     },
-    [handleSynced]
+    [handleSynced, showToast]
   );
 
   // Google Drive auto-sync: once at startup + incremental 3-minute poll while visible.

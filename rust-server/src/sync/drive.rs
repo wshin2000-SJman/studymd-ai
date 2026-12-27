@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use crate::applog;
 use crate::config::atomic_write_bytes;
 use crate::launch::{ct_eq, random_hex};
-use crate::sync::engine::{DriveApi, RemoteFile};
+use crate::sync::engine::{DriveApi, RemoteFile, NETWORK_ERROR_PREFIX, ROOT_FOLDER_GONE};
 use crate::sync::hash::{base64url_encode, pkce_challenge};
-use crate::sync::http::{HttpRequest, SyncHttp};
+use crate::sync::http::{HttpRequest, HttpResponse, SyncHttp, META_TIMEOUT, TRANSFER_TIMEOUT};
 
 pub const GOOGLE_DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -65,7 +65,14 @@ pub struct SyncAuth {
     /// Unix epoch seconds when `access_token` expires.
     pub expires_at: Option<i64>,
     pub account_email: Option<String>,
+    /// Google refused the saved sign-in (revoked, expired, password changed): sync can't work
+    /// until the user connects again. Cleared by a new sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_reconnect: bool,
 }
+
+/// Error text when Google no longer accepts the saved sign-in (`invalid_grant`, 400/401).
+pub const RECONNECT_NEEDED: &str = "google sign-in expired or was revoked: reconnect needed";
 
 fn register_auth_secrets(auth: &SyncAuth) {
     applog::register_secret(&auth.refresh_token);
@@ -206,6 +213,7 @@ pub fn exchange_code(
         url: GOOGLE_TOKEN_URL.to_string(),
         headers: vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string())],
         body: Some(encode_form(&form)),
+        timeout: META_TIMEOUT,
     })?;
     if !(200..300).contains(&resp.status) {
         let body = String::from_utf8_lossy(&resp.body);
@@ -224,6 +232,7 @@ pub fn exchange_code(
         access_token: Some(tok.access_token),
         expires_at,
         account_email: email,
+        needs_reconnect: false,
     })
 }
 
@@ -233,6 +242,10 @@ pub fn ensure_access_token(
     data_dir: &Path,
 ) -> Result<String, String> {
     let mut auth = load_auth(data_dir).ok_or_else(|| "Google Drive is not connected".to_string())?;
+    if auth.needs_reconnect {
+        // Asking again would only be refused again.
+        return Err(RECONNECT_NEEDED.to_string());
+    }
     let now = chrono::Utc::now().timestamp();
     if let (Some(tok), Some(exp)) = (&auth.access_token, auth.expires_at) {
         if exp > now {
@@ -252,7 +265,23 @@ pub fn ensure_access_token(
         url: GOOGLE_TOKEN_URL.to_string(),
         headers: vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string())],
         body: Some(encode_form(&form)),
-    })?;
+        timeout: META_TIMEOUT,
+    })
+    .map_err(|e| format!("{NETWORK_ERROR_PREFIX}{e}"))?;
+    if matches!(resp.status, 400 | 401) {
+        // `invalid_grant` and friends: the saved sign-in no longer works (revoked in the Google
+        // account, expired, or the password changed). Remember it so the settings say
+        // "connect again" instead of retrying every few minutes.
+        let reason = serde_json::from_slice::<serde_json::Value>(&resp.body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        applog::warn("sync", &format!("token refresh HTTP {} {reason}: reconnect needed", resp.status));
+        auth.needs_reconnect = true;
+        auth.access_token = None;
+        save_auth(data_dir, &auth)?;
+        return Err(RECONNECT_NEEDED.to_string());
+    }
     if !(200..300).contains(&resp.status) {
         return Err(format!("token refresh HTTP {}", resp.status));
     }
@@ -272,6 +301,7 @@ fn fetch_account_email(http: &dyn SyncHttp, token: &str) -> Result<String, Strin
         url: build_url(DRIVE_ABOUT_URL, &[("fields", "user(emailAddress)")]),
         headers: vec![("Authorization".to_string(), format!("Bearer {token}"))],
         body: None,
+        timeout: META_TIMEOUT,
     })?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("about HTTP {}", resp.status));
@@ -301,6 +331,154 @@ impl HttpDrive {
 
     fn auth_header(&self) -> (String, String) {
         ("Authorization".to_string(), format!("Bearer {}", self.token))
+    }
+
+    /// Sends a request; a request that never got an answer is marked as a connection problem
+    /// (the engine stops the pass after a few of those in a row).
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.http.send(req).map_err(|e| format!("{NETWORK_ERROR_PREFIX}{e}"))
+    }
+
+    /// Folders named `name` directly in `parent_id`, oldest first.
+    fn folders_named(&self, parent_id: &str, name: &str) -> Result<Vec<(String, String)>, String> {
+        let q = format!(
+            "name = '{}' and mimeType = '{}' and '{}' in parents and trashed = false",
+            Self::escape_q(name),
+            DRIVE_FOLDER_MIME,
+            Self::escape_q(parent_id),
+        );
+        let resp = self.send(HttpRequest {
+            method: "GET".to_string(),
+            url: build_url(
+                DRIVE_FILES_URL,
+                &[
+                    ("q", q.as_str()),
+                    ("orderBy", "createdTime asc"),
+                    ("pageSize", "20"),
+                    ("fields", "files(id,createdTime)"),
+                ],
+            ),
+            headers: vec![self.auth_header()],
+            body: None,
+            timeout: META_TIMEOUT,
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive list folder HTTP {}", resp.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        let mut out: Vec<(String, String)> = v["files"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| {
+                        let id = f["id"].as_str()?.to_string();
+                        let created = f["createdTime"].as_str().unwrap_or("").to_string();
+                        Some((id, created))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Oldest first, then by id: every device picks the same one.
+        out.sort_by(|a, b| (a.1.as_str(), a.0.as_str()).cmp(&(b.1.as_str(), b.0.as_str())));
+        Ok(out)
+    }
+
+    /// The `MyTinyLibrary` folder: the oldest one when there are several (two devices that
+    /// connected at the same moment can each make one), so every device uses the same folder.
+    /// A folder is made only when none exists; if another device made one at the same moment,
+    /// ours is put back in the Drive trash (while still empty) and the older one is used.
+    fn find_or_create_root(&self, name: &str) -> Result<String, String> {
+        let found = self.folders_named("root", name)?;
+        if let Some((id, _)) = found.first() {
+            if found.len() > 1 {
+                applog::warn(
+                    "sync",
+                    &format!(
+                        "{} folders named {name} on Google Drive; using the oldest one. Move notes from the others into it.",
+                        found.len()
+                    ),
+                );
+            }
+            return Ok(id.clone());
+        }
+        let created = self.create_folder("root", name)?;
+        let again = self.folders_named("root", name).unwrap_or_default();
+        match again.first() {
+            Some((oldest, _)) if *oldest != created => {
+                applog::warn("sync", &format!("another device made the {name} folder at the same time; using that one"));
+                if self.folder_is_empty(&created).unwrap_or(false) {
+                    if let Err(e) = self.trash_file(&created) {
+                        applog::warn("sync", &format!("couldn't remove the extra {name} folder: {e}"));
+                    }
+                }
+                Ok(oldest.clone())
+            }
+            _ => Ok(created),
+        }
+    }
+
+    fn folder_is_empty(&self, folder_id: &str) -> Result<bool, String> {
+        let q = format!("'{}' in parents and trashed = false", Self::escape_q(folder_id));
+        let resp = self.send(HttpRequest {
+            method: "GET".to_string(),
+            url: build_url(DRIVE_FILES_URL, &[("q", q.as_str()), ("pageSize", "1"), ("fields", "files(id)")]),
+            headers: vec![self.auth_header()],
+            body: None,
+            timeout: META_TIMEOUT,
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive list HTTP {}", resp.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        Ok(v["files"].as_array().map(|a| a.is_empty()).unwrap_or(false))
+    }
+
+    /// Fails with `ROOT_FOLDER_GONE` when the folder was deleted or put in the Drive trash.
+    fn check_root_folder(&self, root_id: &str) -> Result<(), String> {
+        let resp = self.send(HttpRequest {
+            method: "GET".to_string(),
+            url: build_url(&format!("{DRIVE_FILES_URL}/{root_id}"), &[("fields", "id,trashed")]),
+            headers: vec![self.auth_header()],
+            body: None,
+            timeout: META_TIMEOUT,
+        })?;
+        if resp.status == 404 {
+            return Err(ROOT_FOLDER_GONE.to_string());
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("drive folder HTTP {}", resp.status));
+        }
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        if v["trashed"].as_bool() == Some(true) {
+            return Err(ROOT_FOLDER_GONE.to_string());
+        }
+        Ok(())
+    }
+
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, String> {
+        let body = serde_json::json!({
+            "name": name,
+            "mimeType": DRIVE_FOLDER_MIME,
+            "parents": [parent_id],
+        });
+        let create = self.send(HttpRequest {
+            method: "POST".to_string(),
+            url: build_url(DRIVE_FILES_URL, &[("fields", "id")]),
+            headers: vec![
+                self.auth_header(),
+                ("Content-Type".to_string(), "application/json; charset=UTF-8".to_string()),
+            ],
+            body: Some(body.to_string().into_bytes()),
+            timeout: META_TIMEOUT,
+        })?;
+        if !(200..300).contains(&create.status) {
+            return Err(format!("drive create folder HTTP {}", create.status));
+        }
+        let cv: serde_json::Value = serde_json::from_slice(&create.body).map_err(|e| e.to_string())?;
+        cv["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "drive create folder: missing id".to_string())
     }
 
     fn escape_q(s: &str) -> String {
@@ -333,55 +511,10 @@ impl HttpDrive {
     }
 
     fn find_or_create_child_folder(&self, parent_id: &str, name: &str) -> Result<String, String> {
-        let q = format!(
-            "name = '{}' and mimeType = '{}' and '{}' in parents and trashed = false",
-            Self::escape_q(name),
-            DRIVE_FOLDER_MIME,
-            Self::escape_q(parent_id),
-        );
-        let resp = self.http.send(HttpRequest {
-            method: "GET".to_string(),
-            url: build_url(
-                DRIVE_FILES_URL,
-                &[
-                    ("q", q.as_str()),
-                    ("orderBy", "createdTime asc"),
-                    ("pageSize", "1"),
-                    ("fields", "files(id)"),
-                ],
-            ),
-            headers: vec![self.auth_header()],
-            body: None,
-        })?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("drive list folder HTTP {}", resp.status));
+        match self.folders_named(parent_id, name)?.into_iter().next() {
+            Some((id, _)) => Ok(id),
+            None => self.create_folder(parent_id, name),
         }
-        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
-        if let Some(id) = v["files"][0]["id"].as_str() {
-            return Ok(id.to_string());
-        }
-        let body = serde_json::json!({
-            "name": name,
-            "mimeType": DRIVE_FOLDER_MIME,
-            "parents": [parent_id],
-        });
-        let create = self.http.send(HttpRequest {
-            method: "POST".to_string(),
-            url: build_url(DRIVE_FILES_URL, &[("fields", "id")]),
-            headers: vec![
-                self.auth_header(),
-                ("Content-Type".to_string(), "application/json; charset=UTF-8".to_string()),
-            ],
-            body: Some(body.to_string().into_bytes()),
-        })?;
-        if !(200..300).contains(&create.status) {
-            return Err(format!("drive create folder HTTP {}", create.status));
-        }
-        let cv: serde_json::Value = serde_json::from_slice(&create.body).map_err(|e| e.to_string())?;
-        cv["id"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| "drive create folder: missing id".to_string())
     }
 
     fn list_folder_recursive(
@@ -402,11 +535,12 @@ impl HttpDrive {
             if let Some(pt) = page_token.as_deref() {
                 params.push(("pageToken", pt));
             }
-            let resp = self.http.send(HttpRequest {
+            let resp = self.send(HttpRequest {
                 method: "GET".to_string(),
                 url: build_url(DRIVE_FILES_URL, &params),
                 headers: vec![self.auth_header()],
                 body: None,
+                timeout: META_TIMEOUT,
             })?;
             if !(200..300).contains(&resp.status) {
                 return Err(format!("drive list HTTP {}", resp.status));
@@ -454,10 +588,11 @@ impl HttpDrive {
 
 impl DriveApi for HttpDrive {
     fn find_or_create_root_folder(&self, name: &str) -> Result<String, String> {
-        self.find_or_create_child_folder("root", name)
+        self.find_or_create_root(name)
     }
 
     fn list_tree(&self, root_id: &str) -> Result<Vec<RemoteFile>, String> {
+        self.check_root_folder(root_id)?;
         let mut out = Vec::new();
         self.list_folder_recursive(root_id, "", &mut out)?;
         Ok(out)
@@ -465,11 +600,12 @@ impl DriveApi for HttpDrive {
 
     fn download_file(&self, file_id: &str) -> Result<Vec<u8>, String> {
         let url = build_url(&format!("{DRIVE_FILES_URL}/{file_id}"), &[("alt", "media")]);
-        let resp = self.http.send(HttpRequest {
+        let resp = self.send(HttpRequest {
             method: "GET".to_string(),
             url,
             headers: vec![self.auth_header()],
             body: None,
+            timeout: TRANSFER_TIMEOUT,
         })?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("drive download HTTP {}", resp.status));
@@ -517,7 +653,7 @@ impl DriveApi for HttpDrive {
             &base_url,
             &[("uploadType", "multipart"), ("fields", "id,md5Checksum,modifiedTime,size")],
         );
-        let resp = self.http.send(HttpRequest {
+        let resp = self.send(HttpRequest {
             method,
             url,
             headers: vec![
@@ -525,6 +661,7 @@ impl DriveApi for HttpDrive {
                 ("Content-Type".to_string(), format!("multipart/related; boundary={boundary}")),
             ],
             body: Some(body),
+            timeout: TRANSFER_TIMEOUT,
         })?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("drive upload HTTP {}", resp.status));
@@ -543,7 +680,7 @@ impl DriveApi for HttpDrive {
     }
 
     fn trash_file(&self, file_id: &str) -> Result<(), String> {
-        let resp = self.http.send(HttpRequest {
+        let resp = self.send(HttpRequest {
             method: "PATCH".to_string(),
             url: format!("{DRIVE_FILES_URL}/{file_id}"),
             headers: vec![
@@ -551,6 +688,7 @@ impl DriveApi for HttpDrive {
                 ("Content-Type".to_string(), "application/json; charset=UTF-8".to_string()),
             ],
             body: Some(serde_json::json!({ "trashed": true }).to_string().into_bytes()),
+            timeout: META_TIMEOUT,
         })?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("drive trash HTTP {}", resp.status));
@@ -560,11 +698,12 @@ impl DriveApi for HttpDrive {
 
     fn check_changes(&self, change_token: Option<&str>) -> Result<(bool, Option<String>), String> {
         let Some(tok) = change_token else {
-            let resp = self.http.send(HttpRequest {
+            let resp = self.send(HttpRequest {
                 method: "GET".to_string(),
                 url: DRIVE_START_PAGE_TOKEN_URL.to_string(),
                 headers: vec![self.auth_header()],
                 body: None,
+                timeout: META_TIMEOUT,
             })?;
             if !(200..300).contains(&resp.status) {
                 return Err(format!("drive startPageToken HTTP {}", resp.status));
@@ -572,7 +711,7 @@ impl DriveApi for HttpDrive {
             let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
             return Ok((true, v["startPageToken"].as_str().map(str::to_string)));
         };
-        let resp = self.http.send(HttpRequest {
+        let resp = self.send(HttpRequest {
             method: "GET".to_string(),
             url: build_url(
                 DRIVE_CHANGES_URL,
@@ -584,6 +723,7 @@ impl DriveApi for HttpDrive {
             ),
             headers: vec![self.auth_header()],
             body: None,
+            timeout: META_TIMEOUT,
         })?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("drive changes HTTP {}", resp.status));
@@ -592,5 +732,186 @@ impl DriveApi for HttpDrive {
         let has_changes = v["changes"].as_array().map(|a| !a.is_empty()).unwrap_or(true);
         let next = v["newStartPageToken"].as_str().map(str::to_string);
         Ok((has_changes, next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Answer = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, String> + Send + Sync>;
+
+    /// Answers requests with a closure and remembers them.
+    struct FakeHttp {
+        answer: Answer,
+        seen: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl FakeHttp {
+        fn new(answer: impl Fn(&HttpRequest) -> Result<HttpResponse, String> + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self { answer: Box::new(answer), seen: Mutex::new(Vec::new()) })
+        }
+        fn seen(&self) -> Vec<HttpRequest> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl SyncHttp for FakeHttp {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+            self.seen.lock().unwrap().push(req.clone());
+            (self.answer)(&req)
+        }
+    }
+
+    fn json(status: u16, v: serde_json::Value) -> Result<HttpResponse, String> {
+        Ok(HttpResponse { status, body: v.to_string().into_bytes() })
+    }
+
+    fn query_of(req: &HttpRequest) -> String {
+        let u = url::Url::parse(&req.url).unwrap();
+        u.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default()
+    }
+
+    fn tmp_data(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("mtl-drive-test-{tag}-{}-{}", std::process::id(), random_hex(4)));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // L1: two MyTinyLibrary folders: every device picks the oldest, and none is made.
+    #[test]
+    fn the_oldest_of_several_root_folders_is_used() {
+        let http = FakeHttp::new(|req| {
+            assert_eq!(req.method, "GET", "no folder may be created");
+            json(200, serde_json::json!({ "files": [
+                { "id": "newer", "createdTime": "2026-12-28T10:00:01Z" },
+                { "id": "older", "createdTime": "2026-12-28T10:00:00Z" },
+            ]}))
+        });
+        let drive = HttpDrive::new(http.clone(), "t".into());
+        assert_eq!(drive.find_or_create_root_folder("MyTinyLibrary").unwrap(), "older");
+    }
+
+    // L1: a folder made at the same moment as another device's: the older one wins and ours
+    // (still empty) goes to the Drive trash.
+    #[test]
+    fn a_root_folder_made_at_the_same_time_as_another_device_yields_to_the_older_one() {
+        let made = std::sync::atomic::AtomicBool::new(false);
+        let http = FakeHttp::new(move |req| {
+            let q = query_of(req);
+            match req.method.as_str() {
+                "POST" => {
+                    made.store(true, std::sync::atomic::Ordering::SeqCst);
+                    json(200, serde_json::json!({ "id": "mine" }))
+                }
+                "PATCH" => json(200, serde_json::json!({})),
+                _ if q.contains("'mine' in parents") => json(200, serde_json::json!({ "files": [] })),
+                _ if made.load(std::sync::atomic::Ordering::SeqCst) => json(200, serde_json::json!({ "files": [
+                    { "id": "mine", "createdTime": "2026-12-28T10:00:02Z" },
+                    { "id": "theirs", "createdTime": "2026-12-28T10:00:01Z" },
+                ]})),
+                _ => json(200, serde_json::json!({ "files": [] })),
+            }
+        });
+        let drive = HttpDrive::new(http.clone(), "t".into());
+        assert_eq!(drive.find_or_create_root_folder("MyTinyLibrary").unwrap(), "theirs");
+        let trashed: Vec<_> = http.seen().into_iter().filter(|r| r.method == "PATCH").collect();
+        assert_eq!(trashed.len(), 1);
+        assert!(trashed[0].url.contains("/mine"));
+    }
+
+    // M2: a deleted or trashed root folder is reported as gone (the engine looks again).
+    #[test]
+    fn a_deleted_or_trashed_root_folder_is_reported_as_gone() {
+        let http = FakeHttp::new(|_| json(404, serde_json::json!({})));
+        let drive = HttpDrive::new(http, "t".into());
+        assert_eq!(drive.list_tree("r").unwrap_err(), ROOT_FOLDER_GONE);
+
+        let http = FakeHttp::new(|_| json(200, serde_json::json!({ "id": "r", "trashed": true })));
+        let drive = HttpDrive::new(http, "t".into());
+        assert_eq!(drive.list_tree("r").unwrap_err(), ROOT_FOLDER_GONE);
+    }
+
+    // M1: lists use the short limit, file transfers the long one; a request with no answer is
+    // marked as a connection problem.
+    #[test]
+    fn requests_carry_time_limits_and_network_failures_are_marked() {
+        let http = FakeHttp::new(|req| {
+            if req.url.contains("alt=media") {
+                Ok(HttpResponse { status: 200, body: b"x".to_vec() })
+            } else if req.url.contains("/upload/") {
+                json(200, serde_json::json!({ "id": "f", "md5Checksum": "m", "size": "1" }))
+            } else {
+                json(200, serde_json::json!({ "files": [] }))
+            }
+        });
+        let drive = HttpDrive::new(http.clone(), "t".into());
+        drive.download_file("f").unwrap();
+        drive.upload_file("r", Some("f"), "a.md", b"x").unwrap();
+        drive.find_or_create_child_folder("r", "sub").ok();
+        let seen = http.seen();
+        assert_eq!(seen[0].timeout, TRANSFER_TIMEOUT);
+        assert_eq!(seen[1].timeout, TRANSFER_TIMEOUT);
+        assert_eq!(seen[2].timeout, META_TIMEOUT);
+
+        let down = HttpDrive::new(FakeHttp::new(|_| Err("timed out".into())), "t".into());
+        assert!(down.download_file("f").unwrap_err().starts_with(NETWORK_ERROR_PREFIX));
+    }
+
+    fn connected(data: &Path) {
+        save_auth(
+            data,
+            &SyncAuth {
+                refresh_token: "refresh-test-token".into(),
+                access_token: None,
+                expires_at: None,
+                account_email: Some("a@example.com".into()),
+                needs_reconnect: false,
+            },
+        )
+        .unwrap();
+    }
+
+    fn cfg() -> OAuthConfig {
+        OAuthConfig { client_id: "cid".into(), client_secret: None }
+    }
+
+    // L2: a revoked or expired sign-in is remembered as "connect again", and Google is not
+    // asked again every few minutes.
+    #[test]
+    fn a_refused_sign_in_is_marked_reconnect_needed() {
+        let data = tmp_data("reconnect");
+        connected(&data);
+        let http = FakeHttp::new(|_| json(400, serde_json::json!({ "error": "invalid_grant" })));
+        let err = ensure_access_token(http.as_ref(), &cfg(), &data).unwrap_err();
+        assert_eq!(err, RECONNECT_NEEDED);
+        assert!(load_auth(&data).unwrap().needs_reconnect);
+
+        let calls = http.seen().len();
+        assert_eq!(ensure_access_token(http.as_ref(), &cfg(), &data).unwrap_err(), RECONNECT_NEEDED);
+        assert_eq!(http.seen().len(), calls);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_server_error_on_refresh_is_not_a_reconnect() {
+        let data = tmp_data("refresh500");
+        connected(&data);
+        let http = FakeHttp::new(|_| json(503, serde_json::json!({})));
+        assert_ne!(ensure_access_token(http.as_ref(), &cfg(), &data).unwrap_err(), RECONNECT_NEEDED);
+        assert!(!load_auth(&data).unwrap().needs_reconnect);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn an_old_sign_in_file_still_loads() {
+        let data = tmp_data("oldauth");
+        fs::write(
+            data.join(SYNC_AUTH_FILE),
+            br#"{"refresh_token":"old-refresh-token","access_token":null,"expires_at":null,"account_email":null}"#,
+        )
+        .unwrap();
+        assert!(!load_auth(&data).unwrap().needs_reconnect);
+        let _ = fs::remove_dir_all(&data);
     }
 }
