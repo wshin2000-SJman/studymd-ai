@@ -26,8 +26,9 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
     try {
       const s = await getSyncStatus();
       setStatus(s);
-      if (s.connected) setWaitingOAuth(false);
-      setError(s.last_error);
+      if (s.connected && !s.reconnect_needed) setWaitingOAuth(false);
+      // "Connect again" has its own notice below.
+      setError(s.reconnect_needed ? null : s.last_error);
     } catch (err) {
       setError((err as Error).message || String(err));
     }
@@ -133,9 +134,32 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
           </>
         ) : (
           <>
+            {status.reconnect_needed && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleConnect}
+                className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                data-testid="sync-reconnect"
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                {tr.syncReconnect}
+              </button>
+            )}
+            {waitingOAuth && status.reconnect_needed && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void load()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-slate-800"
+              >
+                <RefreshCw className="h-3 w-3" />
+                {tr.syncRefreshStatus}
+              </button>
+            )}
             <button
               type="button"
-              disabled={busy || status.syncing}
+              disabled={busy || status.syncing || status.reconnect_needed}
               onClick={handleSyncNow}
               className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
@@ -155,7 +179,13 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
         )}
       </div>
 
-      {waitingOAuth && !status?.connected && (
+      {status?.reconnect_needed && (
+        <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="alert">
+          {tr.syncReconnectNeeded}
+        </p>
+      )}
+
+      {waitingOAuth && (!status?.connected || status.reconnect_needed) && (
         <p className="mt-2 text-[11px] text-indigo-300">{tr.syncConnecting}</p>
       )}
 
@@ -179,6 +209,12 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
       {status?.last_summary?.name_clashes && status.last_summary.name_clashes.length > 0 && (
         <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200">
           {tr.syncNameClashes(status.last_summary.name_clashes.join(', '))}
+        </p>
+      )}
+
+      {status?.last_summary && (status.last_summary.failed ?? 0) > 0 && (
+        <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" data-testid="sync-failed-files">
+          {tr.syncFailedFiles(status.last_summary.failed ?? 0, (status.last_summary.failed_paths ?? []).join(', '))}
         </p>
       )}
 

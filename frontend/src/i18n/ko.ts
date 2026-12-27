@@ -609,4 +609,10 @@ export const ko = {
   syncNameClashes: (names: string) =>
     `이름이 대소문자나 한글 입력 방식만 다른 파일이 있어 동기화하지 않았습니다. 한쪽 파일 이름을 바꿔 주세요: ${names}`,
   syncFreshStart: '노트 폴더가 바뀌었거나 한쪽이 비어 있어서, 아무것도 지우지 않고 양쪽을 다시 채웠습니다.',
+  syncFailedFiles: (count: number, names: string) =>
+    `파일 ${count}개는 이번에 동기화하지 못했어요. 나머지는 모두 동기화했고, 이 파일들은 다음에 다시 해 볼게요: ${names}`,
+  syncReconnectNeeded: 'Google 계정 연결이 끊겼어요. 다시 연결을 눌러 Google에 한 번 더 로그인해 주세요. 노트는 그대로 있어요.',
+  syncReconnect: '다시 연결',
+  syncAutoFailing: 'Google 드라이브 동기화가 계속 안 되고 있어요. 설정의 Google 드라이브 동기화에서 내용을 확인해 주세요.',
+  syncAutoReconnect: 'Google 드라이브 연결이 끊겼어요. 설정의 Google 드라이브 동기화에서 다시 연결을 눌러 주세요.',
 };

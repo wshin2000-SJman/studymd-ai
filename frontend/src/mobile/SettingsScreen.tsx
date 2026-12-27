@@ -78,8 +78,9 @@ export default function SettingsScreen({ onSynced }: { onSynced?: () => void } =
     try {
       const st = await getSyncStatus();
       setSyncStatus(st);
-      if (st.connected) setWaitingOAuth(false);
-      setSyncError(st.last_error);
+      if (st.connected && !st.reconnect_needed) setWaitingOAuth(false);
+      // "Connect again" has its own notice.
+      setSyncError(st.reconnect_needed ? null : st.last_error);
     } catch {
       // ignore if sync endpoint unavailable
     }
@@ -226,11 +227,23 @@ export default function SettingsScreen({ onSynced }: { onSynced?: () => void } =
         {syncStatus?.connected ? (
           <>
             <p>{m.syncConnectedAs(syncStatus.account_email)}</p>
+            {syncStatus.reconnect_needed ? <p role="alert">{m.syncReconnectNeeded}</p> : null}
             <div className="mtl-choices">
+              {syncStatus.reconnect_needed ? (
+                <button
+                  type="button"
+                  className="mtl-mobile__btn mtl-mobile__btn--wide"
+                  disabled={syncBusy}
+                  onClick={() => void handleConnectDrive()}
+                  data-testid="sync-reconnect"
+                >
+                  {m.syncReconnect}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="mtl-mobile__btn mtl-mobile__btn--wide"
-                disabled={syncBusy || syncStatus.syncing}
+                disabled={syncBusy || syncStatus.syncing || syncStatus.reconnect_needed}
                 onClick={() => void handleSyncNow()}
                 data-testid="sync-now"
               >
@@ -286,6 +299,11 @@ export default function SettingsScreen({ onSynced }: { onSynced?: () => void } =
         {syncStatus?.last_summary?.fresh_start ? <p>{m.syncFreshStart}</p> : null}
         {syncStatus?.last_summary?.name_clashes && syncStatus.last_summary.name_clashes.length > 0 ? (
           <p role="status">{m.syncNameClashes(syncStatus.last_summary.name_clashes.join(', '))}</p>
+        ) : null}
+        {syncStatus?.last_summary && (syncStatus.last_summary.failed ?? 0) > 0 ? (
+          <p role="status" data-testid="sync-failed-files">
+            {m.syncFailedFiles(syncStatus.last_summary.failed ?? 0, (syncStatus.last_summary.failed_paths ?? []).join(', '))}
+          </p>
         ) : null}
         {syncError ? <p role="alert">{syncError}</p> : null}
       </section>

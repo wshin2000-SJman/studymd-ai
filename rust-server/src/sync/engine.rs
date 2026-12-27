@@ -757,7 +757,11 @@ pub fn sync_with_options(
         save_state(data_dir, &state)?;
         return Err(e);
     }
-    state.change_token = next_change_token;
+    // With failed files the change marker stays where it was, so the next quick background
+    // check still sees "changes" and tries them again.
+    if summary.failed == 0 {
+        state.change_token = next_change_token;
+    }
     state.last_sync_at = Some(now_iso.clone());
     save_state(data_dir, &state)?;
     summary.last_sync_at = now_iso;
@@ -1103,6 +1107,42 @@ mod tests {
             self.trashed.lock().unwrap().push(file_id.to_string());
             Ok(())
         }
+        /// The "change token" is a fingerprint of the whole Drive folder.
+        fn check_changes(&self, change_token: Option<&str>) -> Result<(bool, Option<String>), String> {
+            let now: String = self
+                .files
+                .lock()
+                .unwrap()
+                .values()
+                .map(|(rf, _)| format!("{}:{}:{};", rf.id, rf.rel_path, rf.md5))
+                .collect();
+            let now = md5_hex(now.as_bytes());
+            Ok((change_token != Some(now.as_str()), Some(now)))
+        }
+    }
+
+    // M2: files that failed are tried again by the next background check even when nothing
+    // else changed (the Drive change marker is not moved past them).
+    #[test]
+    fn a_failed_file_is_retried_by_the_next_quick_check() {
+        let (notes, data) = tmp_dirs("retrypoll");
+        let drive = FakeDrive::new();
+        drive.put("a.md", b"A");
+        drive.put("b.md", b"B");
+        drive.fail("b.md", "drive download HTTP 500");
+        let s = sync_once(&notes, &data, &drive).unwrap();
+        assert_eq!(s.failed, 1);
+
+        drive.unfail("b.md");
+        let s2 = sync_with_options(&notes, &data, &drive, true).unwrap();
+        assert!(!s2.unchanged);
+        assert_eq!(s2.downloaded, 1);
+        assert_eq!(fs::read(notes.join("b.md")).unwrap(), b"B");
+
+        // With everything in step, the quick check really is quick.
+        let s3 = sync_with_options(&notes, &data, &drive, true).unwrap();
+        assert!(s3.unchanged);
+        let _ = fs::remove_dir_all(notes.parent().unwrap());
     }
 
     fn tmp_dirs(tag: &str) -> (PathBuf, PathBuf) {

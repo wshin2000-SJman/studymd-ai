@@ -611,4 +611,10 @@ export const en: typeof ko = {
   syncNameClashes: (names: string) =>
     `Some files were not synced because their names differ only in upper/lower case or in how Hangul is composed. Rename one of each pair: ${names}`,
   syncFreshStart: 'The notes folder changed or one side was empty, so both sides were filled in again and nothing was deleted.',
+  syncFailedFiles: (count: number, names: string) =>
+    `${count} file(s) could not be synced this time. Everything else was synced, and these will be tried again next time: ${names}`,
+  syncReconnectNeeded: 'The Google account connection has stopped working. Press Connect again and sign in to Google once more. Your notes are untouched.',
+  syncReconnect: 'Connect again',
+  syncAutoFailing: 'Google Drive sync keeps failing. Check Google Drive sync in Settings for details.',
+  syncAutoReconnect: 'The Google Drive connection has stopped working. Press Connect again under Google Drive sync in Settings.',
 };
