@@ -63,21 +63,24 @@ class PdfActivity : Activity() {
         if (file == null) return closeUnreadable()
 
         var opened: PdfRenderer? = null
-        var sizes: List<Pair<Int, Int>> = emptyList()
+        var pageCount = 0
+        var firstSize = 1 to 1
         try {
             val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             pfd = fd
             val r = PdfRenderer(fd)
             opened = r
-            sizes = (0 until r.pageCount).map { i ->
-                val p = r.openPage(i)
-                try {
-                    max(1, p.width) to max(1, p.height)
-                } finally {
-                    p.close()
-                }
+            pageCount = r.pageCount
+            if (pageCount <= 0) throw IllegalStateException("no pages")
+            // Only the first page here: reading every page's size on this thread froze the screen
+            // ("not responding") for PDFs with thousands of pages (stability audit A6). The view
+            // assumes this size for all pages and measures the rest in the background.
+            val p = r.openPage(0)
+            try {
+                firstSize = max(1, p.width) to max(1, p.height)
+            } finally {
+                p.close()
             }
-            if (sizes.isEmpty()) throw IllegalStateException("no pages")
         } catch (ignored: Exception) {
             // Damaged, password-protected or unreadable.
             try {
@@ -93,7 +96,7 @@ class PdfActivity : Activity() {
         // After a dark-mode switch (or any restart by the system) the page on screen wins over the
         // page the screen was opened at.
         val saved = savedInstanceState?.getInt(STATE_PAGE, -1) ?: -1
-        val start = (if (saved >= 0) saved else intent.getIntExtra(EXTRA_PAGE, 0)).coerceIn(0, sizes.size - 1)
+        val start = (if (saved >= 0) saved else intent.getIntExtra(EXTRA_PAGE, 0)).coerceIn(0, pageCount - 1)
         currentPage = start
 
         val root = LinearLayout(this)
@@ -121,8 +124,8 @@ class PdfActivity : Activity() {
         bar.addView(counter, LinearLayout.LayoutParams(WRAP, WRAP))
         bar.addView(goTo, LinearLayout.LayoutParams(WRAP, dp(48)))
 
-        val total = sizes.size
-        val view = PdfPagesView(this, renderer, sizes, start, getString(R.string.pdf_page_failed)) {
+        val total = pageCount
+        val view = PdfPagesView(this, renderer, pageCount, firstSize, start, getString(R.string.pdf_page_failed)) {
             // Runs last on the render thread, after every render.
             try {
                 renderer.close()
@@ -212,19 +215,24 @@ private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 /**
  * All pages in one scrolling column at the view's width × zoom. Bitmaps are rendered on one
  * background thread (PdfRenderer allows one open page at a time) only for the pages on screen and
- * their neighbours; others are dropped.
+ * their neighbours; others are dropped. Every page starts with the first page's size; a second
+ * background thread reads the real sizes and, if any differ, lays the column out again once.
  */
 private class PdfPagesView(
     context: Context,
     private val renderer: PdfRenderer,
-    private val sizes: List<Pair<Int, Int>>,
+    pageCount: Int,
+    firstSize: Pair<Int, Int>,
     startPage: Int,
     private val failedText: String,
     private val onReleased: () -> Unit,
 ) : View(context) {
     var onPageChanged: ((Int) -> Unit)? = null
 
-    private val n = sizes.size
+    private val n = pageCount
+    /** Page sizes in PDF points (main thread only); the first page's size until measured. */
+    private val widths = IntArray(n) { firstSize.first }
+    private val heights = IntArray(n) { firstSize.second }
     private val gap = 8 * resources.displayMetrics.density
     private val baseTops = FloatArray(n)
     private val baseHeights = FloatArray(n)
@@ -246,6 +254,7 @@ private class PdfPagesView(
     @Volatile private var wantLast = 0
     private val lock = Any()
     private val renderThread = Executors.newSingleThreadExecutor()
+    private val measureThread = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val scroller = OverScroller(context)
     private val pagePaint = Paint().apply { color = Color.WHITE }
@@ -301,18 +310,71 @@ private class PdfPagesView(
         }
     })
 
+    init {
+        measureSizes(firstSize)
+    }
+
+    /**
+     * Reads every page's size off the main thread, one page at a time under [lock] so renders can
+     * slip in between, then hands the sizes to [applySizes]. Stops once the view is released.
+     */
+    private fun measureSizes(firstSize: Pair<Int, Int>) {
+        if (n <= 1) return
+        measureThread.execute {
+            val w = IntArray(n)
+            val h = IntArray(n)
+            for (i in 0 until n) {
+                try {
+                    synchronized(lock) {
+                        if (released) return@execute
+                        val p = renderer.openPage(i)
+                        try {
+                            w[i] = max(1, p.width)
+                            h[i] = max(1, p.height)
+                        } finally {
+                            p.close()
+                        }
+                    }
+                } catch (ignored: Exception) {
+                    // A broken page keeps the first page's size (its render shows the placeholder).
+                    w[i] = firstSize.first
+                    h[i] = firstSize.second
+                }
+            }
+            main.post { applySizes(w, h) }
+        }
+    }
+
+    /** Main thread: the measured sizes; lays the pages out again only when one differs. */
+    private fun applySizes(w: IntArray, h: IntArray) {
+        if (released || (w.contentEquals(widths) && h.contentEquals(heights))) return
+        val keep = if (pendingPage >= 0) pendingPage else page
+        // How far into the kept page the top of the screen is, so the same spot stays in view.
+        val into = if (width > 0) sy / zoom - baseTops[keep] else 0f
+        w.copyInto(widths)
+        h.copyInto(heights)
+        if (width <= 0) return // onSizeChanged lays out with these sizes
+        layoutPages(width)
+        dropAll()
+        failed.clear()
+        scrollToClamped(sx, (baseTops[keep] + into.coerceAtMost(baseHeights[keep])) * zoom)
+    }
+
+    private fun layoutPages(w: Int) {
+        var top = 0f
+        for (i in 0 until n) {
+            baseTops[i] = top
+            baseHeights[i] = w * heights[i].toFloat() / widths[i]
+            top += baseHeights[i] + gap
+        }
+        baseTotal = max(0f, top - gap)
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
         val keepPage = if (pendingPage >= 0) pendingPage else page
-        var top = 0f
-        for (i in 0 until n) {
-            val (pw, ph) = sizes[i]
-            baseTops[i] = top
-            baseHeights[i] = w * ph.toFloat() / pw
-            top += baseHeights[i] + gap
-        }
-        baseTotal = max(0f, top - gap)
+        layoutPages(w)
         maxPixels = max(2_000_000, 2 * w * h)
         dropAll() // sizes changed
         failed.clear()
@@ -499,5 +561,6 @@ private class PdfPagesView(
             synchronized(lock) { onReleased() }
         }
         renderThread.shutdown()
+        measureThread.shutdown() // a running measure loop sees `released` and stops
     }
 }

@@ -304,29 +304,46 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         val documents = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
         val data = Storage.dataDir(filesDir)
+        val suffix = getString(R.string.moved_name_suffix)
         worker.execute {
             val result = runCatching {
                 var (notes, fallback) = Storage.notesDir(allFiles, external, documents)
+                var documentsFailed = false
                 if (!Storage.prepare(notes)) {
                     val second = Storage.notesDir(false, external, documents)
                     notes = second.first
                     fallback = second.second
+                    documentsFailed = allFiles
                     if (!Storage.prepare(notes)) throw StartFailed("no folder for the notes: ${notes.path}")
                 }
                 if (!Storage.prepare(data)) throw StartFailed("no folder for the app data: ${data.path}")
                 if (Storage.nests(data, notes)) throw StartFailed("the notes folder and the app data overlap")
+                // Notes kept in the app's own folder before "All files access" was granted move to
+                // the shared folder (audit A2). Only before this process starts its server: a
+                // running server keeps the folder it was started with.
+                var moved: Storage.MoveResult? = null
+                if (!fallback && session.port == 0 && runningNotesDir == null) {
+                    val old = Storage.notesDir(false, external, documents).first
+                    if (!Storage.nests(old, notes) && Storage.hasEntries(old)) {
+                        main.post { if (!isDestroyed) statusText.setText(R.string.moving_notes) }
+                        moved = Storage.moveNotes(old, notes, suffix)
+                    }
+                }
                 val url = session.urlForOpen(
                     start = { NativeServer.start(data.path, notes.path, fallback) },
                     newCode = { NativeServer.newLaunchCode() },
                 )
                 if (runningNotesDir == null) runningNotesDir = notes
-                url
+                StartInfo(url, moved, documentsFailed)
             }
             main.post {
                 if (isDestroyed) return@post
                 starting = false
                 result.fold(
-                    onSuccess = { openPage(it) },
+                    onSuccess = {
+                        openPage(it.url)
+                        tellAboutTheFolder(it)
+                    },
                     onFailure = { e ->
                         // UnsatisfiedLinkError (no libmtl.so) lands here too.
                         showStatus(getString(R.string.start_failed, e.message ?: e.javaClass.simpleName), canRetry = true)
@@ -334,6 +351,29 @@ class MainActivity : Activity() {
                 )
             }
         }
+    }
+
+    /** What the start found out about the notes folder. */
+    private class StartInfo(val url: String, val moved: Storage.MoveResult?, val documentsFailed: Boolean)
+
+    /** A plain notice when notes were moved, or when the shared folder could not be used. */
+    private fun tellAboutTheFolder(info: StartInfo) {
+        val parts = ArrayList<String>()
+        val moved = info.moved
+        if (moved != null && moved.anything) {
+            if (moved.moved > 0) parts.add(getString(R.string.notes_moved, moved.moved))
+            if (moved.renamed > 0) {
+                parts.add(getString(R.string.notes_moved_renamed, moved.renamed, getString(R.string.moved_name_suffix)))
+            }
+            if (moved.failed > 0) parts.add(getString(R.string.notes_move_failed, moved.failed))
+        }
+        if (info.documentsFailed) parts.add(getString(R.string.documents_unavailable))
+        if (parts.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.notes_folder_title)
+            .setMessage(parts.joinToString("\n\n"))
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
 
     private fun openPage(url: String) {
