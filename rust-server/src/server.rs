@@ -983,6 +983,38 @@ pub(crate) mod tests {
         })
     }
 
+    // M1: "sync now" while a pass is running answers at once instead of waiting behind it.
+    #[tokio::test]
+    async fn sync_now_while_a_pass_runs_answers_busy_at_once() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let _running = state.sync.lock.lock().await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync::sync_now(axum::extract::State(state.clone()), axum::extract::Query(Default::default())),
+        )
+        .await
+        .expect("sync_now must not wait for the running pass");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(body_text(resp).await.contains("\"busy\""));
+    }
+
+    // L3: disconnecting keeps the sync record aside instead of deleting it.
+    #[tokio::test]
+    async fn disconnect_keeps_the_sync_record_aside() {
+        let t = TmpDir::new();
+        let state = test_state(&t);
+        let data = state.config.data_dir.clone();
+        std::fs::write(data.join(sync::engine::SYNC_STATE_FILE), br#"{"root_folder_id":"r","change_token":null,"last_sync_at":null}"#).unwrap();
+        let resp = sync::disconnect(axum::extract::State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!data.join(sync::engine::SYNC_STATE_FILE).exists());
+        assert_eq!(
+            sync::engine::load_parked(&data).unwrap().root_folder_id.as_deref(),
+            Some("r")
+        );
+    }
+
     pub(crate) fn get(uri: &str) -> axum::http::request::Builder {
         axum::http::Request::builder()
             .method(Method::GET)

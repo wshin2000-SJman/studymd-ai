@@ -7,7 +7,14 @@
     <string name="page_crashed">The page stopped working. Close other apps to free memory, then try again.</string>
     <string name="retry">Try again</string>
     <string name="perm_title">All files access</string>
-    <string name="perm_body">To keep your notes in Documents/MyTinyLibrary, where the Files app and a USB cable can see them, the app needs \"All files access\". It only uses that folder.\n\nWithout it, your notes are kept in the app\'s own folder.</string>
+    <string name="perm_body">To keep your notes in Documents/MyTinyLibrary, where the Files app and a USB cable can see them, the app needs \"All files access\". It only uses that folder.\n\nThis is a shared folder on your phone, so other apps that you have allowed to see your files can read these notes too.\n\nWithout it, your notes are kept in the app\'s own folder, and they are deleted if you uninstall the app.</string>
+    <string name="moving_notes">Moving your notes to Documents/MyTinyLibrary…</string>
+    <string name="notes_folder_title">Notes folder</string>
+    <string name="notes_moved">Files moved from the app\'s own folder to Documents/MyTinyLibrary: %1$d. You can find them in the library as before.</string>
+    <string name="notes_moved_renamed">Of these, %1$d had the same name as a file already there. Nothing was overwritten: the moved file got a name ending in \"(%2$s)\", so both are kept.</string>
+    <string name="notes_move_failed">Files that could not be moved and are still in the app\'s own folder: %1$d. The app will try again the next time it opens. Please open the app again before uninstalling it, because that folder is deleted with the app.</string>
+    <string name="documents_unavailable">The app could not use the Documents/MyTinyLibrary folder, so for now your notes are kept in the app\'s own folder. Notes there are deleted if you uninstall the app. Check that your phone has free space, then open the app again: the notes will be moved once the folder works.</string>
+    <string name="moved_name_suffix">moved from app folder</string>
     <string name="perm_open_settings">Open settings</string>
     <string name="perm_allow">Allow</string>
     <string name="perm_later">Later</string>

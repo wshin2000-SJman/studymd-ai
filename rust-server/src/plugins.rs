@@ -93,6 +93,8 @@ pub(crate) enum PluginError {
     Unsigned,
     /// The `.sig` does not match the list and the built-in key.
     BadSignature,
+    /// The signed list is too old (a replay) or dated ahead of this computer's clock.
+    StaleIndex,
     Downgrade { installed: String, offered: String },
 }
 
@@ -118,6 +120,10 @@ impl PluginError {
             PluginError::BadSignature => crate::tr!(
                 "플러그인 목록의 서명이 맞지 않습니다. 누군가 목록을 바꿨거나 받는 중에 손상됐을 수 있어, 안전을 위해 아무것도 설치하지 않았습니다.",
                 "The plugin list's signature does not match. The list may have been changed by someone or damaged on the way, so nothing was installed, to be safe."
+            ),
+            PluginError::StaleIndex => crate::tr!(
+                "플러그인 목록의 날짜가 너무 오래됐거나 앞날로 되어 있어 믿을 수 없습니다. 안전을 위해 아무것도 설치하지 않았습니다. 컴퓨터 시계가 맞는지 확인하고 나중에 다시 시도해 주세요.",
+                "The plugin list is too old or dated in the future, so it cannot be trusted. Nothing was installed, to be safe. Check that this computer's clock is right and try again later."
             ),
             PluginError::Downgrade { installed, offered } => crate::tr!(
                 "이미 더 새 판({})이 설치되어 있어 옛 판({})으로 바꾸지 않았습니다.",
@@ -255,6 +261,19 @@ fn remove_leftovers(dir: &Path) {
             if name.starts_with(".tmp-") || name.starts_with(".old-") {
                 let _ = fs::remove_dir_all(e.path());
             }
+        }
+    }
+}
+
+/// At server start: finishes the cleanup of an install or update that stopped part way, for every
+/// plugin (A7). An update stopped between its two renames leaves `pkg` missing; the old version
+/// comes back instead of the plugin staying "installed" but empty until the next install.
+pub(crate) fn recover_unfinished_updates(plugins_dir: &Path) {
+    let Ok(rd) = fs::read_dir(plugins_dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if id_ok(&name) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_leftovers(&e.path());
         }
     }
 }
@@ -488,7 +507,7 @@ pub(crate) fn build_client() -> reqwest::Result<reqwest::Client> {
             }
         }))
         .connect_timeout(std::time::Duration::from_secs(10))
-        // No limit on the whole download (60 MB is slow on a slow line); a stalled read still fails.
+        // A stalled read fails here; the whole install download is capped by DOWNLOAD_TIMEOUT.
         .read_timeout(std::time::Duration::from_secs(30))
         .build()
 }
@@ -508,7 +527,39 @@ pub(crate) fn catalog_from_response(
         return Err(PluginError::Network(format!("HTTP {status}")));
     }
     verify_index(bytes, sig.ok_or(PluginError::Unsigned)?, public_key)?;
+    check_index_fresh(bytes, chrono::Utc::now())?;
     parse_catalog(bytes)
+}
+
+/// A signed list older than this is refused, so an old list cannot be served again later (R8).
+/// Every plugin release re-signs the list; run "Plugin release" by hand to refresh it otherwise.
+const INDEX_MAX_AGE_DAYS: i64 = 180;
+/// Clocks differ a little; a list dated further ahead than this is refused.
+const INDEX_MAX_AHEAD_HOURS: i64 = 24;
+
+/// Checks the signed list's `generated_at` (RFC 3339, set by scripts/plugins/sign-index.mjs).
+/// Lists signed before the field existed have none and are still read, with a warning.
+pub(crate) fn check_index_fresh(bytes: &[u8], now: chrono::DateTime<chrono::Utc>) -> Result<(), PluginError> {
+    #[derive(Deserialize)]
+    struct Dated {
+        #[serde(default)]
+        generated_at: Option<serde_json::Value>,
+    }
+    let dated: Dated = serde_json::from_slice(bytes).map_err(|e| PluginError::BadIndex(e.to_string()))?;
+    let Some(value) = dated.generated_at else {
+        crate::applog::warn("plugins", "the signed plugin list has no generated_at (signed before it was added); read anyway");
+        return Ok(());
+    };
+    let at = value
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .ok_or_else(|| PluginError::BadIndex("generated_at is not an RFC 3339 time".into()))?
+        .with_timezone(&chrono::Utc);
+    if at > now + chrono::Duration::hours(INDEX_MAX_AHEAD_HOURS) || now - at > chrono::Duration::days(INDEX_MAX_AGE_DAYS) {
+        crate::applog::warn("plugins", &format!("refused the plugin list: generated_at {at} is too old or ahead of now {now}"));
+        return Err(PluginError::StaleIndex);
+    }
+    Ok(())
 }
 
 const MAX_SIG_BYTES: u64 = 1024;
@@ -533,6 +584,19 @@ async fn download_capped(client: &reqwest::Client, url: &str, max: u64) -> Resul
         return Err(PluginError::Network(format!("HTTP {}", resp.status().as_u16())));
     }
     read_capped(resp, max).await
+}
+
+/// Most time for fetching the list and the package of one install (60 MB on a slow line fits).
+/// A server that trickles bytes would otherwise keep the install going for ever (A8).
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+async fn with_overall_timeout<T>(
+    work: impl std::future::Future<Output = Result<T, PluginError>>,
+    limit: std::time::Duration,
+) -> Result<T, PluginError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(PluginError::Network(format!("no answer within {} minutes", limit.as_secs() / 60))))
 }
 
 /// The list and its `.sig` are uploaded one after the other, so a read in between sees a new list
@@ -602,7 +666,7 @@ fn err_resp(e: PluginError) -> Response {
         | PluginError::Mismatch
         | PluginError::NeedsAppUpdate
         | PluginError::Downgrade { .. } => StatusCode::BAD_REQUEST,
-        PluginError::Unsigned | PluginError::BadSignature => StatusCode::BAD_GATEWAY,
+        PluginError::Unsigned | PluginError::BadSignature | PluginError::StaleIndex => StatusCode::BAD_GATEWAY,
         PluginError::NotFound => StatusCode::NOT_FOUND,
         PluginError::TooBig => StatusCode::PAYLOAD_TOO_LARGE,
         PluginError::Network(_) | PluginError::BadIndex(_) => StatusCode::BAD_GATEWAY,
@@ -697,26 +761,37 @@ pub async fn install(State(state): State<Arc<AppState>>, Json(body): Json<Instal
     if !id_ok(&body.id) {
         return err_resp(PluginError::BadId);
     }
-    let _guard = state.plugin_lock.lock().await;
+    let dir = plugins_root(&state);
     let result = async {
-        let catalog = fetch_catalog(&state.plugin_client).await?;
-        let entry = catalog.into_iter().find(|c| c.id == body.id).ok_or(PluginError::NotFound)?;
-        if !is_compatible(&entry.min_app_version) {
-            return Err(PluginError::NeedsAppUpdate);
-        }
-        let dir = plugins_root(&state);
-        {
-            let (dir, entry) = (dir.clone(), entry.clone());
-            blocking(move || check_not_downgrade(&dir, &entry)).await?;
-        }
-        if !download_url_ok(&entry.url, allow_loopback_http()) {
-            return Err(PluginError::Network(format!("bad package url {}", entry.url)));
-        }
-        if entry.size > MAX_PACKAGE_BYTES {
-            return Err(PluginError::TooBig);
-        }
-        let bytes = download_capped(&state.plugin_client, &entry.url, MAX_PACKAGE_BYTES).await?;
+        // The download happens before the plugin lock is taken, with an overall time limit, so a slow
+        // server never keeps switching, removing or installing other plugins waiting (A8).
+        // install_package checks the version against what is installed again, under the lock.
+        let (entry, bytes) = with_overall_timeout(
+            async {
+                let catalog = fetch_catalog(&state.plugin_client).await?;
+                let entry = catalog.into_iter().find(|c| c.id == body.id).ok_or(PluginError::NotFound)?;
+                if !is_compatible(&entry.min_app_version) {
+                    return Err(PluginError::NeedsAppUpdate);
+                }
+                {
+                    let (dir, entry) = (dir.clone(), entry.clone());
+                    blocking(move || check_not_downgrade(&dir, &entry)).await?;
+                }
+                if !download_url_ok(&entry.url, allow_loopback_http()) {
+                    return Err(PluginError::Network(format!("bad package url {}", entry.url)));
+                }
+                if entry.size > MAX_PACKAGE_BYTES {
+                    return Err(PluginError::TooBig);
+                }
+                let bytes = download_capped(&state.plugin_client, &entry.url, MAX_PACKAGE_BYTES).await?;
+                Ok((entry, bytes))
+            },
+            DOWNLOAD_TIMEOUT,
+        )
+        .await?;
+        let _guard = state.plugin_lock.lock().await;
         let id = entry.id.clone();
+        let dir = dir.clone();
         blocking(move || {
             check_package(&bytes, &entry)?;
             install_package(&dir, &entry, &bytes)?;
@@ -1184,6 +1259,72 @@ pub(crate) mod tests {
         assert_eq!(read_manifest(&root, "hello").unwrap().version, "0.1.0");
         assert!(leftovers(&root.join("hello")).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_or_future_index_is_refused() {
+        // R8: a signed list carries `generated_at`; a replayed old list or one dated ahead is refused.
+        let now = chrono::DateTime::parse_from_rfc3339("2027-06-01T00:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let at = |t: &str| format!(r#"{{"generated_at":"{t}","plugins":[]}}"#).into_bytes();
+        assert_eq!(check_index_fresh(&at("2027-05-31T12:00:00Z"), now), Ok(()));
+        assert_eq!(check_index_fresh(&at("2026-12-04T00:00:00Z"), now), Ok(()), "179 days");
+        assert_eq!(check_index_fresh(&at("2027-06-01T23:00:00Z"), now), Ok(()), "clock a little behind");
+        assert_eq!(check_index_fresh(&at("2026-12-02T00:00:00Z"), now), Err(PluginError::StaleIndex), "181 days");
+        assert_eq!(check_index_fresh(&at("2027-06-02T01:00:00Z"), now), Err(PluginError::StaleIndex), "25 hours ahead");
+        assert!(matches!(check_index_fresh(&at("yesterday"), now), Err(PluginError::BadIndex(_))));
+        assert!(matches!(check_index_fresh(br#"{"generated_at":5,"plugins":[]}"#, now), Err(PluginError::BadIndex(_))));
+        // The list published before this field existed has none: still read (with a warning).
+        assert_eq!(check_index_fresh(br#"{"plugins":[]}"#, now), Ok(()));
+        // Signed and fresh goes through catalog_from_response.
+        let key = test_key();
+        let fresh = format!(r#"{{"generated_at":"{}","plugins":[]}}"#, chrono::Utc::now().to_rfc3339()).into_bytes();
+        assert_eq!(catalog_from_response(200, &fresh, Some(&sig_file(&key, &fresh)), &public(&key)), Ok(vec![]));
+        let stale = at("2020-01-01T00:00:00Z");
+        assert_eq!(
+            catalog_from_response(200, &stale, Some(&sig_file(&key, &stale)), &public(&key)),
+            Err(PluginError::StaleIndex)
+        );
+        assert!(PluginError::StaleIndex.message().len() > 10);
+    }
+
+    #[test]
+    fn half_done_update_is_rolled_back_at_start() {
+        // A7: the app stopped between pkg -> .old-* and .tmp-* -> pkg. Without a new install the
+        // plugin would stay "installed" but empty; the start of the server puts the old one back.
+        let root = temp_root("startrecover");
+        let v1 = good_package("hello", "0.1.0");
+        install_package(&root, &entry_for("hello", "0.1.0", &v1), &v1).unwrap();
+        fs::rename(root.join("hello/pkg"), root.join("hello/.old-5")).unwrap();
+        fs::create_dir_all(root.join("hello/.tmp-6/web")).unwrap();
+        fs::write(root.join("hello/.tmp-6/web/index.js"), "half unpacked").unwrap();
+        // Another plugin that is fine, a stray file and a folder with a bad id are left alone.
+        let v2 = good_package("other", "1.0.0");
+        install_package(&root, &entry_for("other", "1.0.0", &v2), &v2).unwrap();
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        fs::create_dir_all(root.join("Bad Id/.old-1")).unwrap();
+        assert!(read_manifest(&root, "hello").is_none());
+
+        recover_unfinished_updates(&root);
+
+        assert_eq!(read_manifest(&root, "hello").unwrap().version, "0.1.0");
+        assert!(leftovers(&root.join("hello")).is_empty());
+        assert_eq!(read_manifest(&root, "other").unwrap().version, "1.0.0");
+        assert!(root.join("notes.txt").is_file());
+        assert!(root.join("Bad Id/.old-1").is_dir());
+        // No plugins folder yet: nothing happens.
+        recover_unfinished_updates(&root.join("missing"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_never_ends_times_out() {
+        // A8: a server that trickles bytes forever must not hold the install for ever.
+        let never = std::future::pending::<Result<Vec<u8>, PluginError>>();
+        let got = with_overall_timeout(never, std::time::Duration::from_millis(20)).await;
+        assert!(matches!(got, Err(PluginError::Network(_))), "{got:?}");
+        let quick = async { Ok(vec![1u8]) };
+        assert_eq!(with_overall_timeout(quick, std::time::Duration::from_secs(5)).await, Ok(vec![1u8]));
+        assert!(DOWNLOAD_TIMEOUT >= std::time::Duration::from_secs(60) && DOWNLOAD_TIMEOUT <= std::time::Duration::from_secs(30 * 60));
     }
 
     #[test]

@@ -155,7 +155,7 @@ fn launch_app_window(url: &str) {
                 }
             }
         }
-        let _ = no_console_window(&mut Command::new("cmd"))
+        let _ = no_console_window(&mut Command::new(crate::config::system32_exe("cmd.exe")))
             .args(["/C", "start", "", url])
             .spawn();
     }
@@ -358,6 +358,13 @@ pub async fn run_desktop() {
     let idle_test = std::env::var("MTL_IDLE_EXIT_SECS").ok();
     if let Some(limits) = presence::idle_limits(no_browser, dev_mode, idle_test.as_deref(), cfg!(debug_assertions)) {
         spawn_idle_watchdog(Arc::clone(&state), limits);
+    }
+
+    // A plugin update stopped between its two renames left the plugin folder empty: put the old
+    // version back (or finish the cleanup) before any page can ask for plugin files (A7).
+    {
+        let plugins_dir = state.config.data_dir.join("plugins");
+        let _ = tokio::task::spawn_blocking(move || crate::plugins::recover_unfinished_updates(&plugins_dir)).await;
     }
 
     // Housekeeping at start and then every hour, in the background so a large or slow folder

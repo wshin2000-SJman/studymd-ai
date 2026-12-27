@@ -40,9 +40,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [CustomMessages]
-korean.AskDeleteSettings=설정과 API 키도 삭제할까요?%n%n[예]를 누르면 설정 파일(API 키 포함)을 지웁니다.%n[아니요]를 누르면 다시 설치했을 때 그대로 쓸 수 있게 남겨 둡니다.%n%n작성한 노트(문서\MyTinyLibrary 등)는 어느 쪽을 골라도 지우지 않습니다.
-english.AskDeleteSettings=Also delete your settings and API keys?%n%nYes: delete the settings file (including API keys).%nNo: keep them for a future reinstall.%n%nYour notes (e.g. Documents\MyTinyLibrary) are never deleted.
-japanese.AskDeleteSettings=設定と API キーも削除しますか?%n%n[はい] 設定ファイル (API キーを含む) を削除します。%n[いいえ] 再インストール時のために残します。%n%n作成したノート (ドキュメント\MyTinyLibrary など) はどちらを選んでも削除されません。
+korean.AskDeleteSettings=설정과 API 키도 삭제할까요?%n%n[예]를 누르면 아래 두 가지만 지웁니다.%n- 설정 파일(AI 서비스 API 키 포함)과 그 예비 사본%n- 구글 드라이브 연결 정보%n[아니요]를 누르면 다시 설치했을 때 그대로 쓸 수 있게 남겨 둡니다.%n%n작성한 노트(문서\MyTinyLibrary 등)는 어느 쪽을 골라도 지우지 않습니다. 저장하지 못한 글, 복습 기록, 대화 기록, 플러그인, 앱 기록도 남겨 둡니다. 이것까지 지우려면 아래 폴더를 직접 지워 주세요.%n%1
+english.AskDeleteSettings=Also delete your settings and API keys?%n%nYes deletes only these two things:%n- the settings file (including your AI service API keys) and its backup copies%n- the Google Drive connection%nNo keeps them for a future reinstall.%n%nYour notes (e.g. Documents\MyTinyLibrary) are never deleted. Unsaved writing, review history, chat history, plugins and the app log are kept as well. To remove those too, delete this folder yourself:%n%1
+japanese.AskDeleteSettings=設定と API キーも削除しますか?%n%n[はい] 次の 2 つだけを削除します。%n- 設定ファイル (AI サービスの API キーを含む) とその予備コピー%n- Google ドライブの接続情報%n[いいえ] 再インストール時のために残します。%n%n作成したノート (ドキュメント\MyTinyLibrary など) はどちらを選んでも削除されません。保存していない文章、復習の記録、チャット履歴、プラグイン、アプリのログも残ります。これらも消すには、次のフォルダーを手動で削除してください。%n%1
 
 korean.AppRunningPrompt=My Tiny Library가 실행 중입니다. 설치를 계속하면 앱을 닫습니다. 저장하지 않은 글이 있으면 먼저 저장해 주세요.
 english.AppRunningPrompt=My Tiny Library is running. If you continue, setup will close the app. Please save any unsaved writing first.
@@ -103,7 +103,41 @@ begin
     Sleep(1000);
 end;
 
-// On uninstall, ask whether to delete settings/API keys. Notes are never deleted.
+// Deletes the files in Dir whose names match Pattern (wildcards); folders are skipped.
+procedure DeleteMatching(Dir, Pattern: String);
+var
+  Rec: TFindRec;
+begin
+  if FindFirst(AddBackslash(Dir) + Pattern, Rec) then
+  begin
+    try
+      repeat
+        if (Rec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+          DeleteFile(AddBackslash(Dir) + Rec.Name);
+      until not FindNext(Rec);
+    finally
+      FindClose(Rec);
+    end;
+  end;
+end;
+
+// Only the files that hold keys or tokens (stability audit A3): settings.json (AI keys) and its
+// backups and sync_auth.json (Google Drive refresh token), each with the app's leftover temp
+// files (.<name>.<n>.tmp). Drafts, review data, chat history (ui-state.json), plugins, logs, the
+// sync record and instance.json (which keeps the app's address, so the browser data stays) stay.
+procedure DeleteKeysAndTokens(DataDir: String);
+begin
+  if not DirExists(DataDir) then
+    Exit;
+  DeleteMatching(DataDir, 'settings.json');
+  DeleteMatching(DataDir, 'settings.json.bak-*');
+  DeleteMatching(DataDir, '.settings.json.*.tmp');
+  DeleteMatching(DataDir, 'sync_auth.json');
+  DeleteMatching(DataDir, '.sync_auth.json.*.tmp');
+end;
+
+// On uninstall, ask whether to delete settings/API keys/tokens. Notes are never deleted, and
+// neither is anything else in the data folder (the question names the folder to delete by hand).
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
@@ -113,18 +147,13 @@ begin
   // Silent uninstall: keep settings (cannot ask).
   if UninstallSilent then
     Exit;
-  if MsgBox(CustomMessage('AskDeleteSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+  // Current location: %APPDATA%\MyTinyLibrary\data
+  DataDir := ExpandConstant('{userappdata}\MyTinyLibrary\data');
+  if MsgBox(FmtMessage(CustomMessage('AskDeleteSettings'), [DataDir]),
+            mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
     Exit;
 
-  // Current location: %APPDATA%\MyTinyLibrary\data (settings.json with API keys)
-  DataDir := ExpandConstant('{userappdata}\MyTinyLibrary\data');
-  if DirExists(DataDir) then
-    DelTree(DataDir, True, True, True);
-  // Remove the parent folder only if it is now empty.
-  RemoveDir(ExpandConstant('{userappdata}\MyTinyLibrary'));
-
+  DeleteKeysAndTokens(DataDir);
   // Legacy location from older versions: <install folder>\data. ({app}\notes is kept.)
-  DataDir := ExpandConstant('{app}\data');
-  if DirExists(DataDir) then
-    DelTree(DataDir, True, True, True);
+  DeleteKeysAndTokens(ExpandConstant('{app}\data'));
 end;

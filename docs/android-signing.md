@@ -44,14 +44,19 @@ keytool -genkeypair -v -keystore ~/.config/mtl-android-signing/release.jks -alia
 
 ## 3. 비밀값 4개 넣기 (처음 한 번)
 
-값은 화면에 띄우지 않습니다.
+비밀값은 GitHub **환경(Environment) `android-signing`**에 넣습니다(2026-12-28 점검 F4). 이 환경은 APK에 서명만 하는 작업(`android.yml`의 `sign`)이 씁니다. 그 작업은 저장소 코드도 받지 않고, 빌드가 끝난 서명 안 된 APK만 받아 SDK의 `zipalign`·`apksigner`로 서명합니다. npm·Gradle 같은 빌드 도구는 키가 없는 앞 작업에서만 돕니다.
+
+1. GitHub 저장소 → **Settings → Environments → New environment** → 이름 `android-signing`. **Required reviewers**에 본인을 넣으면 서명 때마다 승인 버튼을 누르게 됩니다. **Deployment branches and tags**는 "Selected"로 `main`과 태그 `v*`만 허용합니다.
+2. 값은 화면에 띄우지 않습니다.
 
 ```
-base64 -i ~/.config/mtl-android-signing/release.jks | gh secret set ANDROID_KEYSTORE_B64 --repo wshin2000-SJman/studymd-ai
-gh secret set ANDROID_KEYSTORE_PASSWORD --repo wshin2000-SJman/studymd-ai
-gh secret set ANDROID_KEY_PASSWORD --repo wshin2000-SJman/studymd-ai
-gh secret set ANDROID_KEY_ALIAS --repo wshin2000-SJman/studymd-ai --body mtl
+base64 -i ~/.config/mtl-android-signing/release.jks | gh-personal secret set ANDROID_KEYSTORE_B64 --env android-signing --repo wshin2000-SJman/studymd-ai
+gh-personal secret set ANDROID_KEYSTORE_PASSWORD --env android-signing --repo wshin2000-SJman/studymd-ai
+gh-personal secret set ANDROID_KEY_PASSWORD --env android-signing --repo wshin2000-SJman/studymd-ai
+gh-personal secret set ANDROID_KEY_ALIAS --env android-signing --repo wshin2000-SJman/studymd-ai --body mtl
 ```
+
+3. 확인한 뒤 예전 저장소 비밀값 4개는 지웁니다(`gh-personal secret delete <이름> --repo wshin2000-SJman/studymd-ai`).
 
 - 두 번째·세 번째 줄은 값을 붙여 넣으라고 묻습니다(입력한 글자는 화면에 보이지 않음). 둘 다 1단계에서 정한 비밀번호입니다.
 - 넣었는지는 `gh secret list --repo wshin2000-SJman/studymd-ai`로 이름만 확인할 수 있습니다(값은 GitHub도 다시 보여 주지 않습니다).
@@ -65,7 +70,8 @@ gh workflow run android.yml --repo wshin2000-SJman/studymd-ai
 ```
 
 - 비밀값이 다 있으면 서명된 APK를 만들어 작업 결과(Artifacts)의 `android-release-apk`로 남깁니다. 손으로 돌린 것은 릴리스에 붙이지 않습니다(시험용).
-- 하나라도 없으면 처음 단계에서 **"Android signing secrets missing: …"** 라고 빠진 이름을 알려 주고 아무것도 만들지 않고 멈춥니다.
+- 그 전에 시험(`cargo test` 컴퓨터판·휴대폰판, 화면 `npm test`)이 먼저 돌고, 실패하면 빌드하지 않습니다(점검 A4).
+- 비밀값이 하나라도 없으면 서명 작업(`sign`) 첫 단계에서 **"Android signing secrets missing: …"** 라고 빠진 이름을 알려 주고 서명하지 않고 멈춥니다.
 
 ## 그다음부터
 

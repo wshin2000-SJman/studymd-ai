@@ -11,6 +11,8 @@ export const ko = {
   noteFileMissing: '노트 파일을 찾을 수 없어 저장하지 못했습니다. 다른 곳에서 지워졌거나 옮겨졌을 수 있습니다. 지금 내용은 화면에 남아 있으니 필요하면 복사해 두세요.',
   saveFailed: (msg: string) => `저장 실패: ${msg}`,
   saveFailedRetrying: (msg: string) => `저장 실패: ${msg} (잠시 후 자동으로 다시 시도합니다)`,
+  noteTooBigToSave: '노트가 너무 커서 저장할 수 없습니다(한 노트는 5MB까지). 쓴 글은 화면에 그대로 있고 따로 보관도 되어 있습니다. 글을 조금 줄이거나 두 노트로 나누면 다시 저장됩니다.',
+  unsavedKeptForOldFolder: '저장하지 못한 글은 따로 보관해 두었습니다. 예전 노트 폴더로 다시 바꾸면 되살릴 수 있습니다.',
   confirmDiscardAfterSaveFail: '저장에 실패했습니다. 저장하지 않고 계속할까요?',
   noteCreated: (name: string) => `'${name}.md' 노트를 생성했습니다.`,
   createFailed: (msg: string) => `생성 실패: ${msg}`,
@@ -51,6 +53,7 @@ export const ko = {
   toggleChatTitle: 'AI 채팅창 토글',
   saveProblemBlocked: '저장 안 됨 · Ctrl+S로 다시 저장',
   saveProblemRetrying: '저장 실패 · 다시 시도 중',
+  saveProblemTooBig: '저장 안 됨 · 노트가 5MB를 넘음',
   tabSidebar: '목차/노트',
   tabNote: '마크다운',
   tabChat: 'AI 채팅',
@@ -609,4 +612,10 @@ export const ko = {
   syncNameClashes: (names: string) =>
     `이름이 대소문자나 한글 입력 방식만 다른 파일이 있어 동기화하지 않았습니다. 한쪽 파일 이름을 바꿔 주세요: ${names}`,
   syncFreshStart: '노트 폴더가 바뀌었거나 한쪽이 비어 있어서, 아무것도 지우지 않고 양쪽을 다시 채웠습니다.',
+  syncFailedFiles: (count: number, names: string) =>
+    `파일 ${count}개는 이번에 동기화하지 못했어요. 나머지는 모두 동기화했고, 이 파일들은 다음에 다시 해 볼게요: ${names}`,
+  syncReconnectNeeded: 'Google 계정 연결이 끊겼어요. 다시 연결을 눌러 Google에 한 번 더 로그인해 주세요. 노트는 그대로 있어요.',
+  syncReconnect: '다시 연결',
+  syncAutoFailing: 'Google 드라이브 동기화가 계속 안 되고 있어요. 설정의 Google 드라이브 동기화에서 내용을 확인해 주세요.',
+  syncAutoReconnect: 'Google 드라이브 연결이 끊겼어요. 설정의 Google 드라이브 동기화에서 다시 연결을 눌러 주세요.',
 };

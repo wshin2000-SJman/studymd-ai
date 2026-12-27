@@ -13,6 +13,8 @@ export const en: typeof ko = {
   noteFileMissing: 'The note file could not be found, so it was not saved. It may have been deleted or moved elsewhere. Your text is still on screen, so copy it if you need it.',
   saveFailed: (msg: string) => `Save failed: ${msg}`,
   saveFailedRetrying: (msg: string) => `Save failed: ${msg} (will retry automatically in a moment)`,
+  noteTooBigToSave: 'This note is too big to save (the limit is 5 MB per note). Your text is still on screen and kept as a draft. Shorten it a little or split it into two notes, and it will save again.',
+  unsavedKeptForOldFolder: 'Text that could not be saved has been kept aside. Switch back to the previous notes folder to get it back.',
   confirmDiscardAfterSaveFail: 'Saving failed. Continue without saving?',
   noteCreated: (name: string) => `Created note '${name}.md'.`,
   createFailed: (msg: string) => `Couldn't create it: ${msg}`,
@@ -53,6 +55,7 @@ export const en: typeof ko = {
   toggleChatTitle: 'Show or hide the AI chat panel',
   saveProblemBlocked: 'Not saved · press Ctrl+S to save again',
   saveProblemRetrying: 'Save failed · retrying',
+  saveProblemTooBig: 'Not saved · note is over 5 MB',
   tabSidebar: 'Outline/Notes',
   tabNote: 'Markdown',
   tabChat: 'AI Chat',
@@ -611,4 +614,10 @@ export const en: typeof ko = {
   syncNameClashes: (names: string) =>
     `Some files were not synced because their names differ only in upper/lower case or in how Hangul is composed. Rename one of each pair: ${names}`,
   syncFreshStart: 'The notes folder changed or one side was empty, so both sides were filled in again and nothing was deleted.',
+  syncFailedFiles: (count: number, names: string) =>
+    `${count} file(s) could not be synced this time. Everything else was synced, and these will be tried again next time: ${names}`,
+  syncReconnectNeeded: 'The Google account connection has stopped working. Press Connect again and sign in to Google once more. Your notes are untouched.',
+  syncReconnect: 'Connect again',
+  syncAutoFailing: 'Google Drive sync keeps failing. Check Google Drive sync in Settings for details.',
+  syncAutoReconnect: 'The Google Drive connection has stopped working. Press Connect again under Google Drive sync in Settings.',
 };

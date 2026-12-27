@@ -37,6 +37,38 @@ impl MobileHandle {
     }
 }
 
+/// `<data_dir>/phone-port.txt`: the first port the phone server got (its "home").
+fn home_port_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("phone-port.txt")
+}
+
+/// The remembered home port, or None when there is none (or the file is damaged).
+fn read_home_port(data_dir: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(home_port_file(data_dir)).ok()?;
+    text.trim().parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// Saves the home port once. A failure only costs a new address next time, so it is just logged.
+fn remember_home_port(data_dir: &Path, port: u16) {
+    let path = home_port_file(data_dir);
+    if let Err(e) = crate::config::atomic_write_bytes(&path, port.to_string().as_bytes(), false) {
+        applog::warn("app", &format!("could not remember the port in {}: {e}", path.display()));
+    }
+}
+
+/// The home port when it is free, otherwise any free port. The WebView keeps its saved data
+/// (browser storage, the drafts copy) per address, so the same port every start keeps one copy
+/// instead of a new pile per start (stability audit A5). Like the desktop's `home_port`, a start
+/// on another port does not move home: the next start tries home again.
+async fn bind_phone_listener(home: Option<u16>) -> std::io::Result<tokio::net::TcpListener> {
+    if let Some(p) = home {
+        if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
+            return Ok(l);
+        }
+    }
+    tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
+}
+
 /// Starts the server on the current tokio runtime and returns at once; the caller owns the runtime.
 pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
     // Once per process (every test calls this): a second hook would chain onto the first, and the
@@ -65,10 +97,12 @@ pub async fn run_mobile(dirs: MobileDirs) -> Result<MobileHandle, String> {
         return Err(format!("could not create the data folder: {}", config.data_dir.display()));
     }
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| format!("could not open a local port: {e}"))?;
+    let home = read_home_port(&config.data_dir);
+    let listener = bind_phone_listener(home).await.map_err(|e| format!("could not open a local port: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("could not read the local port: {e}"))?.port();
+    if home.is_none() {
+        remember_home_port(&config.data_dir, port);
+    }
 
     let session_token = generate_token();
     let cookie_secret = generate_token();
@@ -323,6 +357,41 @@ mod tests {
         let (status, text) = http_with(handle.port, "GET", "/api/capabilities", "", &token).await;
         assert_eq!(status, 200, "{text}");
         serde_json::from_str(&text).unwrap()
+    }
+
+    /// A port that was free a moment ago.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn the_first_port_is_remembered_and_tried_first() {
+        let t = TmpDir::new();
+        let d = dirs(&t, false);
+        let first = run_mobile(dirs(&t, false)).await.unwrap();
+        assert_eq!(read_home_port(&d.data_dir), Some(first.port), "the first start remembers its port");
+        // Same address next time when it is free (the page's saved browser data stays with it).
+        let home = free_port();
+        std::fs::write(home_port_file(&d.data_dir), home.to_string()).unwrap();
+        let again = run_mobile(dirs(&t, false)).await.unwrap();
+        assert_eq!(again.port, home, "the remembered port comes first");
+        // Taken (the server above still holds it): another port, and home stays as it was.
+        let third = run_mobile(dirs(&t, false)).await.unwrap();
+        assert_ne!(third.port, home);
+        assert_eq!(read_home_port(&d.data_dir), Some(home), "home is kept for the next start");
+    }
+
+    #[test]
+    fn a_damaged_port_file_is_ignored() {
+        let t = TmpDir::new();
+        let data = t.0.join("d");
+        std::fs::create_dir_all(&data).unwrap();
+        for bad in ["", "abc", "0", "70000", "-1"] {
+            std::fs::write(home_port_file(&data), bad).unwrap();
+            assert_eq!(read_home_port(&data), None, "{bad:?}");
+        }
+        std::fs::write(home_port_file(&data), " 8123\n").unwrap();
+        assert_eq!(read_home_port(&data), Some(8123));
     }
 
     #[tokio::test]
