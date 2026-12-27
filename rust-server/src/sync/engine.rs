@@ -38,6 +38,11 @@ pub struct SyncEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncState {
     pub root_folder_id: Option<String>,
+    /// Which local notes folder `entries` describe (canonical path). When the folder changes the
+    /// old entries say nothing about the new folder, so they are dropped instead of being read as
+    /// "every file was deleted here".
+    #[serde(default)]
+    pub notes_root: Option<String>,
     pub change_token: Option<String>,
     pub last_sync_at: Option<String>,
     #[serde(default)]
@@ -54,6 +59,15 @@ pub struct SyncSummary {
     pub skipped: usize,
     pub unchanged: bool,
     pub last_sync_at: String,
+    /// Paths left alone because another file has the same name apart from upper/lower case or the
+    /// way Hangul is composed (NFC/NFD). On macOS and Windows both names point at one file, so
+    /// syncing either would silently overwrite the other.
+    #[serde(default)]
+    pub name_clashes: Vec<String>,
+    /// True when the pass ignored the previous sync record (folder changed, or one side was
+    /// entirely empty) and so only added files, never deleted any.
+    #[serde(default)]
+    pub fresh_start: bool,
 }
 
 /// Minimal Drive operations needed by the 3-way sync engine.
@@ -128,51 +142,76 @@ struct LocalFile {
     md5: String,
 }
 
-fn scan_local(root: &Path) -> Result<(BTreeMap<String, LocalFile>, usize), String> {
-    let mut files = BTreeMap::new();
-    let mut skipped = 0usize;
-    if !root.exists() {
-        return Ok((files, skipped));
+/// Files the local scan saw but could not take part in this pass. Their previous sync record is
+/// kept as it is, so a file that is too big or unreadable is never mistaken for a deletion.
+#[derive(Default)]
+struct Held {
+    paths: BTreeSet<String>,
+    /// Folders whose contents could not be listed: every path under them is held.
+    prefixes: Vec<String>,
+}
+
+impl Held {
+    fn contains(&self, rel: &str) -> bool {
+        self.paths.contains(rel)
+            || self
+                .prefixes
+                .iter()
+                .any(|p| rel == p || rel.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')))
     }
-    walk_local(root, root, &mut files, &mut skipped)?;
-    Ok((files, skipped))
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.prefixes.is_empty()
+    }
+}
+
+fn scan_local(root: &Path) -> Result<(BTreeMap<String, LocalFile>, Held), String> {
+    let mut files = BTreeMap::new();
+    let mut held = Held::default();
+    if !root.exists() {
+        return Ok((files, held));
+    }
+    walk_local(root, root, &mut files, &mut held)?;
+    Ok((files, held))
 }
 
 fn walk_local(
     root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, LocalFile>,
-    skipped: &mut usize,
+    held: &mut Held,
 ) -> Result<(), String> {
     let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-    for entry in rd.flatten() {
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
         let path = entry.path();
+        let Ok(rel_os) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
         let Ok(meta) = fs::symlink_metadata(&path) else {
+            // Unknown whether this is a file or a folder: hold it and anything below it.
+            held.prefixes.push(rel);
             continue;
         };
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            walk_local(root, &path, out, skipped)?;
+            walk_local(root, &path, out, held)?;
             continue;
         }
         if !meta.is_file() {
             continue;
         }
-        let Ok(rel_os) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel_os.to_string_lossy().replace('\\', "/");
         if !is_syncable_rel(&rel) {
             continue;
         }
         if meta.len() > MAX_SYNC_FILE_BYTES {
-            *skipped += 1;
+            held.paths.insert(rel);
             continue;
         }
         let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -185,6 +224,58 @@ fn walk_local(
         );
     }
     Ok(())
+}
+
+/// Composes conjoining Hangul jamo (NFD, as some macOS apps write file names) into syllables
+/// (NFC), so `한글.md` matches whichever way it was written. Other scripts are left as they are.
+fn compose_hangul(s: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11A7;
+    const L_COUNT: u32 = 19;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    const S_COUNT: u32 = L_COUNT * N_COUNT;
+    let mut out: Vec<char> = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let c = ch as u32;
+        if let Some(&last) = out.last() {
+            let l = last as u32;
+            if (L_BASE..L_BASE + L_COUNT).contains(&l) && (V_BASE..V_BASE + V_COUNT).contains(&c) {
+                let syl = S_BASE + ((l - L_BASE) * V_COUNT + (c - V_BASE)) * T_COUNT;
+                if let Some(x) = char::from_u32(syl) {
+                    *out.last_mut().unwrap() = x;
+                    continue;
+                }
+            }
+            if (S_BASE..S_BASE + S_COUNT).contains(&l)
+                && (l - S_BASE) % T_COUNT == 0
+                && (T_BASE + 1..T_BASE + T_COUNT).contains(&c)
+            {
+                if let Some(x) = char::from_u32(l + (c - T_BASE)) {
+                    *out.last_mut().unwrap() = x;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out.into_iter().collect()
+}
+
+/// Key under which two names are "the same file" on a case-insensitive, normalization-insensitive
+/// file system (macOS, Windows).
+fn name_fold_key(rel: &str) -> String {
+    compose_hangul(rel).to_lowercase()
+}
+
+fn root_marker(root: &Path) -> String {
+    fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Builds a non-overwriting conflict copy path next to `rel`:
@@ -262,11 +353,24 @@ pub fn sync_with_options(
     poll_only: bool,
 ) -> Result<SyncSummary, String> {
     let mut state = load_state(data_dir);
-    let (local_map, mut skipped) = scan_local(notes_root)?;
+    let (local_map, mut held) = scan_local(notes_root)?;
+
+    // A record made for another notes folder (folder setting changed, phone storage permission
+    // switched) would read every file as deleted here. Start that folder afresh instead.
+    let marker = root_marker(notes_root);
+    let mut fresh_start = false;
+    if state.notes_root.as_deref().is_some_and(|m| m != marker) {
+        state.entries.clear();
+        state.change_token = None;
+        fresh_start = true;
+    }
+    state.notes_root = Some(marker);
+    let local_side_empty = local_map.is_empty() && held.is_empty();
 
     let mut next_change_token = state.change_token.clone();
     if poll_only && state.root_folder_id.is_some() && state.change_token.is_some() {
-        let local_unchanged = local_map.len() == state.entries.len()
+        let tracked = state.entries.keys().filter(|k| !held.contains(k)).count();
+        let local_unchanged = local_map.len() == tracked
             && local_map
                 .iter()
                 .all(|(k, l)| state.entries.get(k).is_some_and(|e| e.md5 == l.md5));
@@ -281,7 +385,7 @@ pub fn sync_with_options(
                 state.last_sync_at = Some(now_iso.clone());
                 save_state(data_dir, &state)?;
                 return Ok(SyncSummary {
-                    skipped,
+                    skipped: held.paths.len() + held.prefixes.len(),
                     unchanged: true,
                     last_sync_at: now_iso,
                     ..SyncSummary::default()
@@ -304,13 +408,14 @@ pub fn sync_with_options(
     }
 
     let remote_list = api.list_tree(&root_id)?;
+    let remote_side_empty = !remote_list.iter().any(|rf| is_syncable_rel(&rf.rel_path));
     let mut remote_map: BTreeMap<String, RemoteFile> = BTreeMap::new();
     for rf in remote_list {
         if !is_syncable_rel(&rf.rel_path) {
             continue;
         }
         if rf.size > MAX_SYNC_FILE_BYTES {
-            skipped += 1;
+            held.paths.insert(rf.rel_path.clone());
             continue;
         }
         // Keep the newest when duplicates with the same path exist on Drive.
@@ -322,22 +427,56 @@ pub fn sync_with_options(
         }
     }
 
+    // Names that differ only in case or Hangul composition are one file on macOS/Windows:
+    // syncing them would overwrite one with the other, so leave all of them alone.
+    let mut by_fold: BTreeMap<String, BTreeSet<&String>> = BTreeMap::new();
+    for rel in local_map.keys().chain(remote_map.keys()) {
+        by_fold.entry(name_fold_key(rel)).or_default().insert(rel);
+    }
+    let mut name_clashes: Vec<String> = Vec::new();
+    for group in by_fold.values().filter(|g| g.len() > 1) {
+        for rel in group {
+            name_clashes.push((*rel).clone());
+        }
+    }
+    for rel in &name_clashes {
+        held.paths.insert(rel.clone());
+    }
+
+    // One side entirely empty while the record lists files almost always means the folder is not
+    // the one that was synced (new empty folder, unmounted drive, Drive folder replaced), not that
+    // the user deleted everything. Refill from the other side instead of deleting it.
+    if !state.entries.is_empty() && (local_side_empty || remote_side_empty) {
+        fresh_start = true;
+    }
+    let prev_entries: BTreeMap<String, SyncEntry> =
+        if fresh_start { BTreeMap::new() } else { std::mem::take(&mut state.entries) };
+
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(local_map.keys().cloned());
     all_paths.extend(remote_map.keys().cloned());
-    all_paths.extend(state.entries.keys().cloned());
+    all_paths.extend(prev_entries.keys().cloned());
 
     let stamp = chrono::Local::now().format("%Y-%m-%d %H%M").to_string();
     let mut summary = SyncSummary {
-        skipped,
+        skipped: held.paths.len() + held.prefixes.len(),
+        fresh_start,
+        name_clashes,
         ..SyncSummary::default()
     };
     let mut next_entries: BTreeMap<String, SyncEntry> = BTreeMap::new();
 
     for rel in all_paths {
+        let prev = prev_entries.get(&rel);
+        if held.contains(&rel) {
+            // Not looked at this pass: keep what was known, decide nothing.
+            if let Some(p) = prev {
+                next_entries.insert(rel, p.clone());
+            }
+            continue;
+        }
         let loc = local_map.get(&rel);
         let rem = remote_map.get(&rel);
-        let prev = state.entries.get(&rel);
 
         match (loc, rem, prev) {
             // Both exist
@@ -504,6 +643,9 @@ mod tests {
             rf.modified_time = "2026-12-24T01:00:00Z".to_string();
             *data = bytes.to_vec();
         }
+        fn set_reported_size(&self, id: &str, size: u64) {
+            self.files.lock().unwrap().get_mut(id).unwrap().0.size = size;
+        }
         fn remove(&self, id: &str) {
             self.files.lock().unwrap().remove(id);
         }
@@ -663,6 +805,171 @@ mod tests {
         assert!(!notes.join("del_remote.md").exists());
         assert!(notes.join(".trash").is_dir());
         assert_eq!(drive.content_by_rel("del_remote_edited_local.md").unwrap(), b"c edited");
+        let _ = fs::remove_dir_all(notes.parent().unwrap());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn switching_to_a_new_empty_notes_folder_never_trashes_drive() {
+        let (notes_a, data) = tmp_dirs("switch-empty");
+        fs::write(notes_a.join("a.md"), b"A").unwrap();
+        fs::write(notes_a.join("b.md"), b"B").unwrap();
+        let drive = FakeDrive::new();
+        sync_once(&notes_a, &data, &drive).unwrap();
+
+        // Same data folder (same sync record), different notes folder.
+        let notes_b = notes_a.parent().unwrap().join("notes-b");
+        fs::create_dir_all(&notes_b).unwrap();
+        let s = sync_once(&notes_b, &data, &drive).unwrap();
+        assert_eq!(s.trashed_remote, 0);
+        assert!(s.fresh_start);
+        assert!(drive.trashed.lock().unwrap().is_empty());
+        assert_eq!(names_in(&notes_b), vec!["a.md", "b.md"]);
+
+        // Going back to the first folder must not trash anything on the phone side either.
+        let s2 = sync_once(&notes_a, &data, &drive).unwrap();
+        assert_eq!((s2.trashed_local, s2.trashed_remote), (0, 0));
+        assert_eq!(names_in(&notes_a), vec!["a.md", "b.md"]);
+        let _ = fs::remove_dir_all(notes_a.parent().unwrap());
+    }
+
+    #[test]
+    fn switching_to_another_full_folder_merges_without_deleting() {
+        let (notes_a, data) = tmp_dirs("switch-full");
+        fs::write(notes_a.join("a.md"), b"A").unwrap();
+        let drive = FakeDrive::new();
+        sync_once(&notes_a, &data, &drive).unwrap();
+
+        let notes_b = notes_a.parent().unwrap().join("notes-b");
+        fs::create_dir_all(&notes_b).unwrap();
+        fs::write(notes_b.join("other.md"), b"O").unwrap();
+        let s = sync_once(&notes_b, &data, &drive).unwrap();
+        assert_eq!((s.trashed_local, s.trashed_remote), (0, 0));
+        assert_eq!(drive.content_by_rel("a.md").unwrap(), b"A");
+        assert_eq!(drive.content_by_rel("other.md").unwrap(), b"O");
+        assert_eq!(names_in(&notes_b), vec!["a.md", "other.md"]);
+        let _ = fs::remove_dir_all(notes_a.parent().unwrap());
+    }
+
+    #[test]
+    fn an_emptied_side_is_refilled_not_mirrored_as_deletions() {
+        let (notes, data) = tmp_dirs("emptied");
+        fs::write(notes.join("a.md"), b"A").unwrap();
+        fs::write(notes.join("b.md"), b"B").unwrap();
+        let drive = FakeDrive::new();
+        sync_once(&notes, &data, &drive).unwrap();
+
+        // Local folder suddenly empty (e.g. drive not mounted yet).
+        fs::remove_file(notes.join("a.md")).unwrap();
+        fs::remove_file(notes.join("b.md")).unwrap();
+        let s = sync_once(&notes, &data, &drive).unwrap();
+        assert_eq!(s.trashed_remote, 0);
+        assert_eq!(names_in(&notes), vec!["a.md", "b.md"]);
+
+        // Drive folder suddenly empty (e.g. replaced by another one).
+        let ids: Vec<String> = load_state(&data).entries.values().map(|e| e.file_id.clone()).collect();
+        for id in ids {
+            drive.remove(&id);
+        }
+        let s2 = sync_once(&notes, &data, &drive).unwrap();
+        assert_eq!(s2.trashed_local, 0);
+        assert_eq!(drive.content_by_rel("a.md").unwrap(), b"A");
+        assert_eq!(drive.content_by_rel("b.md").unwrap(), b"B");
+        let _ = fs::remove_dir_all(notes.parent().unwrap());
+    }
+
+    #[test]
+    fn a_too_big_file_is_held_not_treated_as_deleted() {
+        let (notes, data) = tmp_dirs("toobig");
+        fs::write(notes.join("keep.md"), b"k").unwrap();
+        fs::write(notes.join("book.pdf"), b"small").unwrap();
+        fs::write(notes.join("remote-grows.pdf"), b"small too").unwrap();
+        let drive = FakeDrive::new();
+        sync_once(&notes, &data, &drive).unwrap();
+        let st = load_state(&data);
+
+        // Local copy grows past the limit (sparse file, no 50 MB write).
+        let f = fs::OpenOptions::new().write(true).open(notes.join("book.pdf")).unwrap();
+        f.set_len(MAX_SYNC_FILE_BYTES + 1).unwrap();
+        drop(f);
+        // Drive copy grows past the limit.
+        drive.set_reported_size(&st.entries["remote-grows.pdf"].file_id, MAX_SYNC_FILE_BYTES + 1);
+
+        let s = sync_once(&notes, &data, &drive).unwrap();
+        assert_eq!((s.trashed_local, s.trashed_remote), (0, 0));
+        assert_eq!(s.skipped, 2);
+        assert!(drive.content_by_rel("book.pdf").is_some());
+        assert!(notes.join("remote-grows.pdf").exists());
+        // The record is kept, so a later pass still knows both files.
+        let st2 = load_state(&data);
+        assert!(st2.entries.contains_key("book.pdf"));
+        assert!(st2.entries.contains_key("remote-grows.pdf"));
+        let _ = fs::remove_dir_all(notes.parent().unwrap());
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_left_alone() {
+        let (notes, data) = tmp_dirs("case");
+        fs::write(notes.join("math.md"), b"pc").unwrap();
+        let drive = FakeDrive::new();
+        drive.put("Math.md", b"phone");
+
+        let s = sync_once(&notes, &data, &drive).unwrap();
+        assert_eq!(fs::read(notes.join("math.md")).unwrap(), b"pc");
+        assert_eq!(drive.content_by_rel("Math.md").unwrap(), b"phone");
+        assert!(drive.content_by_rel("math.md").is_none());
+        assert_eq!(s.name_clashes, vec!["Math.md".to_string(), "math.md".to_string()]);
+        assert_eq!((s.uploaded, s.downloaded), (0, 0));
+        let _ = fs::remove_dir_all(notes.parent().unwrap());
+    }
+
+    #[test]
+    fn hangul_written_nfd_and_nfc_is_one_name() {
+        let nfc = "한글.md";
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.md";
+        assert_ne!(nfc, nfd);
+        assert_eq!(compose_hangul(nfd), nfc);
+        assert_eq!(name_fold_key(nfd), name_fold_key(nfc));
+        assert_eq!(compose_hangul("plain abc 가"), "plain abc 가");
+
+        let (notes, data) = tmp_dirs("nfd");
+        fs::write(notes.join(nfd), b"mac").unwrap();
+        let drive = FakeDrive::new();
+        drive.put(nfc, b"phone");
+        let s = sync_once(&notes, &data, &drive).unwrap();
+        assert_eq!(s.name_clashes.len(), 2);
+        assert_eq!(drive.content_by_rel(nfc).unwrap(), b"phone");
+        assert_eq!(fs::read(notes.join(nfd)).unwrap(), b"mac");
+        let _ = fs::remove_dir_all(notes.parent().unwrap());
+    }
+
+    #[test]
+    fn a_record_without_folder_marker_is_adopted_not_reset() {
+        let (notes, data) = tmp_dirs("legacy");
+        fs::write(notes.join("a.md"), b"A").unwrap();
+        fs::write(notes.join("b.md"), b"B").unwrap();
+        let drive = FakeDrive::new();
+        sync_once(&notes, &data, &drive).unwrap();
+        // Records written by v1.1.0 have no notes_root.
+        let mut st = load_state(&data);
+        st.notes_root = None;
+        save_state(&data, &st).unwrap();
+
+        fs::remove_file(notes.join("a.md")).unwrap();
+        let s = sync_once(&notes, &data, &drive).unwrap();
+        assert!(!s.fresh_start);
+        assert_eq!(s.trashed_remote, 1);
+        assert!(load_state(&data).notes_root.is_some());
         let _ = fs::remove_dir_all(notes.parent().unwrap());
     }
 }

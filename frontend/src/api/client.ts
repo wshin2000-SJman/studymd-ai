@@ -1013,6 +1013,10 @@ export interface SyncSummary {
   skipped: number;
   unchanged?: boolean;
   last_sync_at: string;
+  /** Paths left alone: another file has the same name apart from case or Hangul composition. */
+  name_clashes?: string[];
+  /** The pass ignored the old sync record (folder changed or one side empty) and deleted nothing. */
+  fresh_start?: boolean;
 }
 
 export interface SyncStatus {

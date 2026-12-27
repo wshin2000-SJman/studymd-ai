@@ -172,6 +172,16 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
         </p>
       )}
 
+      {status?.last_summary?.fresh_start && (
+        <p className="mt-2 text-[11px] text-slate-400">{tr.syncFreshStart}</p>
+      )}
+
+      {status?.last_summary?.name_clashes && status.last_summary.name_clashes.length > 0 && (
+        <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200">
+          {tr.syncNameClashes(status.last_summary.name_clashes.join(', '))}
+        </p>
+      )}
+
       {error && (
         <p className="mt-2 rounded border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-300">
           {error}
