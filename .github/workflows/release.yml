@@ -151,6 +151,9 @@ jobs:
 
       - name: Build Rust standalone server
         working-directory: rust-server
+        env:
+          MTL_GOOGLE_CLIENT_ID: ${{ secrets.MTL_GOOGLE_CLIENT_ID }}
+          MTL_GOOGLE_CLIENT_SECRET: ${{ secrets.MTL_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked
 
       - name: Copy portable executable
@@ -228,6 +231,8 @@ jobs:
         working-directory: rust-server
         env:
           TARGET: ${{ matrix.target }}
+          MTL_GOOGLE_CLIENT_ID: ${{ secrets.MTL_GOOGLE_CLIENT_ID }}
+          MTL_GOOGLE_CLIENT_SECRET: ${{ secrets.MTL_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked --target "${TARGET}"
 
       # The Intel binary is cross-built and never run here, so at least check its architecture.

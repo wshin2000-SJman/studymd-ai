@@ -281,6 +281,9 @@ jobs:
           echo "ANDROID_NDK_HOME=${NDK}" >> "$GITHUB_ENV"
 
       - name: Build libmtl.so (arm64-v8a)
+        env:
+          MTL_GOOGLE_CLIENT_ID: ${{ secrets.MTL_GOOGLE_CLIENT_ID }}
+          MTL_GOOGLE_CLIENT_SECRET: ${{ secrets.MTL_GOOGLE_CLIENT_SECRET }}
         run: scripts/android/build-rust.sh aarch64-linux-android
 
       # Written to the runner's temp folder (outside the checkout), readable by this user only.
