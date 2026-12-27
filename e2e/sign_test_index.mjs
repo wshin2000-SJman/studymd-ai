@@ -5,7 +5,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { rawPublicKeyB64, signIndex } from '../scripts/plugins/sign-index.mjs';
+import { rawPublicKeyB64, signIndex, stampIndex } from '../scripts/plugins/sign-index.mjs';
 
 const [keyDir, ...indexes] = process.argv.slice(2);
 if (!keyDir || indexes.length === 0) {
@@ -21,5 +21,7 @@ if (!existsSync(keyFile)) {
 const pem = readFileSync(keyFile, 'utf8');
 writeFileSync(join(keyDir, 'public.b64'), rawPublicKeyB64(pem) + '\n');
 for (const index of indexes) {
-  writeFileSync(`${index}.sig`, signIndex(readFileSync(index), pem) + '\n');
+  const data = Buffer.from(stampIndex(readFileSync(index, 'utf8')), 'utf8');
+  writeFileSync(index, data);
+  writeFileSync(`${index}.sig`, signIndex(data, pem) + '\n');
 }

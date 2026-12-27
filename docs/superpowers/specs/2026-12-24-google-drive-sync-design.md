@@ -30,10 +30,15 @@ PC(노트 작성 중심)와 안드로이드(노트 열람·복습 중심) 사이
 5. `refresh_token`은 앱 데이터 폴더(`data/sync_auth.json`, 소유자 전용 권한)에 저장하며, 로그(`applog`)에는 토큰이 절대 기록되지 않도록 마스킹한다.
 
 ### 안드로이드 (Mobile)
+(2026-12-28 실제 구현에 맞춰 고침, OWASP 점검 R2.) 처음 설계는 Android용 OAuth 클라이언트와 Custom Tabs, "APK에 `client_secret`을 넣지 않음"이었으나, 실제로는 PC와 같은 길을 쓴다.
 1. 설정 → **Google 드라이브 연결** 클릭.
-2. Kotlin 셸이 Android Custom Tabs(또는 Chrome Custom Tabs)로 PKCE OAuth 로그인 실행.
-3. 앱 전용 리다이렉트 URI(Android OAuth 클라이언트 ID 기반)로 콜백 수신 후 토큰 교환, 앱 전용 저장소(`EncryptedSharedPreferences` 또는 app-private 파일)에 보관.
-4. APK에 `client_secret`을 포함하지 않는다(PKCE + Installed App 클라이언트).
+2. 폰 안의 Rust 서버(`libmtl.so`)가 PC와 똑같이 PKCE `code_verifier`/`code_challenge`·`state`를 만들고 루프백(`http://127.0.0.1:<port>/oauth/google/callback`)을 기다린다. Kotlin 셸은 동의 화면 주소를 폰의 기본 브라우저로 연다.
+3. 받은 `code`를 토큰 엔드포인트에서 바꾸고, `refresh_token`은 앱 전용 저장소(app-private 파일, 다른 앱이 못 읽음)에 둔다. 로그에는 마스킹.
+4. **APK에는 PC판과 같은 "데스크톱 앱" 유형 OAuth 클라이언트의 ID와 `client_secret`이 들어간다**(`android.yml`의 "Build libmtl.so" 단계가 `MTL_GOOGLE_CLIENT_ID`·`MTL_GOOGLE_CLIENT_SECRET`을 빌드 때 넣음, `sync/drive.rs::OAuthConfig::from_env`). 이것을 받아들이는 이유:
+   - 구글은 데스크톱(설치형) 앱의 `client_secret`을 비밀로 지킬 수 없는 값으로 보고, 그렇게 취급하라고 안내한다(배포된 실행 파일에서 누구나 꺼낼 수 있다). PC판 실행 파일에도 이미 같은 값이 들어 있다.
+   - 토큰 교환은 PKCE로 지킨다: 가로챈 `code`만으로는 그 로그인을 시작한 앱의 `code_verifier` 없이 토큰을 받을 수 없다. 리다이렉트는 루프백 주소뿐이다.
+   - 값이 새어 나가도 할 수 있는 일은 "이 앱 이름으로 동의 화면을 띄우기" 정도이고, 사용자 데이터나 토큰에는 닿지 않는다. 앱은 이 값을 `applog::register_secret`으로 기록에서 가린다.
+   - 뒷날 Android 전용 OAuth 클라이언트(패키지 이름·서명 지문으로 확인, secret 없음)로 바꾸면 APK에서 secret을 뺄 수 있다. 그때 이 절을 다시 고친다.
 
 ---
 

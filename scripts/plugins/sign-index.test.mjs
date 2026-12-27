@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { signIndex, rawPublicKeyB64, PUBLIC_KEY_B64 } from './sign-index.mjs';
+import { signIndex, rawPublicKeyB64, PUBLIC_KEY_B64, stampIndex } from './sign-index.mjs';
 
 // A throwaway key made for each test; the real signing key is never needed here.
 const throwaway = () => {
@@ -77,4 +77,36 @@ test('CLI refuses a value that is not a key, without printing it', () => {
   assert.notEqual(r.status, 0);
   assert.ok(!r.stderr.includes('not a key'));
   assert.ok(!existsSync(index + '.sig'));
+});
+
+test('stampIndex sets generated_at and keeps every plugin and other field', () => {
+  const now = new Date('2027-01-02T03:04:05.678Z');
+  const out = stampIndex('{"plugins":[{"id":"a","version":"1"}],"extra":1,"generated_at":"2020-01-01T00:00:00Z"}', now);
+  assert.ok(out.endsWith('\n'));
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.generated_at, '2027-01-02T03:04:05.678Z');
+  assert.deepEqual(parsed.plugins, [{ id: 'a', version: '1' }]);
+  assert.equal(parsed.extra, 1);
+  assert.throws(() => stampIndex('not json', now));
+  assert.throws(() => stampIndex('{"plugins":5}', now), /plugins/);
+});
+
+test('CLI stamps generated_at (now) into the list before signing it', () => {
+  const index = newIndex();
+  const pem = throwaway();
+  const before = Date.now();
+  const r = run([index], { PLUGIN_INDEX_SIGNING_KEY: pem, PLUGIN_INDEX_PUBKEY: rawPublicKeyB64(pem) });
+  assert.equal(r.status, 0, r.stderr);
+  const bytes = readFileSync(index);
+  const at = Date.parse(JSON.parse(bytes.toString('utf8')).generated_at);
+  assert.ok(at >= before - 1000 && at <= Date.now() + 1000, `generated_at ${at}`);
+  const sig = readFileSync(index + '.sig', 'utf8');
+  assert.ok(verify(null, bytes, createPublicKey(pem), Buffer.from(sig.trim(), 'base64')));
+});
+
+test('CLI leaves the list untouched when the key is wrong', () => {
+  const index = newIndex();
+  const r = run([index], { PLUGIN_INDEX_SIGNING_KEY: throwaway() });
+  assert.notEqual(r.status, 0);
+  assert.equal(readFileSync(index, 'utf8'), '{"plugins":[]}\n');
 });
