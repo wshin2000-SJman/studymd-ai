@@ -100,11 +100,6 @@ jobs:
         working-directory: android
         run: ./gradlew --version
 
-      # TEMPORARY (F5): write android/gradle/verification-metadata.xml; removed once it is committed.
-      - name: TEMP write Gradle verification metadata
-        working-directory: android
-        run: ./gradlew --write-verification-metadata sha256 assembleDebug assembleRelease assembleDebugAndroidTest "-Pmtl.abis=${TEST_ABIS}"
-
       - name: Build debug APK (both ABIs)
         working-directory: android
         run: ./gradlew assembleDebug "-Pmtl.abis=${TEST_ABIS}"
@@ -187,7 +182,7 @@ jobs:
           disable-animations: true
           working-directory: android
           # One line on purpose (the runner executes each script line separately); the log is kept on every run.
-          script: code=0; ./gradlew --write-verification-metadata sha256 connectedDebugAndroidTest "-Pmtl.abis=${TEST_ABIS}" || code=$?; adb logcat -d -t 8000 > ../emulator-logcat.txt; exit $code
+          script: code=0; ./gradlew connectedDebugAndroidTest "-Pmtl.abis=${TEST_ABIS}" || code=$?; adb logcat -d -t 8000 > ../emulator-logcat.txt; exit $code
 
       # A runner that finds no tests still says BUILD SUCCESSFUL: insist the emulator ran some
       # and that none failed (JUnit XML written by connectedDebugAndroidTest).
@@ -216,15 +211,6 @@ jobs:
             emulator-logcat.txt
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: TEMP upload Gradle verification metadata
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gradle-verification-metadata
-          path: android/gradle/verification-metadata.xml
-          if-no-files-found: error
-          retention-days: 3
 
   # A tag build used to ship without any test (audit A4): the release jobs below wait for these.
   release-tests:

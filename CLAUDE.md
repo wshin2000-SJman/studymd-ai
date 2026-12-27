@@ -71,3 +71,4 @@
 - `/view/`는 `/api/` 밖에 있다(sandbox iframe이 토큰·쿠키 없이 불러야 해서). 보호는 표(ticket)와 보안 머리글이 맡으니 `/api/` 미들웨어가 적용된다고 가정하지 않는다.
 - 다시 볼 노트의 날짜 계산은 서버가 아니라 클라이언트(폰)의 오늘 날짜로 한다. 폰 시계가 틀리면 복습일이 어긋난다.
 - 도커 Playwright에서 맥 폴더를 붙여(mount) 노트 파일을 읽으면, 서버가 임시 파일을 이름 바꾸기로 덮어쓰는 순간에 파일이 잠깐 없다고(FileNotFoundError) 나올 수 있다. 파일 내용을 기다리는 반복(`pump`)은 이것을 "아직"으로 본다(`e2e/mobile/edit_check.py`).
+- Gradle 의존성은 `android/gradle/verification-metadata.xml`(sha256)로 확인한다(점검 F5). AGP·의존성을 바꾸면(Dependabot PR 포함) CI에서 `./gradlew --write-verification-metadata sha256 assembleDebug assembleRelease assembleDebugAndroidTest`와 에뮬레이터 시험을 같은 플래그로 한 번 돌려 파일을 새로 받아 커밋한다(맥에는 JDK가 없음). 파일에는 리눅스용 `aapt2`만 있어 맥·Windows에서 Gradle 빌드를 하려면 그 OS 것을 더해야 한다.
