@@ -9,6 +9,7 @@
 - Rust가 JNI로 이름으로 찾는 Kotlin 클래스·메서드는 `android/app/proguard-rules.pro`에 keep 규칙이 있어야 한다. 디버그 APK는 R8을 거치지 않아 가상 폰 시험으로는 못 잡는다(android.yml "Check JNI entry points survive R8"가 잡는다).
 - 맥에서 서버를 직접 띄우면(`.app` 밖) 노트·설정이 `rust-server/target/release/notes`·`data`에 생긴다. 시험 노트는 거기에 둔다.
 - KaTeX·highlight.js는 노트에 수식(`$`)이나 언어가 붙은 코드 블록이 있을 때만 불러온다(`markdownExtrasNeeded`). `vite.config.ts`의 markdown-vendor 묶음에 다시 넣지 않는다. Vite 8(rolldown)은 `manualChunks` 객체 형식을 받지 않아 묶음은 `codeSplitting.groups`(`vendorGroup`: 패키지 폴더 이름으로 고름)로 나눈다.
+- axum 0.8부터 주소의 변수는 `{id}`, 나머지 전부는 `{*path}`로 쓴다(옛 `:id`·`*path`는 서버를 만들 때 멈춘다).
 - Rust 실행 파일 이름은 `MyTinyLibrary`다(`target/debug/MyTinyLibrary`). 패키지 이름 `my-tiny-library`가 아니다.
 - Windows 릴리스 빌드에는 콘솔 창이 없다(`windows_subsystem`). 서버는 열린 창이 잡고 있는 `GET /api/presence`(SSE, 토큰 필요, `presence.rs`·`utils/presence.ts`)가 하나도 없고, 창이 30초마다 보내는 `/api/health`(헤더 `X-MTL-Heartbeat`, 옛 창용 예비)도 3분 없을 때만 스스로 꺼진다. 잠든 노트북·얼어붙은 탭은 연결을 그대로 두므로 꺼지지 않는다. 연결은 사이트마다 한 창만 잡는다(Web Locks `mtl-presence`, 브라우저는 사이트당 연결 수가 적다). 401·403·429를 받은 창과 재실행 배너를 띄운 창은 잠금을 내놓는다(토큰이 살아 있는 창만 잡는다. 안 그러면 옛 탭이 잠금을 쥔 채 새 창이 연결을 못 연다). `--no-browser`나 `MTL_DEV=1`(디버그 빌드에서만 읽는다, `launch::dev_mode_from_env`)이면 꺼지지 않는다. 시험용 `MTL_IDLE_EXIT_SECS`(디버그 빌드만)는 `--no-browser`여도 n초 제한으로 감시를 켠다.
 - 페이지가 `/api/presence`를 늘 열어 두므로 Playwright에서 `wait_for_load_state("networkidle")`은 끝나지 않는다. `"load"`로 기다린 뒤 화면 요소를 기다린다.
