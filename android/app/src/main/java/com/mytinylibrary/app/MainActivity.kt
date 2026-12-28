@@ -138,7 +138,8 @@ class MainActivity : Activity() {
     /** uiMode is handled here (no recreate, so the page is not reloaded on a dark-mode switch). */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // The WebView follows prefers-color-scheme by itself; the shell's own colours follow here.
+        // The shell colours are fixed (Warm Paper, no night variant); re-applied in case the
+        // system redrew the bars.
         root.setBackgroundColor(getColor(R.color.shell_bg))
         if (!webViewGone) webView.setBackgroundColor(getColor(R.color.shell_bg))
         statusText.setTextColor(getColor(R.color.shell_text))

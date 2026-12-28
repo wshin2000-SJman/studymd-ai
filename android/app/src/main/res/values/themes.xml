@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Follows the system light/dark setting (DayNight). android:isLightTheme from the parent
-         also tells the WebView which prefers-color-scheme to report. -->
-    <style name="Theme.MTL" parent="android:Theme.DeviceDefault.DayNight">
+    <!-- Always light: the app has one look, Warm Paper, also with the phone in dark mode.
+         android:isLightTheme from the parent also makes the WebView report a light
+         prefers-color-scheme. -->
+    <style name="Theme.MTL" parent="android:Theme.DeviceDefault.Light">
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowBackground">@color/shell_bg</item>

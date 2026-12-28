@@ -84,6 +84,13 @@ class SmokeTest : ActivityInstrumentationTestCase2<MainActivity>(MainActivity::c
             Thread.sleep(2_000) // a recreate (the bug this guards against) would have happened by now
             assertFalse("the activity was recreated on a dark-mode switch", activity.isDestroyed || activity.isFinishing)
             assertEquals("the page was reloaded on a dark-mode switch", "\"kept\"", eval(activity, "window.__mtlKeep || 'gone'"))
+            // One look (Warm Paper) also in dark mode: page and shell stay cream.
+            assertEquals(
+                "the phone page left Warm Paper in dark mode",
+                "\"rgb(245, 241, 232)\"",
+                eval(activity, "getComputedStyle(document.querySelector('.mtl-mobile')).backgroundColor"),
+            )
+            assertEquals("the shell turned dark in dark mode", 0xFFF5F1E8.toInt(), activity.getColor(com.mytinylibrary.app.R.color.shell_bg))
         } finally {
             shell("cmd uimode night no")
         }
