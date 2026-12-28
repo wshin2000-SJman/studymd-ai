@@ -510,7 +510,6 @@ export const en: typeof ko = {
   mobileActions: 'File menu',
   mobileSearchNoResult: 'No notes found.',
   mobileSearchLine: (n: number) => `line ${n}`,
-  mobileSettingTheme: 'Theme',
   mobileSettingTextSize: 'Text size',
   mobileSettingLineSpacing: 'Line spacing',
   mobileSettingKeepScreen: 'Keep the screen on while reading',

@@ -3,7 +3,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CrashScreen } from './components/CrashScreen';
-import { initTheme } from './utils/theme';
+import { applyPhoneTheme, firstThemeIsPhone, initTheme } from './utils/theme';
 import { installGlobalErrorReporting, setClientLogSender } from './utils/clientLog';
 import { getCapabilities, getUiState, postClientLog, putUiState } from './api/client';
 import { LANGUAGE_KEY, UiStateSync, startUiStateSync } from './utils/uiState';
@@ -13,14 +13,21 @@ import './index.css';
 // Phone UI is its own chunk: the desktop start never downloads it.
 const MobileApp = React.lazy(() => import('./mobile/MobileApp'));
 
-initTheme();
+/** True for the phone UI: it has one look and ignores a saved desktop theme. Guessed from the
+ *  user agent at once (no dark flash while booting), settled once the server answered. */
+let phoneLook = firstThemeIsPhone(navigator.userAgent);
+
+if (phoneLook) applyPhoneTheme();
+else initTheme();
 // Page errors (also from plugins) go to the app log, data/logs/app.log.
 setClientLogSender(postClientLog);
 installGlobalErrorReporting(window);
 
-/** Settings the page already uses, re-read after the server's copy came in. */
+/** Settings the page already uses, re-read after the server's copy came in (a late copy can
+ *  arrive after the page is drawn). */
 function applyPulled(keys: string[]): void {
-  initTheme();
+  if (phoneLook) applyPhoneTheme();
+  else initTheme();
   if (keys.includes(LANGUAGE_KEY)) {
     const l = localStorage.getItem(LANGUAGE_KEY);
     if (l === 'ko' || l === 'en') setLang(l);
@@ -66,6 +73,9 @@ async function boot(): Promise<void> {
       mobile = false;
     }
   }
+  phoneLook = mobile;
+  if (mobile) applyPhoneTheme();
+  else initTheme();
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <ErrorBoundary name="app" fallback={(reset) => <CrashScreen reset={reset} />}>

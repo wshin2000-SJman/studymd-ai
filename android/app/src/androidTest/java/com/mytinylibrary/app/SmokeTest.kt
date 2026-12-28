@@ -84,6 +84,19 @@ class SmokeTest : ActivityInstrumentationTestCase2<MainActivity>(MainActivity::c
             Thread.sleep(2_000) // a recreate (the bug this guards against) would have happened by now
             assertFalse("the activity was recreated on a dark-mode switch", activity.isDestroyed || activity.isFinishing)
             assertEquals("the page was reloaded on a dark-mode switch", "\"kept\"", eval(activity, "window.__mtlKeep || 'gone'"))
+            // One look (Warm Paper) also in dark mode: page and shell stay cream.
+            assertEquals(
+                "the phone page left Warm Paper in dark mode",
+                "\"rgb(245, 241, 232)\"",
+                eval(activity, "getComputedStyle(document.querySelector('.mtl-mobile')).backgroundColor"),
+            )
+            // Some phone brands darken "light" apps in dark mode (force dark); the theme opts out.
+            val attrs = activity.obtainStyledAttributes(intArrayOf(android.R.attr.forceDarkAllowed))
+            try {
+                assertFalse("the app theme allows force dark", attrs.getBoolean(0, true))
+            } finally {
+                attrs.recycle()
+            }
         } finally {
             shell("cmd uimode night no")
         }
