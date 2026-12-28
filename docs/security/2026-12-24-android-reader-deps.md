@@ -24,7 +24,7 @@
 
 | 항목 | 고정 값 |
 |---|---|
-| `jni` | `=0.21.1` (`[target.'cfg(target_os = "android")'.dependencies]` 아래에만) |
+| `jni` | `=0.22.5` (`[target.'cfg(target_os = "android")'.dependencies]` 아래에만, 2026-12-28 0.21.1에서 올림: 맨 아래 추가 절) |
 | 러스트 타깃 | `aarch64-linux-android` (배포용), `x86_64-linux-android` (CI 에뮬레이터용) — 러스트 1.100.1 |
 | Gradle | 9.9.4, `distributionSha256Sum=b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b` |
 | `gradle-wrapper.jar` | sha256 `621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8` (gradle.org 게시값, 저장소에 넣을 때 대조) |
@@ -98,3 +98,22 @@
 - **위험도: 안전 (한 항목 주의, 해시 고정)** (`android-emulator-runner`만 "주의"에 가깝다: 개인·소규모 조직 관리. 하지만 널리 쓰이고 코드가 629줄이며 직접 읽어 확인했고, 커밋 해시로 고정한다)
 - **주요 발견 사항**: 의심 파일·패턴 없음. 확인한 것은 `jni-sys` 0.3.1·`thiserror` 1.0.69의 `build.rs`(무해: 링크 경로 안내·컴파일러 기능 시험), `android-emulator-runner`의 KVM 권한 단계(`sudo` 사용, 실행기 안에서만), `jni`의 윈도 전용 의존(잠금 파일에만 기록).
 - **권장 조치**: 설치 진행. 조건 ① `jni`는 `=0.21.1`로, 안드로이드 전용 의존 아래에만 ② 액션은 위 커밋 해시로 고정(주석에 버전) ③ Gradle은 9.9.4 + `distributionSha256Sum` ④ 저장소는 `google()`·`mavenCentral()`만 ⑤ AndroidX 등 다른 라이브러리는 추가하지 않음 ⑥ `android-actions/setup-android`는 쓰지 않음 ⑦ npm은 변경 없음.
+
+## 추가: `jni` 0.22.5로 올림 (2026-12-28, 사용자 승인)
+
+Dependabot #62를 대신하는 PR. 안드로이드 전용 의존 아래 그대로, `=0.22.5`로 고정한다.
+
+| crate | 판 | 새/기존 | 내려받기 | 소유자 | 빌드 때 실행되는 코드 | 판단 |
+|---|---|---|---|---|---|---|
+| `jni` | 0.22.5 | 판 올림 | 3.1억 | jni-rs 조직(소유자 4명) | `build.rs`: 대상 OS가 윈도면 FLS, 아니면 TLS 설정 한 줄을 고르는 것뿐(환경변수 `_JNI_WINDOWS_FORCE_USE_TLS`만 읽음) | 안전 |
+| `jni-macros` | 0.22.5 | 새 | 1.2억 | rib(jni-rs) | proc-macro. `build.rs`: `rustc_version`으로 `rustc --version`만 확인해 `has_unsafe_attr` 설정 | 안전 |
+| `simd_cesu8` | 1.2.1 | 새 | 1.2억 | seancroach | 없음 | 안전 |
+| `rustc_version` | 0.4.1 | 새(빌드 의존) | 10.8억 | Kimundi, djc | 없음(`rustc`를 실행해 판만 읽는 라이브러리) | 안전 |
+| `semver` | 1.0.28 | 새(빌드 의존) | 14.2억 | dtolnay | 없음 | 안전 |
+| `windows-link` | 0.100.0 | 새(잠금 파일만) | 7.3억 | kennykerr(Microsoft windows-rs) | 없음 | 안전 |
+
+빠진 것: `cesu8`, `combine`, `jni-sys` 0.3.1, `thiserror` 1.x, `walkdir`·`same-file`·`winapi-util`, `windows-sys` 0.45·`windows-targets`/`windows_*` 0.42.
+
+- 백도어·악성 행위 검색(위 crate의 `src/`와 빌드 스크립트): 네트워크·`~/.ssh` 등 민감 경로·셸 설정·난독화 없음. 프로세스 실행은 `rustc_version`의 `rustc --version` 하나.
+- 코드 변경(`rust-server/src/android.rs`): 0.22의 `EnvUnowned::with_env`·`attach_current_thread_for_scope`(0.21과 같은 범위 붙임)·`Global<JClass>`·`jni_str!`/`jni_sig!`로 옮김. 함수 이름(JNI 진입점)은 그대로라 `proguard-rules.pro`는 바꾸지 않는다. Kotlin에 예외를 던지지 않는 규칙도 그대로이고, `guarded` 밖에서 난 panic(디버그 빌드)은 이제 Java로 풀려 나가지 않고 null을 돌려준다.
+- **위험도**: 안전. **권장 조치**: 설치 진행(`=0.22.5` 고정, 안드로이드 전용 유지).
