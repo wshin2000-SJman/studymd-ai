@@ -103,7 +103,7 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
       <p className="mb-2.5 text-[11px] leading-relaxed text-slate-400">{tr.syncSubtitle}</p>
 
       {status && !status.configured && (
-        <p className="mb-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-300">
+        <p className="mb-2 rounded-sm border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-300">
           {tr.syncNotConfigured}
         </p>
       )}
@@ -180,7 +180,7 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
       </div>
 
       {status?.reconnect_needed && (
-        <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="alert">
+        <p className="mt-2 rounded-sm border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="alert">
           {tr.syncReconnectNeeded}
         </p>
       )}
@@ -207,19 +207,19 @@ export const GoogleDriveSyncSection: React.FC<GoogleDriveSyncSectionProps> = ({ 
       )}
 
       {status?.last_summary?.name_clashes && status.last_summary.name_clashes.length > 0 && (
-        <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200">
+        <p className="mt-2 rounded-sm border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200">
           {tr.syncNameClashes(status.last_summary.name_clashes.join(', '))}
         </p>
       )}
 
       {status?.last_summary && (status.last_summary.failed ?? 0) > 0 && (
-        <p className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" data-testid="sync-failed-files">
+        <p className="mt-2 rounded-sm border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" data-testid="sync-failed-files">
           {tr.syncFailedFiles(status.last_summary.failed ?? 0, (status.last_summary.failed_paths ?? []).join(', '))}
         </p>
       )}
 
       {error && (
-        <p className="mt-2 rounded border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-300">
+        <p className="mt-2 rounded-sm border border-rose-500/30 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-300">
           {error}
         </p>
       )}

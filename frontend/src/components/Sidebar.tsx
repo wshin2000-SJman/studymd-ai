@@ -170,7 +170,7 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
                 actions.cancelRename();
               }
             }}
-            className="w-full rounded border border-indigo-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+            className="w-full rounded-sm border border-indigo-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-hidden"
           />
         ) : (
           <div className="min-w-0">
@@ -190,7 +190,7 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
               actions.startRename(note);
             }}
             title={tr.rename}
-            className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-indigo-300"
+            className="rounded-sm p-1 text-slate-500 hover:bg-slate-800 hover:text-indigo-300"
           >
             <Pencil className="h-3 w-3" />
           </button>
@@ -201,7 +201,7 @@ const NoteRow: React.FC<NoteRowProps> = React.memo(({
               actions.remove(note);
             }}
             title={tr.delete}
-            className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+            className="rounded-sm p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
           >
             <Trash2 className="h-3 w-3" />
           </button>
@@ -449,7 +449,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 openCreateNote(node.path);
               }}
               title={tr.sidebarNewNoteInFolder(node.name)}
-              className="rounded p-1 text-slate-400 hover:bg-indigo-600/30 hover:text-indigo-200"
+              className="rounded-sm p-1 text-slate-400 hover:bg-indigo-600/30 hover:text-indigo-200"
             >
               <FilePlus className="h-3 w-3" />
             </button>
@@ -460,7 +460,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 onDeleteFolder(node.path, hasChildren);
               }}
               title={tr.sidebarDeleteFolder}
-              className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+              className="rounded-sm p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
             >
               <Trash2 className="h-3 w-3" />
             </button>
@@ -486,7 +486,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           onClick={() => setTab('files')}
           className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
             tab === 'files'
-              ? 'bg-indigo-600 text-white shadow-sm'
+              ? 'bg-indigo-600 text-white shadow-xs'
               : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
           }`}
         >
@@ -498,7 +498,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           onClick={() => setTab('toc')}
           className={`flex flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
             tab === 'toc'
-              ? 'bg-indigo-600 text-white shadow-sm'
+              ? 'bg-indigo-600 text-white shadow-xs'
               : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
           }`}
         >
@@ -511,7 +511,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         <div className="flex-1 overflow-y-auto p-3">
           {toc.length === 0 ? (
             <div className="mt-8 text-center text-xs text-slate-500 leading-relaxed">
-              {tr.sidebarTocHintPre}<code className="rounded bg-slate-800 px-1 py-0.5 text-slate-300">{tr.sidebarTocHeading}</code>{tr.sidebarTocHintPost}
+              {tr.sidebarTocHintPre}<code className="rounded-sm bg-slate-800 px-1 py-0.5 text-slate-300">{tr.sidebarTocHeading}</code>{tr.sidebarTocHintPost}
               <br />
               {tr.sidebarTocHint2}
             </div>
@@ -543,7 +543,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={searchMode === 'name' ? tr.sidebarSearchNamePh : tr.sidebarSearchContentPh}
-                  className="w-full rounded-md border border-slate-700/80 bg-slate-950/70 py-1.5 pl-8 pr-2 text-xs text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-md border border-slate-700/80 bg-slate-950/70 py-1.5 pl-8 pr-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-hidden"
                 />
               </div>
               <button
@@ -624,7 +624,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                         ? tr.sidebarNewFolderPh
                         : tr.sidebarNewNotePh
                     }
-                    className="flex-1 rounded-md border border-indigo-500/60 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+                    className="flex-1 rounded-md border border-indigo-500/60 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-hidden"
                   />
                   <button
                     type="submit"
@@ -728,7 +728,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       {/* Footer showing local folder */}
       <div className="border-t border-slate-800 px-3 py-2 text-[11px] text-slate-500">
         {notesTruncated && (
-          <div className="mb-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-300">
+          <div className="mb-1.5 rounded-sm border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-300">
             {tr.sidebarTooMany}
           </div>
         )}

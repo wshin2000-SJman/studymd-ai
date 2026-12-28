@@ -10,6 +10,7 @@
 - 맥에서 서버를 직접 띄우면(`.app` 밖) 노트·설정이 `rust-server/target/release/notes`·`data`에 생긴다. 시험 노트는 거기에 둔다.
 - KaTeX·highlight.js는 노트에 수식(`$`)이나 언어가 붙은 코드 블록이 있을 때만 불러온다(`markdownExtrasNeeded`). `vite.config.ts`의 markdown-vendor 묶음에 다시 넣지 않는다. Vite 8(rolldown)은 `manualChunks` 객체 형식을 받지 않아 묶음은 `codeSplitting.groups`(`vendorGroup`: 패키지 폴더 이름으로 고름)로 나눈다.
 - axum 0.8부터 주소의 변수는 `{id}`, 나머지 전부는 `{*path}`로 쓴다(옛 `:id`·`*path`는 서버를 만들 때 멈춘다).
+- 화면 꾸미기는 Tailwind 4(`@tailwindcss/vite`, postcss 없음)다. 색·글꼴·typography는 예전 `tailwind.config.js`를 `src/index.css`의 `@config`로 읽는다. 클래스는 `source(none)` + `@source`로 우리 파일(index.html, src/)에서만 찾는다(빼면 라이브러리 안의 `sr-only`가 들어가 각주 제목이 사라진다). Tailwind 3 모양을 지키려고 hover는 터치 화면에서도 켜고(`@custom-variant hover`, 끄면 휴대폰에서 `group-hover`로 나오는 버튼이 안 보임), 테두리 기본색·placeholder·버튼 손가락 커서를 `@layer base`에 두었다. slate/indigo 밖의 색(amber·rose·emerald·sky·purple)은 `tailwind-v3-colors.js`의 v3 값이다: 새 색 계열을 쓰면 거기에 먼저 넣는다. 이름 바뀐 것: `shadow-sm`→`shadow-xs`, `rounded`→`rounded-sm`, `outline-none`→`outline-hidden`, `placeholder-색`→`placeholder:text-색`, `!클래스`→`클래스!`.
 - Rust 실행 파일 이름은 `MyTinyLibrary`다(`target/debug/MyTinyLibrary`). 패키지 이름 `my-tiny-library`가 아니다.
 - Windows 릴리스 빌드에는 콘솔 창이 없다(`windows_subsystem`). 서버는 열린 창이 잡고 있는 `GET /api/presence`(SSE, 토큰 필요, `presence.rs`·`utils/presence.ts`)가 하나도 없고, 창이 30초마다 보내는 `/api/health`(헤더 `X-MTL-Heartbeat`, 옛 창용 예비)도 3분 없을 때만 스스로 꺼진다. 잠든 노트북·얼어붙은 탭은 연결을 그대로 두므로 꺼지지 않는다. 연결은 사이트마다 한 창만 잡는다(Web Locks `mtl-presence`, 브라우저는 사이트당 연결 수가 적다). 401·403·429를 받은 창과 재실행 배너를 띄운 창은 잠금을 내놓는다(토큰이 살아 있는 창만 잡는다. 안 그러면 옛 탭이 잠금을 쥔 채 새 창이 연결을 못 연다). `--no-browser`나 `MTL_DEV=1`(디버그 빌드에서만 읽는다, `launch::dev_mode_from_env`)이면 꺼지지 않는다. 시험용 `MTL_IDLE_EXIT_SECS`(디버그 빌드만)는 `--no-browser`여도 n초 제한으로 감시를 켠다.
 - 페이지가 `/api/presence`를 늘 열어 두므로 Playwright에서 `wait_for_load_state("networkidle")`은 끝나지 않는다. `"load"`로 기다린 뒤 화면 요소를 기다린다.
@@ -72,7 +73,7 @@
 - 기능 나눔: 컴퓨터판(`desktop`)은 AI·음성·플러그인·설정 화면, 휴대폰판(`mobile`)은 읽기·편집·HTML·PDF·복습만이다. 휴대폰판 빌드에는 `/api/settings`가 없으니 휴대폰 화면 코드에서 부르지 않는다.
 - `/view/`는 `/api/` 밖에 있다(sandbox iframe이 토큰·쿠키 없이 불러야 해서). 보호는 표(ticket)와 보안 머리글이 맡으니 `/api/` 미들웨어가 적용된다고 가정하지 않는다.
 - 다시 볼 노트의 날짜 계산은 서버가 아니라 클라이언트(폰)의 오늘 날짜로 한다. 폰 시계가 틀리면 복습일이 어긋난다.
-- 도커 Playwright에서 맥 폴더를 붙여(mount) 노트 파일을 읽으면, 서버가 임시 파일을 이름 바꾸기로 덮어쓰는 순간에 파일이 잠깐 없다고(FileNotFoundError) 나올 수 있다. 파일 내용을 기다리는 반복(`pump`)은 이것을 "아직"으로 본다(`e2e/mobile/edit_check.py`).
+- 도커 Playwright에서 맥 폴더를 붙여(mount) 노트 파일을 읽으면, 서버가 임시 파일을 이름 바꾸기로 덮어쓰는 순간에 파일이 잠깐 없다고(FileNotFoundError) 나올 수 있다. 파일 내용을 기다리는 반복(`pump`·`pump_until`)은 이것을 "아직"으로 본다(`e2e/mobile/edit_check.py`, `e2e/drafts/browser_check.py`).
 - 휴대폰 노트 폴더: "모든 파일 접근"을 받으면 `Documents/MyTinyLibrary`, 아니면 앱 전용 폴더(앱을 지우면 같이 지워짐)다. 권한을 받은 뒤 처음 시작할 때(서버를 켜기 전) 앱 전용 폴더의 파일을 `Storage.moveNotes`로 옮긴다: 복사 → 바이트 비교 → 이름 바꾸기 → 원본 삭제 순서, 덮어쓰지 않고 이름 끝에 "(앱 폴더에서 옮김)"을 붙이며, 같은 내용이 이미 있으면 원본만 지운다. 옮긴 결과와 Documents 폴더를 못 써서 앱 전용 폴더로 돌아간 경우는 창으로 알린다(2026-12-28 점검 A2). 시험은 `androidTest/.../StorageTest.kt`(가상 폰 CI에서만 돈다).
 - 휴대폰 서버는 처음 받은 포트를 `<data_dir>/phone-port.txt`에 적고 다음부터 먼저 쓴다(비어 있지 않으면 아무 포트, 기억한 포트는 그대로). 웹 화면 저장소가 포트마다 따로 쌓이지 않게 하려는 것이다(점검 A5, 컴퓨터판 `home_port`와 같은 규칙).
 - PDF 화면은 첫 쪽 크기만 화면 스레드에서 읽고, 나머지 쪽 크기는 뒤에서 읽어 다르면 한 번만 다시 배치한다(수천 쪽 PDF의 "응답 없음", 점검 A6). `PdfRenderer`는 한 번에 한 쪽만 열 수 있으니 쪽을 여는 일은 모두 `lock` 안에서 한다.

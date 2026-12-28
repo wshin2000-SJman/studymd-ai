@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -31,7 +32,7 @@ function pruneLegacyKatexFonts() {
 }
 
 export default defineConfig({
-  plugins: [react(), pruneLegacyKatexFonts()],
+  plugins: [react(), tailwindcss(), pruneLegacyKatexFonts()],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
     // Browser-check hooks (`TestCrash`): only when built with MTL_TEST_HOOKS=1, never in a release.

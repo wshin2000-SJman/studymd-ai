@@ -302,7 +302,7 @@ export default function ReaderScreen({ path, fileKind, go, onBack, onChanged, no
             <p>{m.mobileLoadFailed(body.message)}</p>
           ) : (
             <article
-              className="prose prose-invert prose-slate mx-auto max-w-3xl prose-a:text-indigo-400 prose-code:rounded prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-img:rounded-lg"
+              className="prose prose-invert prose-slate mx-auto max-w-3xl prose-a:text-indigo-400 prose-code:rounded-sm prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-img:rounded-lg"
               style={{ fontSize: FONT_SIZE[settings.textSize], lineHeight: settings.lineSpacing }}
             >
               <RichMarkdown

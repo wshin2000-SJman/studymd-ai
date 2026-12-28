@@ -1,6 +1,34 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* Classes come only from our own files (index.html, src/), as in Tailwind 3. Without
+   source(none) the Vite plugin also scans libraries: `sr-only` in mdast-util-to-hast then hid
+   the footnotes heading. */
+@import 'tailwindcss' source(none);
+@source '../index.html';
+@source '.';
+/* Tailwind 4 reads the theme (colors, fonts) and the typography plugin from the v3 config file. */
+@config '../tailwind.config.js';
+
+/* Keep Tailwind 3 behaviour where Tailwind 4 changed a default:
+   - hover styles also on touch screens (buttons shown on hover must still appear on the phone);
+   - borders without a color stay light gray, placeholders gray, buttons show the hand cursor. */
+@custom-variant hover (&:hover);
+
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: #e5e7eb;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: #9ca3af;
+  }
+  button:not(:disabled),
+  [role='button']:not(:disabled) {
+    cursor: pointer;
+  }
+}
 
 /* D2Coding (NAVER, SIL OFL 1.1 — see assets/fonts/D2Coding-OFL.txt).
    Bundled so every OS shows the same letters, English and Korean alike.
@@ -174,7 +202,7 @@
 }
 
 .markdown-body sup a {
-  @apply mx-0.5 inline-flex items-center justify-center rounded bg-indigo-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-300 no-underline hover:bg-indigo-500/40;
+  @apply mx-0.5 inline-flex items-center justify-center rounded-sm bg-indigo-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-300 no-underline hover:bg-indigo-500/40;
 }
 
 .markdown-body section.footnotes {

@@ -2270,7 +2270,7 @@ export default function App() {
             <img
               src={logo192}
               alt="My Tiny Library"
-              className="h-7 w-7 rounded-md object-cover shadow-sm ring-1 ring-slate-700/60"
+              className="h-7 w-7 rounded-md object-cover shadow-xs ring-1 ring-slate-700/60"
             />
             <span className="text-sm font-bold tracking-tight text-slate-100">
               My Tiny <span className="text-indigo-400">Library</span>
@@ -2677,7 +2677,7 @@ export default function App() {
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div className="w-full max-w-md rounded-xl border border-amber-500/40 bg-slate-900 p-5 shadow-2xl">
             <h2 className="mb-2 text-sm font-semibold text-amber-300">

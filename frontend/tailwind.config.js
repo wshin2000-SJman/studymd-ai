@@ -1,4 +1,5 @@
 import typography from '@tailwindcss/typography';
+import v3Colors from './tailwind-v3-colors.js';
 
 /** @type {import('tailwindcss').Config} */
 export default {
@@ -6,6 +7,7 @@ export default {
   theme: {
     extend: {
       colors: {
+        ...v3Colors,
         slate: {
           100: 'rgb(var(--c-slate-100) / <alpha-value>)',
           200: 'rgb(var(--c-slate-200) / <alpha-value>)',

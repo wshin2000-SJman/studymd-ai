@@ -213,7 +213,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
     >
       <form
         onSubmit={handleSave}
@@ -267,7 +267,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span
                           key={i}
                           style={{ backgroundColor: hex }}
-                          className="h-3.5 w-3.5 rounded-full border border-black/25 shadow-sm"
+                          className="h-3.5 w-3.5 rounded-full border border-black/25 shadow-xs"
                         />
                       ))}
                     </div>
@@ -309,7 +309,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               type="text"
               value={notesDir}
               onChange={(e) => setNotesDir(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-hidden"
             />
           </div>
 
@@ -366,7 +366,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? tr.settingsKeyOverwritePh
                     : PROVIDERS.find((p) => p.id === provider)?.placeholder
                 }
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-hidden"
               />
               {FREE_KEY_PROVIDERS.includes(provider) && (
                 <label className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-300">
@@ -415,7 +415,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               value={model}
               onChange={(e) => setModel(e.target.value)}
               placeholder={tr.settingsModelPh}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-hidden"
             />
             {liveModels.length > 8 && (
               <input
@@ -423,7 +423,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={modelFilter}
                 onChange={(e) => setModelFilter(e.target.value)}
                 placeholder={tr.settingsModelSearchPh(liveModels.length)}
-                className="mt-2 w-full rounded-md border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                className="mt-2 w-full rounded-md border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-hidden"
               />
             )}
             {displayedModels.length > 0 && (
@@ -479,7 +479,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   setBases((prev) => ({ ...prev, [provider]: value }));
                 }}
                 placeholder={BASE_URL_HINTS[provider].placeholder}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-hidden"
               />
               {provider === 'custom' &&
                 customBaseChanged &&
@@ -502,7 +502,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               value={systemPrompt}
               placeholder={tr.defaultSystemPrompt}
               onChange={(e) => setSystemPrompt(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-hidden"
             />
           </div>
 

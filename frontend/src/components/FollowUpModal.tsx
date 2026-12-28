@@ -195,7 +195,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
       ref={rootRef}
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
     >
       <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
         {/* Header */}
@@ -205,7 +205,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
             <h2 className="text-sm font-semibold text-slate-100">
               {tr.followUpTitle}
             </h2>
-            <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
+            <span className="rounded-sm bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
               {activeModel}
             </span>
           </div>
@@ -356,7 +356,7 @@ export const FollowUpModal: React.FC<FollowUpModalProps> = ({
                 }
               }}
               placeholder={tr.followUpPlaceholder}
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-hidden"
             />
             <button
               type="button"

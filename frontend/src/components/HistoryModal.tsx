@@ -112,7 +112,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
       aria-modal="true"
       aria-label={tr.historyTitle(noteName)}
       data-testid="history-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
     >
       <div
         onClick={(e) => e.stopPropagation()}
