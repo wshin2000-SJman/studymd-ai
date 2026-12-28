@@ -182,7 +182,7 @@ function Frame({
   style,
 }: {
   src: string;
-  frameRef: React.RefObject<HTMLIFrameElement>;
+  frameRef: React.RefObject<HTMLIFrameElement | null>;
   onLoad: () => void;
   className?: string;
   style?: React.CSSProperties;
@@ -210,7 +210,7 @@ function FittedFrame({
 }: {
   src: string;
   width: number;
-  frameRef: React.RefObject<HTMLIFrameElement>;
+  frameRef: React.RefObject<HTMLIFrameElement | null>;
   onLoad: () => void;
 }) {
   const m = useT();
