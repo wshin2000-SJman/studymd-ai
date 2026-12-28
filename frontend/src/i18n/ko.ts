@@ -508,7 +508,6 @@ export const ko = {
   mobileActions: '파일 메뉴',
   mobileSearchNoResult: '찾은 노트가 없어요.',
   mobileSearchLine: (n: number) => `${n}줄`,
-  mobileSettingTheme: '화면 색',
   mobileSettingTextSize: '글자 크기',
   mobileSettingLineSpacing: '줄 간격',
   mobileSettingKeepScreen: '읽는 동안 화면 켜 두기',

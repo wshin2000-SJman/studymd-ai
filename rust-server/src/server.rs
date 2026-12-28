@@ -2035,6 +2035,24 @@ pub(crate) mod tests {
 
     #[cfg(feature = "desktop")]
     #[tokio::test]
+    async fn api_key_survives_saving_again_with_an_empty_key_field() {
+        // What the settings window sends: first save with the typed key, then (window opened
+        // again, key field empty) the same form without api_keys.
+        let t = TmpDir::new();
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        let dir = v["notes_dir"].as_str().unwrap().to_string();
+        let first = serde_json::json!({"provider":"gemini","model":"gemini-2.5-flash","api_keys":{"gemini":"AIza-test-key-0123456789"},"notes_dir":dir,"system_prompt":""});
+        assert_eq!(put_settings(&t, &first.to_string()).await.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["gemini"], true, "{v}");
+        let again = serde_json::json!({"provider":"gemini","model":"gemini-2.5-flash","notes_dir":v["notes_dir"],"system_prompt":v["system_prompt"]});
+        assert_eq!(put_settings(&t, &again.to_string()).await.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["gemini"], true, "key lost after saving again: {v}");
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
     async fn voice_settings_update_and_key_reset() {
         let t = TmpDir::new();
         let resp = put_settings(
