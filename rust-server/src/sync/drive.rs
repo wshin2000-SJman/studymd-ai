@@ -124,7 +124,8 @@ impl OAuthFlows {
     pub fn start(&self, cfg: &OAuthConfig, port: u16) -> String {
         let state = random_hex(24);
         let mut raw_verifier = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw_verifier);
+        rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut raw_verifier)
+            .expect("the operating system's random number source failed");
         let verifier = base64url_encode(&raw_verifier);
         applog::register_one_time_secret(&state);
         applog::register_one_time_secret(&verifier);

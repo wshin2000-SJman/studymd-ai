@@ -1,6 +1,8 @@
 # Weekly dependency update PRs and security alerts (audit R6, 2026-12-28).
 # Few open PRs at a time so they stay reviewable; every update still goes through the PR checks
 # and the pre-install review (new packages are never merged unread).
+# cooldown: no PR for a version published less than 7 days ago (a bad release is usually pulled
+# within days). Small updates (minor/patch) come as one PR per folder; major updates one by one.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -8,27 +10,55 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      small-updates:
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: /frontend
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      # react, react-dom and their type packages must move together, or npm ci fails.
+      react:
+        patterns: [react, react-dom, "@types/react", "@types/react-dom"]
+      small-updates:
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: /plugins/mtl-voice-chat
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      small-updates:
+        update-types: [minor, patch]
 
   - package-ecosystem: gradle
     directory: /android
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      small-updates:
+        update-types: [minor, patch]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      small-updates:
+        update-types: [minor, patch]

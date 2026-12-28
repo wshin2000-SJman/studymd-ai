@@ -41,9 +41,12 @@ const SERVER_LABEL: &str = "mtl-instance-proof-v2";
 
 /// `n` random bytes from the operating system, as lowercase hex.
 pub fn random_hex(n: usize) -> String {
-    use rand::RngCore;
+    use rand::TryRng;
     let mut bytes = vec![0u8; n];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    // Straight from the OS (session tokens, OAuth state). rand 0.8's OsRng also panicked here.
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("the operating system's random number source failed");
     hex(&bytes)
 }
 
