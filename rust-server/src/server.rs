@@ -749,10 +749,10 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugins", get(plugins::list_plugins))
         .route("/api/plugins/catalog", post(plugins::get_catalog))
         .route("/api/plugins/install", post(plugins::install))
-        .route("/api/plugins/files/:id/*path", get(plugins::serve_file))
-        .route("/api/plugins/:id", delete(plugins::remove_route))
-        .route("/api/plugins/:id/enabled", post(plugins::set_enabled_route))
-        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config));
+        .route("/api/plugins/files/{id}/{*path}", get(plugins::serve_file))
+        .route("/api/plugins/{id}", delete(plugins::remove_route))
+        .route("/api/plugins/{id}/enabled", post(plugins::set_enabled_route))
+        .route("/api/plugins/{id}/config", get(plugins::get_config).put(plugins::put_config));
     #[cfg(feature = "mobile")]
     let router = router
         .route("/api/review", get(review::get_review))
@@ -780,7 +780,7 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/search", get(notes::search_notes))
         .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder).delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
-        .route("/api/notes/assets/:filename", get(notes::get_asset))
+        .route("/api/notes/assets/{filename}", get(notes::get_asset))
         .route("/api/history", get(notes::list_history))
         .route("/api/history/version", get(notes::read_version))
         .route("/api/history/snapshot", post(notes::snapshot_note))
@@ -794,7 +794,7 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
         // Sandboxed html view: the ticket request needs the token, the view itself only the ticket.
         .route("/api/view/html", post(htmlview::create_ticket))
-        .route("/view/:ticket/*path", get(htmlview::serve_view))
+        .route("/view/{ticket}/{*path}", get(htmlview::serve_view))
         // A note's path goes in `?path=`, never in the route (S-M2).
         .route(
             "/api/note",
@@ -2031,6 +2031,24 @@ pub(crate) mod tests {
     #[cfg(feature = "desktop")]
     async fn put_settings(t: &TmpDir, body: &str) -> Response {
         send(t, json_req(Method::PUT, "/api/settings", body)).await
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn api_key_survives_saving_again_with_an_empty_key_field() {
+        // What the settings window sends: first save with the typed key, then (window opened
+        // again, key field empty) the same form without api_keys.
+        let t = TmpDir::new();
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        let dir = v["notes_dir"].as_str().unwrap().to_string();
+        let first = serde_json::json!({"provider":"gemini","model":"gemini-2.5-flash","api_keys":{"gemini":"AIza-test-key-0123456789"},"notes_dir":dir,"system_prompt":""});
+        assert_eq!(put_settings(&t, &first.to_string()).await.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["gemini"], true, "{v}");
+        let again = serde_json::json!({"provider":"gemini","model":"gemini-2.5-flash","notes_dir":v["notes_dir"],"system_prompt":v["system_prompt"]});
+        assert_eq!(put_settings(&t, &again.to_string()).await.status(), StatusCode::OK);
+        let v = body_json(send(&t, authed(Method::GET, "/api/settings").body(Body::empty()).unwrap()).await).await;
+        assert_eq!(v["has_api_keys"]["gemini"], true, "key lost after saving again: {v}");
     }
 
     #[cfg(feature = "desktop")]

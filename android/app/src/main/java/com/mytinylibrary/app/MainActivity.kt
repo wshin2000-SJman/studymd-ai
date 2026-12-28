@@ -138,7 +138,8 @@ class MainActivity : Activity() {
     /** uiMode is handled here (no recreate, so the page is not reloaded on a dark-mode switch). */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // The WebView follows prefers-color-scheme by itself; the shell's own colours follow here.
+        // The shell colours are fixed (Warm Paper, no night variant); re-applied in case the
+        // system redrew the bars.
         root.setBackgroundColor(getColor(R.color.shell_bg))
         if (!webViewGone) webView.setBackgroundColor(getColor(R.color.shell_bg))
         statusText.setTextColor(getColor(R.color.shell_text))
@@ -202,8 +203,13 @@ class MainActivity : Activity() {
             builtInZoomControls = false
             displayZoomControls = false
             userAgentString = "$userAgentString MTLAndroid/${BuildConfig.VERSION_NAME}"
-            // prefers-color-scheme follows the system theme; no forced darkening of pages.
-            if (Build.VERSION.SDK_INT >= 33) isAlgorithmicDarkeningAllowed = false
+            // One look (Warm Paper) also in dark mode: no forced darkening of pages.
+            if (Build.VERSION.SDK_INT >= 33) {
+                isAlgorithmicDarkeningAllowed = false
+            } else {
+                @Suppress("DEPRECATION")
+                forceDark = WebSettings.FORCE_DARK_OFF
+            }
         }
         webView.webViewClient = ShellClient()
         webView.webChromeClient = WebChromeClient() // default alert/confirm dialogs
@@ -639,8 +645,9 @@ class MainActivity : Activity() {
 private class FileTooBig : Exception("file too big")
 
 /**
- * Status/navigation bar colours and icon shade for the current light/dark setting. The theme sets
- * them at start; this is for a dark-mode switch while the activity stays (uiMode handled).
+ * Status/navigation bar colours and icon shade (fixed Warm Paper, dark icons). The theme sets
+ * them at start; this re-applies them after a dark-mode switch while the activity stays (uiMode
+ * handled).
  */
 @Suppress("DEPRECATION")
 internal fun applySystemBarColors(activity: Activity) {

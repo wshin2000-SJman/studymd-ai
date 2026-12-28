@@ -16,7 +16,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from lib import LAUNCH, PORT, VIEWPORT, exists, ok, path, read, start_forwarder, write, write_bytes
+from lib import LAUNCH, PORT, VIEWPORT, WORK, exists, ok, path, read, start_forwarder, write, write_bytes
 
 # 1x1 red PNG.
 PNG = bytes.fromhex(
@@ -141,11 +141,56 @@ def main():
             )
 
         # ---------------------------------------------------------------- start
+        # An older version may have saved a desktop theme; the phone must ignore it, not change it.
+        page.add_init_script("try { localStorage.setItem('studymd_theme', 'default-dark') } catch (e) {}")
         page.goto(LAUNCH)
         page.wait_for_load_state("load")
         page.wait_for_selector('[data-testid="mobile-app"]')
         page.wait_for_selector('[data-testid="files"] li[data-path="crlf.md"]')
         assert row("doc.pdf").count() == 1 and row("page.html").count() == 1, "fixture files not listed"
+
+        # ---------------------------------------------------------------- phone_look_matches_desktop
+        def look(sel):
+            return page.evaluate(
+                """(sel) => { const el = document.querySelector(sel); if (!el) return null;
+                  const s = getComputedStyle(el); return { bg: s.backgroundColor, color: s.color, font: s.fontFamily }; }""",
+                sel,
+            )
+
+        def probe(cls):
+            # Not every element is on screen at once (the primary button is in the conflict sheet): add one.
+            return page.evaluate(
+                """(cls) => { const b = document.createElement('button'); b.className = cls;
+                  document.querySelector('.mtl-mobile').appendChild(b);
+                  const s = getComputedStyle(b); const r = { bg: s.backgroundColor, font: s.fontFamily }; b.remove(); return r; }""",
+                cls,
+            )
+
+        assert page.evaluate("document.documentElement.dataset.theme") == "warm-paper"
+        assert page.evaluate("localStorage.getItem('studymd_theme')") == "default-dark", "the phone changed the saved theme"
+        app = look(".mtl-mobile")
+        assert app["bg"] == "rgb(245, 241, 232)" and app["color"] == "rgb(40, 37, 32)", app
+        assert "D2Coding" in app["font"], app
+        assert "D2Coding" in probe("mtl-mobile__btn")["font"]
+        assert probe("mtl-mobile__btn mtl-mobile__btn--primary")["bg"] == "rgb(59, 110, 92)"
+        page.screenshot(path=f"{WORK}/look-library.png")
+        row("crlf.md").locator(".mtl-row__more").click()
+        page.wait_for_selector('[data-testid="file-sheet"]')
+        sheet = look('[data-testid="file-sheet"] .mtl-sheet')
+        assert sheet and sheet["bg"] == "rgb(245, 241, 232)", sheet
+        page.screenshot(path=f"{WORK}/look-sheet.png")
+        page.locator('[data-testid="file-sheet"]').click(position={"x": 5, "y": 5})
+        page.wait_for_selector('[data-testid="file-sheet"]', state="detached")
+        open_reader("crlf.md")
+        page.wait_for_selector('[data-testid="reader-body"] article')
+        page.screenshot(path=f"{WORK}/look-reader.png")
+        home()
+        page.get_by_role("button", name="설정").click()
+        page.wait_for_selector('[data-testid="settings"]')
+        assert "화면 색" not in page.locator('[data-testid="settings"]').inner_text(), "theme choice still on the phone"
+        page.screenshot(path=f"{WORK}/look-settings.png", full_page=True)
+        home()
+        ok("case phone_look_matches_desktop (Warm Paper, D2Coding, saved desktop theme untouched, no theme choice)")
 
         # ---------------------------------------------------------------- phone_layout_has_no_small_targets
         found = {}

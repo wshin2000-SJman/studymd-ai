@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useT, useLang } from '../i18n/useT.ts';
 import { setLang } from '../i18n/index.ts';
-import { THEME_OPTIONS, applyTheme, getSavedTheme, type ThemeId } from '../utils/theme.ts';
 import {
   disconnectGoogleDrive,
   getCapabilities,
@@ -66,7 +65,6 @@ export default function SettingsScreen({ onSynced }: { onSynced?: () => void } =
   const m = useT();
   const lang = useLang();
   const [s, setS] = useState(loadMobileSettings);
-  const [theme, setTheme] = useState<ThemeId>(getSavedTheme);
   const [notesDir, setNotesDir] = useState('');
   const [diag, setDiag] = useState<'idle' | 'busy' | 'copied' | 'failed'>('idle');
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
@@ -166,15 +164,6 @@ export default function SettingsScreen({ onSynced }: { onSynced?: () => void } =
 
   return (
     <div data-testid="settings">
-      <Choice<ThemeId>
-        label={m.mobileSettingTheme}
-        value={theme}
-        options={THEME_OPTIONS.map((o) => ({ id: o.id, text: m[o.labelKey] }))}
-        onPick={(v) => {
-          applyTheme(v);
-          setTheme(v);
-        }}
-      />
       <Choice<TextSize>
         label={m.mobileSettingTextSize}
         value={s.textSize}
