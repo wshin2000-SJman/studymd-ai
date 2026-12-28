@@ -3,7 +3,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Local};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1334,7 +1334,7 @@ pub async fn upload_asset(
         let _ = fs::create_dir_all(&raw_assets);
 
         let mut rand_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        rand::rng().fill_bytes(&mut rand_bytes);
         let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let stamp = Local::now().format("%Y%m%d_%H%M%S");
         let filename = format!("img_{stamp}_{hex}{ext}");
