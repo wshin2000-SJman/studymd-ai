@@ -134,7 +134,7 @@ export default function HtmlViewer({ path, fit = false }: Props) {
   // Phone (fit): the phone's 44 px buttons (mobile.css is loaded there); desktop: small ones.
   const actionBtn = fit
     ? 'mtl-mobile__btn mtl-mobile__btn--wide mt-2'
-    : 'mt-2 rounded border border-slate-500/50 px-3 py-1.5';
+    : 'mt-2 rounded-sm border border-slate-500/50 px-3 py-1.5';
   const closeBtn = fit ? 'mtl-mobile__btn shrink-0' : 'shrink-0 px-2 py-1';
 
   return (

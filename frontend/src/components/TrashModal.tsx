@@ -93,7 +93,7 @@ export const TrashModal: React.FC<TrashModalProps> = ({ onRestored, onNotify, on
       aria-modal="true"
       aria-label={tr.trashTitle}
       data-testid="trash-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
     >
       <div
         onClick={(e) => e.stopPropagation()}

@@ -212,7 +212,7 @@ const GraphModal: React.FC<GraphModalProps> = ({ links, notePaths, currentPath, 
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={tr.graphSearchPlaceholder}
-            className="ml-2 w-48 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-indigo-500 focus:outline-none"
+            className="ml-2 w-48 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-indigo-500 focus:outline-hidden"
           />
           <span className="text-[10px] text-slate-500">{tr.graphHint}</span>
           {graph.total > graph.nodes.length && (

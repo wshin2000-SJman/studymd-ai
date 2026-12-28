@@ -788,7 +788,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
             }}
             disabled={messages.length === 0 || isStreaming}
             title={tr.chatClear}
-            className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-300 disabled:opacity-40"
+            className="rounded-sm p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-300 disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -809,7 +809,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                   // ignore storage errors
                 }
               }}
-              className="rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-0"
+              className="rounded-sm border-slate-600 bg-slate-900 text-indigo-500 focus:ring-0"
             />
             <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
             <span>{tr.chatUseNote}</span>
@@ -930,7 +930,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = React.memo(
                 }
               }}
               placeholder={tr.chatInputPh}
-              className="max-h-36 flex-1 resize-none bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+              className="max-h-36 flex-1 resize-none bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-hidden"
             />
             {isStreaming ? (
               <button

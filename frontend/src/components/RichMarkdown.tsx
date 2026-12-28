@@ -210,7 +210,7 @@ const CodeBlock: React.FC<{ children?: React.ReactNode; srcAttrs?: Record<string
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
         >
           {copied ? (
             <>
@@ -225,7 +225,7 @@ const CodeBlock: React.FC<{ children?: React.ReactNode; srcAttrs?: Record<string
           )}
         </button>
       </div>
-      <pre className="!my-0 overflow-x-auto !border-0 !bg-transparent p-3.5 text-xs leading-relaxed">
+      <pre className="my-0! overflow-x-auto border-0! bg-transparent! p-3.5 text-xs leading-relaxed">
         {children}
       </pre>
     </div>
@@ -612,7 +612,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
                     const line = Number(li?.getAttribute('data-src-line'));
                     if (Number.isFinite(line) && line > 0) onToggleRef.current?.(line);
                   }}
-                  className="mr-1.5 h-3.5 w-3.5 cursor-pointer rounded border-slate-600 align-middle accent-indigo-500"
+                  className="mr-1.5 h-3.5 w-3.5 cursor-pointer rounded-sm border-slate-600 align-middle accent-indigo-500"
                   {...props}
                 />
               );
@@ -622,7 +622,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
                 type="checkbox"
                 checked={Boolean(checked)}
                 readOnly
-                className="mr-1.5 h-3.5 w-3.5 rounded border-slate-600 align-middle accent-indigo-500"
+                className="mr-1.5 h-3.5 w-3.5 rounded-sm border-slate-600 align-middle accent-indigo-500"
                 {...props}
               />
             );

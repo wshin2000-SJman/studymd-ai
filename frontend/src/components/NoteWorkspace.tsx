@@ -640,7 +640,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
           <h1 className="truncate text-sm font-semibold text-slate-100">
             {noteName || tr.wsNoNoteTitle}
           </h1>
-          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+          <span className="rounded-sm bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
             .md
           </span>
           {isDirty && <span className="text-[11px] text-amber-400">{tr.wsModified}</span>}
@@ -653,7 +653,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               data-testid="read-only-notice"
               title={tr.readOnlyNotice}
               aria-label={tr.readOnlyNotice}
-              className="flex shrink-0 cursor-help items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-400"
+              className="flex shrink-0 cursor-help items-center gap-1 rounded-sm bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-400"
             >
               <Lock className="h-3 w-3" aria-hidden="true" />
               {tr.readOnlyBadge}
@@ -702,7 +702,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 }
               }}
               placeholder={tr.wsSearchPh}
-              className={`bg-transparent text-[11px] text-slate-200 placeholder-slate-500 transition-all focus:outline-none ${
+              className={`bg-transparent text-[11px] text-slate-200 placeholder:text-slate-500 transition-all focus:outline-hidden ${
                 docSearch ? 'w-32 sm:w-40' : 'w-24 focus:w-36 sm:w-32 sm:focus:w-44'
               }`}
             />
@@ -718,7 +718,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   onClick={() => handleStepDocSearch(-1)}
                   disabled={docSearchMatches.length === 0}
                   title={tr.wsPrevMatch}
-                  className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+                  className="rounded-sm p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
                 >
                   <ChevronUp className="h-3 w-3" />
                 </button>
@@ -727,7 +727,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   onClick={() => handleStepDocSearch(1)}
                   disabled={docSearchMatches.length === 0}
                   title={tr.wsNextMatch}
-                  className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
+                  className="rounded-sm p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30"
                 >
                   <ChevronDown className="h-3 w-3" />
                 </button>
@@ -735,7 +735,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   type="button"
                   onClick={() => setDocSearch('')}
                   title={tr.wsClearSearch}
-                  className="rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
+                  className="rounded-sm p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -894,7 +894,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.placeDropSpot()}
                 title={tr.dropSpotPlaceTitle}
-                className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
+                className="flex items-center gap-1 rounded-sm px-1.5 py-1 text-[11px] hover:bg-slate-800 hover:text-slate-100"
               >
                 <img
                   src={logo}
@@ -910,7 +910,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('# ', '', tr.wsHeading1, true)}
                 title={tr.wsHeading1Title}
-                className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
                 H1
               </button>
@@ -918,7 +918,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('## ', '', tr.wsHeading2, true)}
                 title={tr.wsHeading2Title}
-                className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
                 H2
               </button>
@@ -926,7 +926,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('### ', '', tr.wsHeading3, true)}
                 title={tr.wsHeading3Title}
-                className="rounded px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm px-1.5 py-1 text-[11px] font-bold hover:bg-slate-800 hover:text-slate-100"
               >
                 H3
               </button>
@@ -935,7 +935,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('**', '**', tr.editorBoldText)}
                 title={tr.wsBoldTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Bold className="h-3.5 w-3.5" />
               </button>
@@ -943,7 +943,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('*', '*', tr.editorItalicText)}
                 title={tr.wsItalicTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Italic className="h-3.5 w-3.5" />
               </button>
@@ -951,7 +951,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('~~', '~~', tr.editorStrikeText)}
                 title={tr.wsStrikeTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Strikethrough className="h-3.5 w-3.5" />
               </button>
@@ -959,7 +959,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('==', '==', tr.editorHighlightText)}
                 title={tr.wsHighlightTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Highlighter className="h-3.5 w-3.5" />
               </button>
@@ -967,7 +967,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('`', '`', 'code')}
                 title={tr.wsInlineCodeTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Terminal className="h-3.5 w-3.5" />
               </button>
@@ -975,7 +975,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('[', '](https://)', tr.editorLinkText)}
                 title={tr.wsLinkTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Link2 className="h-3.5 w-3.5" />
               </button>
@@ -984,7 +984,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('- ', '', tr.wsListItem, true)}
                 title={tr.wsBulletTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <List className="h-3.5 w-3.5" />
               </button>
@@ -992,7 +992,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('1. ', '', tr.wsNumberedItem, true)}
                 title={tr.wsNumberedTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <ListOrdered className="h-3.5 w-3.5" />
               </button>
@@ -1000,7 +1000,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('- [ ] ', '', tr.wsTodo, true)}
                 title={tr.wsChecklistTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <CheckSquare className="h-3.5 w-3.5" />
               </button>
@@ -1008,7 +1008,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('> ', '', tr.wsQuote, true)}
                 title={tr.wsQuoteTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Quote className="h-3.5 w-3.5" />
               </button>
@@ -1018,7 +1018,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   editorRef.current?.applyFormat('\n```python\n', '\n```\n', 'print("Hello")')
                 }
                 title={tr.wsCodeBlockTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Code className="h-3.5 w-3.5" />
               </button>
@@ -1026,7 +1026,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => editorRef.current?.applyFormat('\n$$\n', '\n$$\n', 'E = mc^2')}
                 title={tr.wsLatexTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <Sigma className="h-3.5 w-3.5" />
               </button>
@@ -1037,7 +1037,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                   type="button"
                   onClick={() => setShowTablePicker((v) => !v)}
                   title={tr.wsTableTitle}
-                  className={`rounded p-1 hover:bg-slate-800 hover:text-slate-100 ${
+                  className={`rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100 ${
                     showTablePicker ? 'bg-slate-800 text-indigo-300' : ''
                   }`}
                 >
@@ -1065,7 +1065,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                                 setTableHover({ rows: Math.max(2, r), cols: c })
                               }
                               onClick={() => insertMarkdownTable(Math.max(2, r), c)}
-                              className={`h-5 w-5 rounded-sm border transition ${
+                              className={`h-5 w-5 rounded-xs border transition ${
                                 active
                                   ? 'border-indigo-400 bg-indigo-500/40'
                                   : 'border-slate-700 bg-slate-950 hover:border-slate-500'
@@ -1082,7 +1082,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                         max={20}
                         value={customRows}
                         onChange={(e) => setCustomRows(Number(e.target.value))}
-                        className="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center text-slate-200 focus:border-indigo-500 focus:outline-none"
+                        className="w-12 rounded-sm border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center text-slate-200 focus:border-indigo-500 focus:outline-hidden"
                       />
                       <span className="text-slate-500">×</span>
                       <input
@@ -1091,12 +1091,12 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                         max={12}
                         value={customCols}
                         onChange={(e) => setCustomCols(Number(e.target.value))}
-                        className="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center text-slate-200 focus:border-indigo-500 focus:outline-none"
+                        className="w-12 rounded-sm border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center text-slate-200 focus:border-indigo-500 focus:outline-hidden"
                       />
                       <button
                         type="button"
                         onClick={() => insertMarkdownTable(customRows, customCols)}
-                        className="ml-auto rounded bg-indigo-600 px-2 py-0.5 font-medium text-white hover:bg-indigo-500"
+                        className="ml-auto rounded-sm bg-indigo-600 px-2 py-0.5 font-medium text-white hover:bg-indigo-500"
                       >
                         {tr.wsInsert}
                       </button>
@@ -1109,7 +1109,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 title={tr.wsImageTitle}
-                className="rounded p-1 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-sm p-1 hover:bg-slate-800 hover:text-slate-100"
               >
                 <ImagePlus className="h-3.5 w-3.5" />
               </button>
@@ -1155,7 +1155,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
               viewMode === 'split' ? 'w-1/2' : 'w-full'
             }`}
           >
-            <article className="prose prose-invert prose-slate mx-auto max-w-3xl prose-headings:scroll-mt-6 prose-a:text-indigo-400 prose-code:rounded prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-img:rounded-lg prose-img:border prose-img:border-slate-800">
+            <article className="prose prose-invert prose-slate mx-auto max-w-3xl prose-headings:scroll-mt-6 prose-a:text-indigo-400 prose-code:rounded-sm prose-code:bg-slate-800 prose-code:px-1 prose-code:py-0.5 prose-code:before:content-none prose-code:after:content-none prose-img:rounded-lg prose-img:border prose-img:border-slate-800">
               <ErrorBoundary
                 title={tr.wsPreviewErrorTitle}
                 description={tr.wsPreviewErrorDesc}
@@ -1245,7 +1245,7 @@ export const NoteWorkspace: React.FC<NoteWorkspaceProps> = React.memo(({
             <button
               type="button"
               onClick={() => setActiveFootnote(null)}
-              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              className="rounded-sm p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
             >
               <X className="h-3.5 w-3.5" />
             </button>

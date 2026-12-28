@@ -56,7 +56,7 @@ export const DraftRecoveryModal: React.FC<DraftRecoveryModalProps> = ({
       role="dialog"
       aria-modal="true"
       data-testid={mode === 'recover' ? 'draft-recovery' : 'note-gone'}
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
     >
       <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-amber-500/40 bg-slate-900 p-5 shadow-2xl">
         <h2 className="mb-2 text-sm font-semibold text-amber-300">
