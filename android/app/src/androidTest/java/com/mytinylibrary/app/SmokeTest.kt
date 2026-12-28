@@ -90,7 +90,13 @@ class SmokeTest : ActivityInstrumentationTestCase2<MainActivity>(MainActivity::c
                 "\"rgb(245, 241, 232)\"",
                 eval(activity, "getComputedStyle(document.querySelector('.mtl-mobile')).backgroundColor"),
             )
-            assertEquals("the shell turned dark in dark mode", 0xFFF5F1E8.toInt(), activity.getColor(com.mytinylibrary.app.R.color.shell_bg))
+            // Some phone brands darken "light" apps in dark mode (force dark); the theme opts out.
+            val attrs = activity.obtainStyledAttributes(intArrayOf(android.R.attr.forceDarkAllowed))
+            try {
+                assertFalse("the app theme allows force dark", attrs.getBoolean(0, true))
+            } finally {
+                attrs.recycle()
+            }
         } finally {
             shell("cmd uimode night no")
         }

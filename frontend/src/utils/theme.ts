@@ -79,3 +79,9 @@ export function applyPhoneTheme(
 ): void {
   root.setAttribute('data-theme', PHONE_THEME);
 }
+
+/** The Android shell says MTLAndroid in its user agent (MainActivity). There the first theme is
+ *  the phone one, so a dark theme saved by an older version never shows while the page boots. */
+export function firstThemeIsPhone(userAgent: string): boolean {
+  return userAgent.includes('MTLAndroid');
+}

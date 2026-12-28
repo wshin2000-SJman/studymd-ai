@@ -11,5 +11,7 @@
         <item name="android:navigationBarColor">@color/shell_bg</item>
         <item name="android:windowLightStatusBar">@bool/light_bars</item>
         <item name="android:windowLightNavigationBar">@bool/light_bars</item>
+        <!-- A light theme lets some phone brands redraw the app dark (force dark); not this one. -->
+        <item name="android:forceDarkAllowed">false</item>
     </style>
 </resources>
