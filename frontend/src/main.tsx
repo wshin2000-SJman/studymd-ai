@@ -3,7 +3,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CrashScreen } from './components/CrashScreen';
-import { initTheme } from './utils/theme';
+import { applyPhoneTheme, initTheme } from './utils/theme';
 import { installGlobalErrorReporting, setClientLogSender } from './utils/clientLog';
 import { getCapabilities, getUiState, postClientLog, putUiState } from './api/client';
 import { LANGUAGE_KEY, UiStateSync, startUiStateSync } from './utils/uiState';
@@ -18,9 +18,14 @@ initTheme();
 setClientLogSender(postClientLog);
 installGlobalErrorReporting(window);
 
-/** Settings the page already uses, re-read after the server's copy came in. */
+/** True once the phone UI was chosen: it has one look and ignores the synced desktop theme. */
+let phoneLook = false;
+
+/** Settings the page already uses, re-read after the server's copy came in (a late copy can
+ *  arrive after the page is drawn). */
 function applyPulled(keys: string[]): void {
-  initTheme();
+  if (phoneLook) applyPhoneTheme();
+  else initTheme();
   if (keys.includes(LANGUAGE_KEY)) {
     const l = localStorage.getItem(LANGUAGE_KEY);
     if (l === 'ko' || l === 'en') setLang(l);
@@ -65,6 +70,10 @@ async function boot(): Promise<void> {
     } else {
       mobile = false;
     }
+  }
+  if (mobile) {
+    phoneLook = true;
+    applyPhoneTheme();
   }
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>

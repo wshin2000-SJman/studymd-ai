@@ -69,3 +69,13 @@ export function initTheme(): ThemeId {
   applyTheme(theme, false);
   return theme;
 }
+
+/** The phone app has one look: Warm Paper, the desktop default. It never stores a choice,
+ *  so a theme picked on the desktop (synced through ui-state) is left as it was. */
+export const PHONE_THEME: ThemeId = 'warm-paper';
+
+export function applyPhoneTheme(
+  root: Pick<Element, 'setAttribute'> = document.documentElement,
+): void {
+  root.setAttribute('data-theme', PHONE_THEME);
+}
