@@ -318,6 +318,8 @@ pub struct HttpDrive {
     http: Arc<dyn SyncHttp>,
     token: String,
     folder_cache: Mutex<HashMap<String, String>>,
+    /// createdTime of the folder kept in `folder_cache` per path, to pick the oldest of duplicates.
+    folder_created: Mutex<HashMap<String, String>>,
 }
 
 impl HttpDrive {
@@ -326,6 +328,7 @@ impl HttpDrive {
             http,
             token,
             folder_cache: Mutex::new(HashMap::new()),
+            folder_created: Mutex::new(HashMap::new()),
         }
     }
 
@@ -517,6 +520,29 @@ impl HttpDrive {
         }
     }
 
+    /// Records the Drive folder for `rel`. Two devices can make the same subfolder at the same
+    /// moment; new files then go into the oldest one (as `find_or_create_child_folder` picks),
+    /// and the duplicate is reported so the user can merge them. Files in both are still listed.
+    fn remember_folder(&self, rel: &str, id: &str, created: &str) {
+        let mut cache = self.folder_cache.lock().unwrap();
+        let mut times = self.folder_created.lock().unwrap();
+        if let Some(prev_id) = cache.get(rel) {
+            if prev_id != id {
+                applog::warn(
+                    "sync",
+                    &format!("two folders named {rel} on Google Drive; new files go into the oldest one. Move files from the other into it."),
+                );
+                let prev_created = times.get(rel).cloned().unwrap_or_default();
+                let newer = (created, id) > (prev_created.as_str(), prev_id.as_str());
+                if newer {
+                    return;
+                }
+            }
+        }
+        cache.insert(rel.to_string(), id.to_string());
+        times.insert(rel.to_string(), created.to_string());
+    }
+
     fn list_folder_recursive(
         &self,
         folder_id: &str,
@@ -530,7 +556,7 @@ impl HttpDrive {
             let mut params = vec![
                 ("q", q.as_str()),
                 ("pageSize", "200"),
-                ("fields", "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"),
+                ("fields", "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size,createdTime)"),
             ];
             if let Some(pt) = page_token.as_deref() {
                 params.push(("pageToken", pt));
@@ -556,7 +582,8 @@ impl HttpDrive {
                         format!("{prefix}/{name}")
                     };
                     if item["mimeType"].as_str() == Some(DRIVE_FOLDER_MIME) {
-                        self.folder_cache.lock().unwrap().insert(rel.clone(), id.to_string());
+                        let created = item["createdTime"].as_str().unwrap_or("").to_string();
+                        self.remember_folder(&rel, id, &created);
                         subfolders.push((id.to_string(), rel));
                     } else if let Some(md5) = item["md5Checksum"].as_str() {
                         let size = item["size"]
@@ -913,5 +940,40 @@ mod tests {
         .unwrap();
         assert!(!load_auth(&data).unwrap().needs_reconnect);
         let _ = fs::remove_dir_all(&data);
+    }
+
+    // A subfolder made twice (two devices at once): files in both are listed, and new files go
+    // into the oldest one, the same one find_or_create_child_folder would pick.
+    #[test]
+    fn new_files_go_into_the_oldest_of_two_same_named_subfolders() {
+        let http = FakeHttp::new(|req| {
+            let q = query_of(req);
+            match req.method.as_str() {
+                "POST" => json(200, serde_json::json!({
+                    "id": "new-file", "md5Checksum": "x", "modifiedTime": "2026-12-28T10:00:00Z", "size": "1"
+                })),
+                _ if q.contains("'r' in parents") => json(200, serde_json::json!({ "files": [
+                    { "id": "m-old", "name": "math", "mimeType": DRIVE_FOLDER_MIME, "createdTime": "2026-12-28T10:00:00Z" },
+                    { "id": "m-new", "name": "math", "mimeType": DRIVE_FOLDER_MIME, "createdTime": "2026-12-28T10:00:05Z" },
+                ]})),
+                _ if q.contains("'m-new' in parents") => json(200, serde_json::json!({ "files": [
+                    { "id": "a", "name": "a.md", "md5Checksum": "1", "modifiedTime": "t", "size": "1" },
+                ]})),
+                _ if q.contains("'m-old' in parents") => json(200, serde_json::json!({ "files": [
+                    { "id": "b", "name": "b.md", "md5Checksum": "2", "modifiedTime": "t", "size": "1" },
+                ]})),
+                _ => json(200, serde_json::json!({ "files": [] })),
+            }
+        });
+        let drive = HttpDrive::new(http.clone(), "t".into());
+        let mut listed: Vec<String> = drive.list_tree("r").unwrap().into_iter().map(|f| f.rel_path).collect();
+        listed.sort();
+        assert_eq!(listed, vec!["math/a.md", "math/b.md"]);
+
+        drive.upload_file("r", None, "math/c.md", b"c").unwrap();
+        let post = http.seen().into_iter().find(|r| r.method == "POST").expect("an upload");
+        let body = String::from_utf8_lossy(post.body.as_deref().unwrap_or_default()).into_owned();
+        assert!(body.contains("m-old"), "uploaded into the oldest folder: {body}");
+        assert!(!body.contains("m-new"), "not into the newer duplicate: {body}");
     }
 }
