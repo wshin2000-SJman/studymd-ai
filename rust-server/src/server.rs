@@ -749,10 +749,10 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugins", get(plugins::list_plugins))
         .route("/api/plugins/catalog", post(plugins::get_catalog))
         .route("/api/plugins/install", post(plugins::install))
-        .route("/api/plugins/files/:id/*path", get(plugins::serve_file))
-        .route("/api/plugins/:id", delete(plugins::remove_route))
-        .route("/api/plugins/:id/enabled", post(plugins::set_enabled_route))
-        .route("/api/plugins/:id/config", get(plugins::get_config).put(plugins::put_config));
+        .route("/api/plugins/files/{id}/{*path}", get(plugins::serve_file))
+        .route("/api/plugins/{id}", delete(plugins::remove_route))
+        .route("/api/plugins/{id}/enabled", post(plugins::set_enabled_route))
+        .route("/api/plugins/{id}/config", get(plugins::get_config).put(plugins::put_config));
     #[cfg(feature = "mobile")]
     let router = router
         .route("/api/review", get(review::get_review))
@@ -780,7 +780,7 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes/search", get(notes::search_notes))
         .route("/api/notes/folders", get(notes::list_folders).post(notes::create_folder).delete(notes::delete_folder))
         .route("/api/notes/assets", post(notes::upload_asset))
-        .route("/api/notes/assets/:filename", get(notes::get_asset))
+        .route("/api/notes/assets/{filename}", get(notes::get_asset))
         .route("/api/history", get(notes::list_history))
         .route("/api/history/version", get(notes::read_version))
         .route("/api/history/snapshot", post(notes::snapshot_note))
@@ -794,7 +794,7 @@ pub(crate) fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/notes-folder/recreate", post(notes::recreate_notes_folder))
         // Sandboxed html view: the ticket request needs the token, the view itself only the ticket.
         .route("/api/view/html", post(htmlview::create_ticket))
-        .route("/view/:ticket/*path", get(htmlview::serve_view))
+        .route("/view/{ticket}/{*path}", get(htmlview::serve_view))
         // A note's path goes in `?path=`, never in the route (S-M2).
         .route(
             "/api/note",
